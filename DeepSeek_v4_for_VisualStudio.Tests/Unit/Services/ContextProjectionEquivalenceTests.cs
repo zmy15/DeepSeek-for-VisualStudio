@@ -222,6 +222,11 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services
         /// <summary>
         /// 校验装配输出与金样本一致。金样本不存在时先写盘（首次生成模式），
         /// 之后每次运行都比对，任何漂移立即失败。
+        /// <para>
+        /// 比对前统一把换行归一为 LF：金样本在 git 中按 LF 存储（<c>.gitattributes</c> 首行
+        /// <c>* text=auto</c>），但 <c>core.autocrlf=true</c> 的检出（如 CI 的 Windows runner）
+        /// 会得到 CRLF，而 <see cref="Serialize"/> 恒产出 LF。若不归一，纯环境差异会让本测试误报。
+        /// </para>
         /// </summary>
         /// <param name="scenarioName">场景名。</param>
         /// <param name="messages">实际装配结果。</param>
@@ -242,7 +247,9 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services
                 return;
             }
 
-            string expected = File.ReadAllText(filePath, Encoding.UTF8);
+            // 金样本可能因检出配置带 CRLF（CI 的 core.autocrlf=true），
+            // 而 Serialize 恒产出 LF，比对前必须归一，否则纯环境差异会误报。
+            string expected = File.ReadAllText(filePath, Encoding.UTF8).Replace("\r\n", "\n");
             actual.Should().Be(
                 expected,
                 $"场景 {scenarioName} 的装配输出必须与金样本逐字节一致；" +
