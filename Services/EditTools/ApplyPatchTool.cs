@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -51,7 +52,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
 
         private const int ExpectedAnchorScopeRadius = 300;
 
-        public ApplyPatchTool(DeepSeekApiService apiService, string workspaceRoot)
+        public ApplyPatchTool(DeepSeekProvider apiService, string workspaceRoot)
             : base(apiService, workspaceRoot)
         {
             _healing = new EditFileHealing(apiService);

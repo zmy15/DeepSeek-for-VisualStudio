@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -127,7 +128,7 @@ public class BuiltInToolServiceTests
     {
         var service = new BuiltInToolService
         {
-            ApiService = new DeepSeekApiService("test-key", model, isVision: expectedVisible)
+            ApiService = new DeepSeekProvider("test-key", model, isVision: expectedVisible)
         };
 
         var defs = service.GetFilteredToolDefinitions(AskAgent.AskTools.ToList());
@@ -182,7 +183,7 @@ public class BuiltInToolServiceTests
     {
         var service = new BuiltInToolService
         {
-            ApiService = new DeepSeekApiService("test-key", "deepseek-v4-pro")
+            ApiService = new DeepSeekProvider("test-key", "deepseek-v4-pro")
         };
 
         var result = await service.ExecuteBuiltInToolAsync("capture_window", "{}");

@@ -543,7 +543,7 @@ public class ConversationContextManagerExtendedTests
         _manager.AddUserMessage("Q2");
 
         _manager.TryCompressForToolLoop(out _, out _, out _).Should().BeTrue();
-        _manager.Compressor!.CompressedSummaries.Should().ContainSingle()
+        _manager.GetCompressedSummariesSnapshot().Should().ContainSingle()
             .Which.Summary.Should().Be(structuredSummary);
 
         _manager.TokenBudget = 1_000_000;
@@ -735,7 +735,7 @@ public class ConversationContextManagerExtendedTests
             out _);
 
         compressed.Should().BeTrue();
-        var summary = _manager.Compressor!.CompressedSummaries.Should().ContainSingle().Subject;
+        var summary = _manager.GetCompressedSummariesSnapshot().Should().ContainSingle().Subject;
         summary.FromTurn.Should().Be(1);
         summary.ToTurn.Should().Be(4);
     }
@@ -754,7 +754,7 @@ public class ConversationContextManagerExtendedTests
             out _);
 
         compressed.Should().BeTrue();
-        var summary = _manager.Compressor!.CompressedSummaries.Should().ContainSingle().Subject;
+        var summary = _manager.GetCompressedSummariesSnapshot().Should().ContainSingle().Subject;
         summary.FromTurn.Should().Be(1);
         summary.ToTurn.Should().Be(4);
     }
@@ -773,7 +773,7 @@ public class ConversationContextManagerExtendedTests
 
         _manager.TurnCount.Should().Be(30);
         _manager.TryCompressForToolLoop(out _, out _, out _).Should().BeFalse();
-        _manager.Compressor!.CompressedSummaries.Should().BeEmpty();
+        _manager.GetCompressedSummariesSnapshot().Should().BeEmpty();
     }
 
     [Fact]
@@ -790,7 +790,7 @@ public class ConversationContextManagerExtendedTests
 
         _manager.MessageCount.Should().Be(500);
         _manager.TryCompressForToolLoop(out _, out _, out _).Should().BeFalse();
-        _manager.Compressor!.CompressedSummaries.Should().BeEmpty();
+        _manager.GetCompressedSummariesSnapshot().Should().BeEmpty();
     }
 
     private static void AddSizedTurn(ConversationContextManager manager)
@@ -1024,12 +1024,13 @@ public class ConversationContextManagerExtendedTests
     public void GetStats_IgnoresNullEntries()
     {
         // 模拟 List<T> 在并发扩容期间被只读统计线程看到的未初始化空槽位。
-        var field = typeof(ConversationContextManager).GetField(
+        // 注意：条目列表已由单一存储持有，管理器上暴露的是同名转发属性而非字段。
+        var property = typeof(ConversationContextManager).GetProperty(
             "_entries",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        field.Should().NotBeNull();
+        property.Should().NotBeNull();
 
-        var entries = (System.Collections.IList)field!.GetValue(_manager)!;
+        var entries = (System.Collections.IList)property!.GetValue(_manager)!;
         entries.Add(null);
 
         var stats = _manager.GetStats();
@@ -1127,7 +1128,7 @@ public class ConversationContextManagerExtendedTests
     }
 
     [Fact]
-    public void RestoreFromHistory_RestoresMessages()
+    public void RestoreFullContext_FromConversationHistory_RestoresMessages()
     {
         _manager.AddUserMessage("Q1");
         _manager.AddAssistantMessage("A1");
@@ -1135,20 +1136,19 @@ public class ConversationContextManagerExtendedTests
         var history = _manager.GetConversationHistory();
         _manager.Clear();
 
-        _manager.RestoreFromHistory(history);
+        _manager.RestoreFullContext(history);
 
         _manager.MessageCount.Should().Be(2);
     }
 
     [Fact]
-    public void RestoreFromHistory_EmptyHistory_DoesNothing()
+    public void RestoreFullContext_EmptyHistory_ResetsContext()
     {
-        // RestoreFromHistory 会重建内部状态
+        // 空列表等价于重置：避免恢复后残留上一份历史
         _manager.AddUserMessage("Q1");
-        _manager.RestoreFromHistory(new List<ChatApiMessage>());
+        _manager.RestoreFullContext(new List<ChatApiMessage>());
 
-        // 空历史恢复后验证不抛出异常
-        _manager.MessageCount.Should().BeGreaterOrEqualTo(0);
+        _manager.MessageCount.Should().Be(0);
     }
 
     #endregion

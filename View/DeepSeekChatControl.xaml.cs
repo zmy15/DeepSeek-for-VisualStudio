@@ -147,7 +147,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private DeepSeek_v4_for_VisualStudioPackage? _package;
         private DeepSeekOptionsPage? _options;
         private RuntimeSettingsSnapshot? _lastAppliedSettings;
-        private DeepSeekApiService? _apiService;
+        private DeepSeekProvider? _apiService;
         private WebSearchService? _webSearchService;
         private McpManagerService? _mcpManager;
         private BuiltInToolService? _builtInToolService;
@@ -684,7 +684,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private int _lastReportedStepIndex;
         private string _lastReportedStepStatus = string.Empty;
 
-        private DeepSeekApiService? _requestCompletedSubscribedService;
+        private DeepSeekProvider? _requestCompletedSubscribedService;
 
         // ── 主题服务 ──
         private ThemeService _themeService = ThemeService.Instance;
@@ -1642,7 +1642,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 订阅底层 API 服务的单次请求完成事件。ApiService 重建时先解绑旧实例。
         /// </summary>
-        private void SubscribeApiRequestCompletion(DeepSeekApiService? service)
+        private void SubscribeApiRequestCompletion(DeepSeekProvider? service)
         {
             if (ReferenceEquals(_requestCompletedSubscribedService, service))
                 return;

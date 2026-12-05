@@ -24,7 +24,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         void SetSolutionPath(string? solutionPath);
         void SetSkillContext(string? skillContext);
         void SetMemoryContext(string? memoryContext);
-        void SetCompressor(ContextCompressorService? compressor);
         void SetActiveFileTracker(IActiveFileTracker? tracker);
         void SetWorkspaceRoot(string? workspaceRoot);
 
@@ -86,7 +85,23 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="actualPromptTokens">API usage 中的实际 prompt_tokens</param>
         void CalibrateFromApiUsage(long actualPromptTokens);
 
-        // ── 工具方法 ──
-        void Clear();
+        // ── 快照与生命周期 ──
+        /// <summary>
+        /// 导出当前会话的完整快照：条目、压缩摘要、游标与会话级上下文配置。
+        /// 快照是持久化与跨会话恢复的唯一载体。
+        /// </summary>
+        /// <param name="treeDataJson">对话分支树的序列化 JSON；由界面层传入，使树与历史来自同一次导出。</param>
+        /// <returns>可持久化的快照实例。</returns>
+        SessionHistorySnapshot ExportSnapshot(string? treeDataJson = null);
+
+        /// <summary>
+        /// 用快照整体恢复会话状态。
+        /// 条目按原样还原，保留条目 ID、轮次号与重放标记，无需再按内容猜测轮次。
+        /// </summary>
+        /// <param name="snapshot">由 <see cref="ExportSnapshot"/> 或旧格式迁移产出的快照。</param>
+        void Restore(SessionHistorySnapshot snapshot);
+
+        /// <summary>一次性重置会话状态（取代逐字段手工清空，避免新增字段遗漏清理）。</summary>
+        void Reset();
     }
 }

@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.EditTools;
@@ -83,7 +84,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>计划/步骤状态变更事件（UI 订阅）</summary>
         public event Action<AgentTaskPlan>? PlanUpdated;
 
-        public EditAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Edit) { }
+        public EditAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Edit) { }
 
         #region Agent Definition
 

@@ -173,9 +173,6 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// <summary>当前计划（Plan Agent 产出，Edit Agent 消费）</summary>
         public AgentTaskPlan? ActivePlan { get; set; }
 
-        /// <summary>会话历史消息</summary>
-        public List<ChatApiMessage> ConversationHistory { get; set; } = new();
-
         /// <summary>会话上下文管理器引用（用于 Agent 内部构建带历史的 API 消息，优化缓存命中率）</summary>
         [JsonIgnore]
         public Services.ConversationContextManager? ContextManager { get; set; }
@@ -255,7 +252,11 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// Handoff 完成后由目标 Agent 首次 BuildContextAwareMessages 消费并清空。
         /// </summary>
         [JsonIgnore]
-        public List<ChatApiMessage>? ForwardedMessages { get; set; }
+        public List<ChatApiMessage>? ForwardedMessages
+        {
+            get => Handoff.ForwardedMessages;
+            set => Handoff.ForwardedMessages = value;
+        }
 
         /// <summary>
         /// 是否允许 BuildContextAwareMessages 走 Handoff 复用分支（复用 ForwardedMessages 前缀）。
@@ -264,7 +265,11 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// 一次性语义：消费后由 BaseAgent 复位为 false。
         /// </summary>
         [JsonIgnore]
-        public bool AllowForwardedMessageReuse { get; set; }
+        public bool AllowForwardedMessageReuse
+        {
+            get => Handoff.AllowForwardedMessageReuse;
+            set => Handoff.AllowForwardedMessageReuse = value;
+        }
 
         /// <summary>
         /// 已消费的 Handoff 转发消息诊断副本。
@@ -272,21 +277,33 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// 否则 Handoff 请求的实际规模会被显著低估。
         /// </summary>
         [JsonIgnore]
-        public List<ChatApiMessage>? ConsumedForwardedMessages { get; set; }
+        public List<ChatApiMessage>? ConsumedForwardedMessages
+        {
+            get => Handoff.ConsumedForwardedMessages;
+            set => Handoff.ConsumedForwardedMessages = value;
+        }
 
         /// <summary>
         /// 当前 Handoff 是否只允许目标 Agent 生成终态总结。
         /// 用于阻止 Build→Ask 总结阶段再次反向 Handoff，形成跨 Agent 循环。
         /// </summary>
         [JsonIgnore]
-        public bool IsSummaryOnlyHandoff { get; set; }
+        public bool IsSummaryOnlyHandoff
+        {
+            get => Handoff.IsSummaryOnlyHandoff;
+            set => Handoff.IsSummaryOnlyHandoff = value;
+        }
 
         /// <summary>
         /// 当前调用是否由 request_handoff 的 chainBack 生成，用于让 AskAgent
         /// 跳过“已完成计划总结”分支，改按原始问题进行普通回答。
         /// </summary>
         [JsonIgnore]
-        public bool IsChainBackContinuation { get; set; }
+        public bool IsChainBackContinuation
+        {
+            get => Handoff.IsChainBackContinuation;
+            set => Handoff.IsChainBackContinuation = value;
+        }
 
         /// <summary>
         /// UI 层已写入 ContextManager 的当前轮原始 user 内容。
@@ -338,6 +355,44 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// </summary>
         [JsonIgnore]
         public Services.Telemetry.AgentMetricsCollector? Metrics { get; set; }
+
+        /// <summary>
+        /// Handoff 专用状态容器（唯一真实存储）。
+        /// 原散落在本类的转发消息、复用开关、诊断副本、总结模式与链式回传标记统一收敛到此，
+        /// 本类上的同名属性仅做转发，避免同一事实存两份。
+        /// </summary>
+        [JsonIgnore]
+        public HandoffContext Handoff { get; } = new();
+    }
+
+    /// <summary>
+    /// Handoff 专用上下文。生命周期与所属 <see cref="AgentContext"/> 一致。
+    /// </summary>
+    public class HandoffContext
+    {
+        /// <summary>
+        /// 源 Agent 的最终工具循环消息列表，用于目标 Agent 复用前缀以命中 Prefix Cache。
+        /// 目标 Agent 首次构建请求时消费并清空。
+        /// </summary>
+        public List<ChatApiMessage>? ForwardedMessages { get; set; }
+
+        /// <summary>
+        /// 是否允许构建请求时复用 <see cref="ForwardedMessages"/> 作为前缀。
+        /// 一次性语义：消费后复位为 false。
+        /// </summary>
+        public bool AllowForwardedMessageReuse { get; set; }
+
+        /// <summary>
+        /// 已消费的转发消息诊断副本。转发列表不进入上下文管理器，
+        /// 但上下文面板需要显示它，否则 Handoff 请求的实际规模会被显著低估。
+        /// </summary>
+        public List<ChatApiMessage>? ConsumedForwardedMessages { get; set; }
+
+        /// <summary>是否只允许目标 Agent 生成终态总结，用于阻止跨 Agent 反向循环。</summary>
+        public bool IsSummaryOnlyHandoff { get; set; }
+
+        /// <summary>是否由 chainBack 生成，用于让 AskAgent 走普通回答分支。</summary>
+        public bool IsChainBackContinuation { get; set; }
     }
 
     /// <summary>

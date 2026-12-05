@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
@@ -7,7 +8,7 @@ public class BuildAgentTests
     [Fact]
     public void AllowedTools_ContainsDirectSearchTools()
     {
-        var agent = new BuildAgent(new DeepSeekApiService("test-api-key"));
+        var agent = new BuildAgent(new DeepSeekProvider("test-api-key"));
 
         agent.Definition.AllowedTools.Should().Contain("file_search");
         agent.Definition.AllowedTools.Should().Contain("grep_search");
@@ -19,7 +20,7 @@ public class BuildAgentTests
     [Fact]
     public void SystemPrompt_UsesSingleBuildWorkflow()
     {
-        var agent = new BuildAgent(new DeepSeekApiService("test-api-key"));
+        var agent = new BuildAgent(new DeepSeekProvider("test-api-key"));
 
         agent.Definition.SystemPrompt.Should().Contain("build_solution");
         agent.Definition.SystemPrompt.Should().Contain(
@@ -32,7 +33,7 @@ public class BuildAgentTests
     [Fact]
     public void SystemPrompt_ContainsNoRebuildRule()
     {
-        var agent = new BuildAgent(new DeepSeekApiService("test-api-key"));
+        var agent = new BuildAgent(new DeepSeekProvider("test-api-key"));
 
         agent.Definition.SystemPrompt.Should().Contain(
             global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance[
@@ -59,7 +60,7 @@ public class BuildAgentTests
     [Fact]
     public void BuildEnhancedUserMessage_CarriesCurrentTaskGoalPrefix()
     {
-        var agent = new BuildAgent(new DeepSeekApiService("test-api-key"));
+        var agent = new BuildAgent(new DeepSeekProvider("test-api-key"));
         var method = typeof(BuildAgent).GetMethod(
             "BuildEnhancedUserMessage",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);

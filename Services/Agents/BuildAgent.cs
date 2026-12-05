@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -71,7 +72,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             "memory",
         };
 
-        public BuildAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Build) { }
+        public BuildAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Build) { }
 
         #region Agent Definition
 

@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using FluentAssertions;
@@ -57,11 +58,11 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit
         }
 
         [Fact]
-        public async Task DeepSeekApiService_CompleteAsync_Includes_ReasoningContent_When_ToolCalls()
+        public async Task DeepSeekProvider_CompleteAsync_Includes_ReasoningContent_When_ToolCalls()
         {
             var handler = new CaptureHandler();
             var http = new HttpClient(handler) { BaseAddress = new System.Uri("https://api.deepseek.com") };
-            var svc = new DeepSeekApiService(http, model: "test-model");
+            var svc = new DeepSeekProvider(http, model: "test-model");
 
             var assistantMsg = new ChatApiMessage
             {
@@ -79,11 +80,11 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit
         }
 
         [Fact]
-        public async Task DeepSeekApiService_ValidateApiKeyAsync_GlmFlash_SendsLowEffortInsteadOfDisabled()
+        public async Task DeepSeekProvider_ValidateApiKeyAsync_GlmFlash_SendsLowEffortInsteadOfDisabled()
         {
             var handler = new CaptureHandler();
             var http = new HttpClient(handler) { BaseAddress = new System.Uri("https://relay.example.com/v1/") };
-            var svc = new DeepSeekApiService(
+            var svc = new DeepSeekProvider(
                 http,
                 model: "glm-5.3-flash-kingsoft",
                 baseUrl: "https://relay.example.com/v1");

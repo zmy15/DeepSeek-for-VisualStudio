@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using Microsoft.Extensions.DependencyInjection;
 using System;
@@ -38,8 +39,8 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Fixtures
             services.AddSingleton<IEditPatchService>(sp =>
             {
                 var apiService = sp.GetRequiredService<IDeepSeekApiService>();
-                return new EditPatchService((DeepSeekApiService?)apiService 
-                    ?? new DeepSeekApiService("test-key"));
+                return new EditPatchService((DeepSeekProvider?)apiService 
+                    ?? new DeepSeekProvider("test-key"));
             });
 
             return services.BuildServiceProvider();

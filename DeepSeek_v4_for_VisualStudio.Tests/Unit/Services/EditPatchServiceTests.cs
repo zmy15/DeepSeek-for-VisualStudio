@@ -1,3 +1,5 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
+
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 
 public class EditPatchServiceTests
@@ -7,7 +9,7 @@ public class EditPatchServiceTests
     public EditPatchServiceTests()
     {
         // 使用测试 API Key 创建服务（不需要真实 API 调用）
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         _service = new EditPatchService(apiService);
     }
 
@@ -134,6 +136,7 @@ Some text between patches
     public void ParseInsertEdits_CodeBlockWithFilePath_ParsesCorrectly()
     {
         var aiOutput = @"```insert_edit_into_file: F:\project\src\Program.cs
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using System;
 
 namespace MyApp

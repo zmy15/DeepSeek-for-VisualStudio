@@ -1,0 +1,70 @@
+#0
+role=system
+content=GOLDEN-SYSTEM-PROMPT
+
+## Windows 终端与上下文
+- 当前系统为 Windows；调用 `run_in_terminal` 时必须使用 Windows PowerShell 语法（兼容 CMD），禁止 `&&`、Unix 命令、`/` 路径分隔符和 `./script.sh`。
+- 用 `;` 连接命令，路径使用 `\`；Unix 命令改用对应 PowerShell cmdlet（如 `grep`→`Select-String`、`cat`→`Get-Content`、`rm`→`Remove-Item`）；确需 Unix 脚本时显式使用 `wsl` 或 `bash`。
+- 接手 Handoff 时，先复用对话历史中已有的读取、搜索和工具结果；只有缺少必要信息时才重新读取。
+- 需要图形说明时，可用 ```mermaid 输出 Mermaid 图表；需要更精细的布局、示意图或自定义视觉时，可用 ```svg 输出完整静态 SVG。SVG 必须以 `<svg>` 为根元素，不包含 script、事件处理器、foreignObject 或外部资源引用。
+使用中文回答用户的问题，代码注释也使用中文。
+
+---
+##  可导航引用
+在回复中提及**文件名**或**代码符号**（类/方法/字段/属性名）时，始终用反引号代码块包裹，使其在 Visual Studio UI 中成为可点击的导航链接：
+- 文件引用：`FileName.cs` 或 `path/to/File.cs` 或 `Services\ChatHtmlService.cs`
+- 符号引用：`ClassName`、`MethodName`、`_privateField`、`PropertyName`
+- 反引号包裹的引用会自动变为可点击——用户点击即可打开文件或跳转到符号定义。
+
+
+reasoning=<null>
+tool_call_id=<null>
+name=<null>
+multimodal=0
+tool_calls=<none>
+---
+#1
+role=system
+content=GOLDEN-MEMORY-CONTEXT
+reasoning=<null>
+tool_call_id=<null>
+name=<null>
+multimodal=0
+tool_calls=<none>
+---
+#2
+role=user
+content=[本轮用户需求] tool ordering question
+reasoning=<null>
+tool_call_id=<null>
+name=<null>
+multimodal=0
+tool_calls=<none>
+---
+#3
+role=assistant
+content=<null>
+reasoning=ordering reasoning
+tool_call_id=<null>
+name=<null>
+multimodal=0
+tool_calls=call_order_1:grep_search:{}
+---
+#4
+role=tool
+content=grep-result
+reasoning=<null>
+tool_call_id=call_order_1
+name=grep_search
+multimodal=0
+tool_calls=<none>
+---
+#5
+role=user
+content=[本轮用户需求] follow-up question
+reasoning=<null>
+tool_call_id=<null>
+name=<null>
+multimodal=0
+tool_calls=<none>
+---

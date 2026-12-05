@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -28,7 +29,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public class ExploreAgent : BaseAgent
     {
-        public ExploreAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Explore) { }
+        public ExploreAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Explore) { }
 
         #region Agent Definition
 

@@ -67,7 +67,7 @@ public class DeepSeekConversationTitleTests
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"title\":\"首个请求标题\"},\"finish_reason\":\"stop\"}]}\n\n" +
             "data: [DONE]\n\n";
         var handler = new CapturingHttpMessageHandler(sse);
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         var agent = new TitleProbeAgent(apiService);
         string? receivedTitle = null;
         int completedWithoutTitle = 0;
@@ -97,7 +97,7 @@ public class DeepSeekConversationTitleTests
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n" +
             "data: [DONE]\n\n";
         var handler = new CapturingHttpMessageHandler(sse);
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         var agent = new TitleProbeAgent(apiService);
         string? receivedTitle = null;
         int completedWithoutTitle = 0;
@@ -121,7 +121,7 @@ public class DeepSeekConversationTitleTests
 
     private sealed class TitleProbeAgent : BaseAgent
     {
-        public TitleProbeAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Ask)
+        public TitleProbeAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Ask)
         {
         }
 

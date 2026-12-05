@@ -38,13 +38,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             CancellationToken cancellationToken);
 
         private readonly CompressionConfig _config;
-        private readonly List<CompressedTurnSummary> _compressedSummaries = new();
         private readonly ContextSummarizer? _summarizer;
-        private readonly object _summaryLock = new();
-        private string? _frozenCompressedContextText;
-
-        /// <summary>已压缩的轮次摘要列表</summary>
-        public IReadOnlyList<CompressedTurnSummary> CompressedSummaries => _compressedSummaries;
 
         /// <summary>压缩配置</summary>
         public CompressionConfig Config => _config;
@@ -66,47 +60,51 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 计算压缩后的摘要 Token 总数。
+        /// 计算压缩摘要的总 Token 数（无状态静态辅助）。
         /// </summary>
-        public int TotalCompressedTokens
+        /// <param name="summaries">摘要集合，可为 null。</param>
+        /// <returns>压缩后 token 合计；无摘要时返回 0。</returns>
+        public static int SumCompressedTokens(IReadOnlyList<CompressedTurnSummary>? summaries)
         {
-            get
-            {
-                lock (_summaryLock)
-                    return _compressedSummaries.Sum(s => s.CompressedTokens);
-            }
+            if (summaries == null || summaries.Count == 0)
+                return 0;
+
+            int total = 0;
+            for (int i = 0; i < summaries.Count; i++)
+                total += summaries[i].CompressedTokens;
+
+            return total;
         }
 
         /// <summary>
-        /// 获取所有压缩摘要的合并文本（用于注入到 system 消息）。
+        /// 把所有压缩摘要拼接为可注入动态上下文块的文本。
+        /// <para>
+        /// 纯投影：不读写任何实例状态。摘要的唯一存储位置由调用方
+        /// （<c>SessionHistory</c>）提供，本方法只负责格式化。
+        /// </para>
         /// </summary>
-        public string GetCompressedContextText()
+        /// <param name="summaries">摘要集合，可为 null。</param>
+        /// <returns>格式化后的摘要文本；无摘要时返回 <see cref="string.Empty"/>。</returns>
+        public static string BuildCompressedContextText(IReadOnlyList<CompressedTurnSummary>? summaries)
         {
-            lock (_summaryLock)
+            if (summaries == null || summaries.Count == 0)
+                return string.Empty;
+
+            var sb = new StringBuilder();
+            var L = LocalizationService.Instance;
+            sb.AppendLine(L["compress.historyHeader"]);
+            sb.AppendLine(L["compress.historyIntro"]);
+            sb.AppendLine();
+
+            foreach (var summary in summaries.OrderBy(s => s.FromTurn))
             {
-                if (_compressedSummaries.Count == 0)
-                    return string.Empty;
-
-                if (_frozenCompressedContextText != null)
-                    return _frozenCompressedContextText;
-
-                var sb = new StringBuilder();
-                var L = LocalizationService.Instance;
-                sb.AppendLine(L["compress.historyHeader"]);
-                sb.AppendLine(L["compress.historyIntro"]);
+                sb.AppendLine(string.Format(L["compress.turnSeparator"], summary.FromTurn, summary.ToTurn));
+                sb.AppendLine(PrepareSummaryForInjection(summary.Summary));
                 sb.AppendLine();
-
-                foreach (var summary in _compressedSummaries.OrderBy(s => s.FromTurn))
-                {
-                    sb.AppendLine(string.Format(L["compress.turnSeparator"], summary.FromTurn, summary.ToTurn));
-                    sb.AppendLine(PrepareSummaryForInjection(summary.Summary));
-                    sb.AppendLine();
-                }
-
-                sb.AppendLine(L["compress.historyFooter"]);
-                _frozenCompressedContextText = sb.ToString();
-                return _frozenCompressedContextText;
             }
+
+            sb.AppendLine(L["compress.historyFooter"]);
+            return sb.ToString();
         }
 
         /// <summary>
@@ -127,7 +125,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int toTurn,
             IReadOnlyList<ChatApiMessage>? prefixMessages = null,
             CancellationToken cancellationToken = default,
-            int targetSummaryTokens = 0)
+            int targetSummaryTokens = 0,
+            bool isIncremental = false)
         {
             if (turnsToCompress == null || turnsToCompress.Count == 0)
                 return new CompressedTurnSummary
@@ -147,7 +146,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 int effectiveTargetTokens = ResolveTargetSummaryTokens(originalTokens, targetSummaryTokens);
                 string prompt = BuildCompressionPrompt(_config.CompressionPrompt, effectiveTargetTokens);
-                if (_compressedSummaries.Count > 0)
+                if (isIncremental)
                 {
                     prompt += "\n\n" + LocalizationService.Instance["system.compressionIncrementalPrompt"];
                 }
@@ -198,56 +197,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 CompressedTokens = compressedTokens,
             };
 
-            lock (_summaryLock)
-            {
-                _compressedSummaries.Add(result);
-                _frozenCompressedContextText = null;
-            }
-
             Logger.Info($"[ContextCompressor] 压缩第 {fromTurn}-{toTurn} 轮: " +
                 $"{originalTokens} → {compressedTokens} tokens " +
                 $"(压缩率 {result.CompressionRatio:P0})");
 
             return result;
-        }
-
-        /// <summary>
-        /// 清空所有压缩摘要。
-        /// </summary>
-        public void Clear()
-        {
-            lock (_summaryLock)
-            {
-                _compressedSummaries.Clear();
-                _frozenCompressedContextText = null;
-            }
-        }
-
-        /// <summary>
-        /// 用持久化恢复的摘要替换当前摘要集合。
-        /// </summary>
-        public void ReplaceSummaries(IEnumerable<CompressedTurnSummary>? summaries)
-        {
-            lock (_summaryLock)
-            {
-                _compressedSummaries.Clear();
-                _frozenCompressedContextText = null;
-                if (summaries == null)
-                    return;
-
-                foreach (var summary in summaries.OrderBy(s => s.FromTurn))
-                {
-                    _compressedSummaries.Add(new CompressedTurnSummary
-                    {
-                        Summary = summary.Summary,
-                        FromTurn = summary.FromTurn,
-                        ToTurn = summary.ToTurn,
-                        OriginalTokens = summary.OriginalTokens,
-                        CompressedTokens = summary.CompressedTokens,
-                        CompressedAt = summary.CompressedAt,
-                    });
-                }
-            }
         }
 
         #region Private Methods

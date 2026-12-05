@@ -1,5 +1,8 @@
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Services.Agents.Diagnostics;
+using DeepSeek_v4_for_VisualStudio.Services.Context;
+using DeepSeek_v4_for_VisualStudio.Services.Agents.ToolLoop;
 using DeepSeek_v4_for_VisualStudio.Services.BuiltInTools;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -84,15 +87,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             var callSignatureHistory = new List<string>();
             var toolCallHistory = new List<(int Round, string Summary)>();
             var lastResultBySignature = new Dictionary<string, string>();  // 跟踪每次调用的结果
-            var rejectedToolNames = new List<string>();
             int rejectedToolRounds = 0;
             int consecutiveErrorRounds = 0;
             int askQuestionsCallCount = 0;
             int askDirectExplorationCallCount = 0;
-            bool hasUnresolvedTestFailure = false;
             // 本次工具循环内"考虑探索深度"提示只发一次，避免反复刷屏。
-            bool askDirectExplorationNoticeSent = false;
-            bool noToolsReminderAppended = false;
+            // 「是否已发探索提示 / 无工具提醒 / 未解决测试失败 / 被拒工具名」已迁入 ToolLoopState。
             int maxRepeatedSameCall = Settings.DeepSeekOptionsPage.Instance?.MaxRepeatedSameCall ?? 5;
             if (maxRepeatedSameCall < 1) maxRepeatedSameCall = 5;
             int maxConsecutiveErrors = Settings.DeepSeekOptionsPage.Instance?.MaxConsecutiveErrors ?? 5;
@@ -160,6 +160,23 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // assistant/tool 插入到 volatile + user 之前，下一轮只替换 volatile + user 尾部。
             int persistedToolIndex = Context?.ToolHistoryInsertIndex ?? Math.Max(0, messages.Count - 1);
             int toolInsertPos = Math.Max(0, Math.Min(persistedToolIndex, messages.Count));
+
+            // ── 编排状态对象接管 ──
+            // 轮次/预算/检测历史的唯一可变载体。上限值与下面既有 executionGuard 完全一致：
+            // executionGuard 负责「本轮请求前」的预算与无进展判定，本状态负责「轮次结束后」的记录，
+            // 两者读取同一批阈值，因此不会出现口径分叉。
+            var loopState = new ToolLoopState(
+                effectiveRoundLimit,
+                maxWallTimeSeconds,
+                maxTotalTokens,
+                maxToolCalls,
+                maxExecutionDepth,
+                maxNoProgressRounds,
+                Context?.ExecutionDepth ?? 0,
+                toolInsertPos,
+                maxRepeatedSameCall,
+                maxConsecutiveErrors,
+                maxResultRepeatRounds: maxRepeatedSameCall);
             while (!loopDetected)
             {
                 round++;
@@ -574,7 +591,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     if (blockedToolIndices.Count > 0)
                     {
                         var blockedNames = string.Join(", ", blockedToolIndices.Select(i => toolCalls[i].Function.Name));
-                        rejectedToolNames.AddRange(toolCalls
+                        loopState.RejectedToolNames.AddRange(toolCalls
                             .Where((tc, i) => blockedToolIndices.Contains(i))
                             .Select(tc => tc.Function.Name));
                         rejectedToolRounds++;
@@ -687,10 +704,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                                 continue;
 
                             askDirectExplorationCallCount++;
-                            if (!askDirectExplorationNoticeSent
+                            if (!loopState.AskDirectExplorationNoticeSent
                                 && askDirectExplorationCallCount > AskDirectExplorationHintThreshold)
                             {
-                                askDirectExplorationNoticeSent = true;
+                                loopState.AskDirectExplorationNoticeSent = true;
                                 (directExplorationHintIndices ??= new HashSet<int>()).Add(idx);
                             }
                         }
@@ -959,7 +976,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         }
                     }
 
-                    if (!noToolsReminderAppended
+                    if (!loopState.NoToolsReminderAppended
                         && !string.IsNullOrWhiteSpace(noToolsReminderAfterFirstToolRound))
                     {
                         messages.Insert(toolInsertPos, new ChatApiMessage
@@ -968,7 +985,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                             Content = noToolsReminderAfterFirstToolRound
                         });
                         toolInsertPos++;
-                        noToolsReminderAppended = true;
+                        loopState.NoToolsReminderAppended = true;
                         Logger.Info($"[Agent:{Definition.Name}] 首次工具调用已处理，已追加禁止继续调用工具的提示");
                     }
 
@@ -983,8 +1000,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         var verificationStatus = ClassifyVerificationRound(toolCalls, toolResults);
                         var verificationDecision = DecideVerificationLoopTermination(
                             verificationStatus,
-                            hasUnresolvedTestFailure);
-                        hasUnresolvedTestFailure = verificationDecision.HasUnresolvedTestFailure;
+                            loopState.HasUnresolvedTestFailure);
+                        loopState.HasUnresolvedTestFailure = verificationDecision.HasUnresolvedTestFailure;
 
                         if (verificationDecision.ShouldTerminate)
                         {
@@ -1027,7 +1044,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     {
                         loopDetected = true;
                         PendingHandoffRequest = null;
-                        var distinctRejectedTools = string.Join(", ", rejectedToolNames.Distinct(StringComparer.OrdinalIgnoreCase));
+                        var distinctRejectedTools = string.Join(", ", loopState.RejectedToolNames.Distinct(StringComparer.OrdinalIgnoreCase));
                         Logger.Warn($"[Agent:{Definition.Name}]  连续 {rejectedToolRounds} 轮白名单拒绝，终止工具循环: {distinctRejectedTools}");
                         metrics?.MarkTerminated("whitelist_rejection");
 
@@ -1174,6 +1191,78 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         }
                     }
 
+                    // ── 编排状态：记录本轮事实（供终止策略评估与诊断）──
+                    // 说明：此处只记录，不改变既有终止判定；评估器接入需先让
+                    // RepeatedToolCallPolicy 等策略与「结果不同则继续」的原语义对齐。
+                    var roundPendingCalls = new List<PendingToolCall>(toolCalls.Count);
+                    for (int i = 0; i < toolCalls.Count; i++)
+                    {
+                        var pendingToolCall = toolCalls[i];
+                        roundPendingCalls.Add(new PendingToolCall(
+                            pendingToolCall.Id ?? string.Empty,
+                            pendingToolCall.Function?.Name ?? string.Empty,
+                            pendingToolCall.Function?.Arguments ?? string.Empty));
+                    }
+
+                    var roundSummaries = new List<ToolExecutionSummary>(toolResults.Length);
+                    for (int i = 0; i < toolResults.Length; i++)
+                    {
+                        string summaryToolName = i < toolCalls.Count
+                            ? toolCalls[i].Function?.Name ?? string.Empty
+                            : string.Empty;
+                        string summaryToolCallId = i < toolCalls.Count
+                            ? toolCalls[i].Id ?? string.Empty
+                            : string.Empty;
+                        bool summarySuccess = toolResults[i]?.StartsWith("Error:", StringComparison.Ordinal) != true;
+                        roundSummaries.Add(new ToolExecutionSummary(
+                            summaryToolCallId, summaryToolName, summarySuccess, truncated: false, elapsedMs: 0,
+                            resultDigest: BuildResultDigest(toolResults[i])));
+                    }
+
+                    // ── 编排层状态记录（受 OrchestrationV2 控制）──
+                    //    关闭时完全不记录：与改造前一致（无状态对象、无诊断上报），
+                    //    用于区分「状态记录」与「终止判定」两类影响。
+                    if (ContextPipelineFlags.OrchestrationV2)
+                    {
+                        loopState.ToolInsertPosition = toolInsertPos;
+                        loopState.RecordRound(new ToolLoopRoundResult(
+                            assistantMessage: null,
+                            toolCalls: roundPendingCalls,
+                            toolResults: roundSummaries,
+                            isErrorRound: AreAllToolMessagesErrors(messages, toolInsertPos, toolCalls.Count),
+                            promptTokens: 0,
+                            completionTokens: 0));
+
+                        // 诊断落点：只读状态快照，不影响执行路径
+                        AgentDiagnosticsSink.Instance.OnToolLoopRound(
+                            Definition.Name, loopState.Round, loopState.ToolCallCount, loopState.AccumulatedTokens);
+                    }
+
+                    // ── 评估器兜底：仅当上面所有旧分支都未终止时评估 ──
+                    //    ReasoningLoopRetry 不在此处理：它的语义是「注入重试提示后继续」，
+                    //    交给评估器会变成直接终止（行为变更）。
+                    //    其余策略的阈值均已从 ToolLoopState 读取、与主循环同源，不会提前触发。
+                    if (ContextPipelineFlags.OrchestrationV2)
+                    {
+                        var evaluation = ToolLoopTerminationEvaluator.Default.Evaluate(loopState, null, ct);
+                        if (evaluation.ShouldTerminate
+                            && evaluation.Reason != ToolLoopTerminationReason.ReasoningLoopRetry)
+                        {
+                            loopDetected = true;
+                            PendingHandoffRequest = null;
+                            Logger.Warn($"[Agent:{Definition.Name}] {evaluation.UserFacingNotice}");
+                            metrics?.MarkTerminated(evaluation.Reason.ToString());
+
+                            string evaluatorSummary = BuildLoopTerminationSummary(
+                                contentBuilder, toolCalls, toolResults, toolCallHistory, round,
+                                includeHistory: true, includeToolResults: true,
+                                trailingText: evaluation.UserFacingNotice);
+                            contentBuilder.Clear();
+                            contentBuilder.Append(evaluatorSummary);
+                            break;
+                        }
+                    }
+
                     // ── 继续下一轮 ──
                     continue;
                 }
@@ -1186,6 +1275,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             LogTotalCacheHitRate(round);
 
             return contentBuilder.ToString().Trim();
+        }
+
+        /// <summary>
+        /// 计算工具结果正文指纹：长度 + 前 128 字符。
+        /// <para>
+        /// 只取前缀而非整串：既能把「同样报错重复出现」与「内容有变化」区分开，
+        /// 又避免长结果整串参与比较。与 <c>AreResultsSubstantiallySame</c> 的判据同源。
+        /// </para>
+        /// </summary>
+        /// <param name="result">工具原始结果。</param>
+        /// <returns>结果指纹；空结果为 "empty"。</returns>
+        private static string BuildResultDigest(string? result)
+        {
+            if (string.IsNullOrEmpty(result))
+                return "empty";
+
+            string trimmed = result.Trim();
+            string head = trimmed.Length <= 128 ? trimmed : trimmed.Substring(0, 128);
+            return trimmed.Length + "#" + head;
         }
 
         /// <summary>
@@ -1368,36 +1476,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             return summaryBuilder.ToString();
         }
 
-        // ── 阶段 3 分解用的私有类型容器 ──
-        // 说明：这些类型用于把 CallAiWithToolLoopAsync 内的局部变量集中承载，
-        // 使后续 P1~P5 阶段方法可通过单一参数传递状态，避免长参数列表。
-
-        /// <summary>
-        /// <see cref="CallAiWithToolLoopAsync"/> 单次调用内的可变状态容器。
-        /// 生命周期严格等于一次调用，禁止存为字段或 static。
-        /// </summary>
-        private sealed class ToolLoopState
-        {
-        }
-
-        /// <summary>单轮流式调用的返回载体（正文、工具调用增量、用量与缓存统计）。</summary>
-        private sealed class ToolLoopRoundResponse
-        {
-        }
-
-        /// <summary>单轮工具调用的解析结果（通过白名单的工具集合与需要回写的消息）。</summary>
-        private sealed class ToolInvocationBatch
-        {
-        }
-
-        /// <summary>单轮工具批量执行的汇总（结果、去重映射与展示摘要）。</summary>
-        private sealed class ToolExecutionSummary
-        {
-        }
-
-        /// <summary>循环终止决策（继续、结束或触发移交）。</summary>
-        private sealed class ToolLoopDecision
-        {
-        }
+        // 说明：原先预置的 ToolLoopState / ToolLoopRoundResponse / ToolInvocationBatch /
+        // ToolExecutionSummary / ToolLoopDecision 五个空壳已落地为真实类型，
+        // 统一放在 Services\Agents\ToolLoop\ 命名空间下（见 ToolLoopState.cs 与 IToolLoopTerminationPolicy.cs）。
     }
 }

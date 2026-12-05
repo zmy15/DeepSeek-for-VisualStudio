@@ -128,7 +128,6 @@ public class AgentTypesTests
         context.ActivePlan.Should().BeNull();
         context.PlanFilePath.Should().BeNull();
         context.IsPlanningMode.Should().BeFalse();
-        context.ConversationHistory.Should().BeEmpty();
     }
 
     [Fact]

@@ -113,12 +113,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ConversationTree? tree = null;
             List<ChatMessage> visibleMessages;
 
-            if (!string.IsNullOrWhiteSpace(session.TreeDataJson))
+            // 统一从「有效树 JSON」取值：新快照优先，旧字段回退，避免消费方各自判断存储格式
+            string? treeJson = session.EffectiveTreeDataJson;
+            List<ChatApiMessage> effectiveHistory = session.EffectiveApiHistory;
+
+            if (!string.IsNullOrWhiteSpace(treeJson))
             {
                 try
                 {
                     TreePersistenceData? data = JsonSerializer.Deserialize<TreePersistenceData>(
-                        session.TreeDataJson!,
+                        treeJson!,
                         new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                     if (data != null)
                     {
@@ -127,18 +131,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                     else
                     {
-                        visibleMessages = BuildVisibleMessagesFromApiHistory(session.ApiHistory);
+                        visibleMessages = BuildVisibleMessagesFromApiHistory(effectiveHistory);
                     }
                 }
                 catch (Exception ex)
                 {
                     Logger.Warn($"[JudgeExport] 历史会话树解析失败，回退 ApiHistory: {ex.Message}");
-                    visibleMessages = BuildVisibleMessagesFromApiHistory(session.ApiHistory);
+                    visibleMessages = BuildVisibleMessagesFromApiHistory(effectiveHistory);
                 }
             }
             else
             {
-                visibleMessages = BuildVisibleMessagesFromApiHistory(session.ApiHistory);
+                visibleMessages = BuildVisibleMessagesFromApiHistory(effectiveHistory);
             }
 
             return new SessionEvaluationExporter.Request
@@ -146,7 +150,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Session = session,
                 Tree = tree,
                 VisibleMessages = visibleMessages,
-                ApiHistory = session.ApiHistory?.ToList() ?? new List<ChatApiMessage>(),
+                ApiHistory = effectiveHistory,
                 LatestExecutionMetrics = null,
                 SessionTelemetryJson = SerializeSessionTelemetry(session, visibleMessages),
                 Model = GetEffectiveModel(),

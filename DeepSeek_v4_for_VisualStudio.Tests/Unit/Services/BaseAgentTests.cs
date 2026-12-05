@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Text;
 
@@ -217,7 +218,7 @@ public class BaseAgentTests
     [Fact]
     public async Task ExplorePermissionRequest_IsRoutedThroughParentAgent()
     {
-        var parent = new AskAgent(new DeepSeekApiService("test-api-key"));
+        var parent = new AskAgent(new DeepSeekProvider("test-api-key"));
         var request = new AgentPermissionRequest
         {
             Title = "terminal command",

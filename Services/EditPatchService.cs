@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services.EditTools;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -19,9 +20,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     /// </summary>
     public class EditPatchService : IEditPatchService
     {
-        private readonly DeepSeekApiService _apiService;
+        private readonly DeepSeekProvider _apiService;
 
-        public EditPatchService(DeepSeekApiService apiService)
+        public EditPatchService(DeepSeekProvider apiService)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
         }

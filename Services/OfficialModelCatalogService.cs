@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -123,7 +124,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             try
             {
                 var fetched = await ModelFetchService.FetchModelsWithMetadataAsync(
-                    DeepSeekApiService.DefaultBaseUrl,
+                    DeepSeekProvider.DefaultBaseUrl,
                     apiKey,
                     cancellationToken,
                     httpMessageHandler);

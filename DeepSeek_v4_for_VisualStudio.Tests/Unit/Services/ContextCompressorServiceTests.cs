@@ -14,8 +14,9 @@ public class ContextCompressorServiceTests
         service.Config.CompressionThreshold.Should().Be(0.85);
         service.Config.PreserveRecentTurns.Should().Be(3);
         service.Config.AutoCompressEnabled.Should().BeTrue();
-        service.CompressedSummaries.Should().BeEmpty();
-        service.TotalCompressedTokens.Should().Be(0);
+        // 压缩器不再持有摘要状态：无摘要时合计为 0、拼接文本为空
+        ContextCompressorService.SumCompressedTokens(null).Should().Be(0);
+        ContextCompressorService.BuildCompressedContextText(null).Should().BeEmpty();
     }
 
     [Fact]
@@ -49,9 +50,9 @@ public class ContextCompressorServiceTests
     [Fact]
     public void GetCompressedContextText_EmptySummaries_ReturnsEmptyString()
     {
-        var service = new ContextCompressorService();
-
-        var text = service.GetCompressedContextText();
+        // 文本拼接已改为纯静态投inf，不依赖实例
+        var text = ContextCompressorService.BuildCompressedContextText(
+            Array.Empty<CompressedTurnSummary>());
 
         text.Should().BeEmpty();
     }
@@ -65,9 +66,10 @@ public class ContextCompressorServiceTests
         {
             new() { Role = "user", Content = "Hello" },
         };
-        service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 2).Wait();
+        var summary = service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 2).Result;
 
-        var text = service.GetCompressedContextText();
+        // 摘要由调用方持有，文本拼接为纯投影
+        var text = ContextCompressorService.BuildCompressedContextText(new[] { summary });
 
         text.Should().NotBeNullOrEmpty();
         text.Should().Contain("[对话历史摘要]");
@@ -76,7 +78,7 @@ public class ContextCompressorServiceTests
     }
 
     [Fact]
-    public void Clear_RemovesAllCompressedSummaries()
+    public void CompressTurnsAsync_DoesNotRetainSummaryState()
     {
         var service = new ContextCompressorService();
 
@@ -84,14 +86,13 @@ public class ContextCompressorServiceTests
         {
             new() { Role = "user", Content = "Hello" },
         };
-        service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 1).Wait();
+        var first = service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 1).Result;
+        var second = service.CompressTurnsAsync(entries, fromTurn: 2, toTurn: 2).Result;
 
-        service.CompressedSummaries.Should().NotBeEmpty();
-
-        service.Clear();
-
-        service.CompressedSummaries.Should().BeEmpty();
-        service.TotalCompressedTokens.Should().Be(0);
+        // 压缩器无状态：每次调用只返回新摘要，由调用方负责存储与清理
+        first.Should().NotBeSameAs(second);
+        ContextCompressorService.SumCompressedTokens(new[] { first, second })
+            .Should().Be(first.CompressedTokens + second.CompressedTokens);
     }
 
     [Fact]
@@ -283,7 +284,7 @@ public class ContextCompressorServiceTests
     }
 
     [Fact]
-    public void TotalCompressedTokens_AccumulatesCorrectly()
+    public void SumCompressedTokens_AccumulatesCorrectly()
     {
         var service = new ContextCompressorService();
 
@@ -291,18 +292,19 @@ public class ContextCompressorServiceTests
         {
             new() { Role = "user", Content = "First question" },
         };
-        service.CompressTurnsAsync(entries1, fromTurn: 1, toTurn: 1).Wait();
+        var first = service.CompressTurnsAsync(entries1, fromTurn: 1, toTurn: 1).Result;
 
-        var firstTotal = service.TotalCompressedTokens;
+        var firstTotal = ContextCompressorService.SumCompressedTokens(new[] { first });
         firstTotal.Should().BeGreaterThan(0);
 
         var entries2 = new List<ConversationContextManager.ContextEntry>
         {
             new() { Role = "user", Content = "Second question" },
         };
-        service.CompressTurnsAsync(entries2, fromTurn: 2, toTurn: 2).Wait();
+        var second = service.CompressTurnsAsync(entries2, fromTurn: 2, toTurn: 2).Result;
 
-        service.TotalCompressedTokens.Should().BeGreaterThan(firstTotal);
+        ContextCompressorService.SumCompressedTokens(new[] { first, second })
+            .Should().BeGreaterThan(firstTotal);
     }
 
     [Fact]
@@ -407,8 +409,8 @@ public class ContextCompressorServiceTests
             new() { Role = "user", Content = "second" },
         };
 
-        service.CompressTurnsAsync(firstEntries, 1, 1).Wait();
-        service.CompressTurnsAsync(secondEntries, 2, 2).Wait();
+        service.CompressTurnsAsync(firstEntries, 1, 1, isIncremental: false).Wait();
+        service.CompressTurnsAsync(secondEntries, 2, 2, isIncremental: true).Wait();
 
         var incrementalPrompt = LocalizationService.Instance["system.compressionIncrementalPrompt"];
         prompts.Should().HaveCount(2);
@@ -426,12 +428,12 @@ public class ContextCompressorServiceTests
             new() { Role = "user", Content = "Test message" },
         };
 
-        // 先压缩较晚的轮次
-        service.CompressTurnsAsync(entries, fromTurn: 5, toTurn: 7).Wait();
-        // 再压缩较早的轮次
-        service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 3).Wait();
+        // 先压缩较晚的轮次，再压缩较早的轮次（模拟存储中乱序到达的摘要）
+        var later = service.CompressTurnsAsync(entries, fromTurn: 5, toTurn: 7).Result;
+        var earlier = service.CompressTurnsAsync(entries, fromTurn: 1, toTurn: 3).Result;
 
-        var text = service.GetCompressedContextText();
+        // 显式按「晚、早」顺序传入，验证拼接仍按 FromTurn 排序
+        var text = ContextCompressorService.BuildCompressedContextText(new[] { later, earlier });
 
         text.Should().NotBeNullOrEmpty();
         var idx1 = text.IndexOf("第 1-3 轮摘要", StringComparison.Ordinal);
@@ -476,10 +478,11 @@ public class ContextCompressorServiceTests
         {
             new() { Role = "user", Content = "stable question" },
         };
-        service.CompressTurnsAsync(entries, 1, 1).Wait();
+        var summary = service.CompressTurnsAsync(entries, 1, 1).Result;
 
-        string first = service.GetCompressedContextText();
-        string second = service.GetCompressedContextText();
+        // 纯投影：同一份摘要集合的两次拼接必须完全一致（不再依赖实例内文本缓存）
+        string first = ContextCompressorService.BuildCompressedContextText(new[] { summary });
+        string second = ContextCompressorService.BuildCompressedContextText(new[] { summary });
 
         first.Should().Be(second);
         first.Should().Contain("stable-summary");
@@ -488,8 +491,7 @@ public class ContextCompressorServiceTests
     [Fact]
     public void GetCompressedContextText_LegacyFreeformSummary_IsWrappedInStructuredSections()
     {
-        var service = new ContextCompressorService();
-        service.ReplaceSummaries(new[]
+        var summaries = new[]
         {
             new CompressedTurnSummary
             {
@@ -499,9 +501,9 @@ public class ContextCompressorServiceTests
                 OriginalTokens = 100,
                 CompressedTokens = 20,
             },
-        });
+        };
 
-        string text = service.GetCompressedContextText();
+        string text = ContextCompressorService.BuildCompressedContextText(summaries);
 
         string[] headings = ContextCompressorService.GetSummarySectionHeadings();
         foreach (string heading in headings)

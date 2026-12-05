@@ -1,14 +1,15 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 
 /// <summary>
-/// P1-3 回归测试：DeepSeekApiService 消息清理（Rule5/6、ReasoningContent 注入）不得篡改调用方消息对象。
+/// P1-3 回归测试：DeepSeekProvider 消息清理（Rule5/6、ReasoningContent 注入）不得篡改调用方消息对象。
 /// 修复前：无消息被移除/合并时 request.Messages 仍持有调用方原引用，Rule5 就地改 m.ToolCalls/ReasoningContent。
 /// 修复后：CloneMessage 深克隆（含 ToolCalls 内元素），对克隆的修改绝不污染原消息。
 /// </summary>
-public class DeepSeekApiServiceCloneTests
+public class DeepSeekProviderCloneTests
 {
     [Fact]
     public void CloneMessage_ProducesIndependentToolCalls()
@@ -24,7 +25,7 @@ public class DeepSeekApiServiceCloneTests
             },
         };
 
-        var clone = DeepSeekApiService.CloneMessage(original);
+        var clone = DeepSeekProvider.CloneMessage(original);
 
         clone.Should().NotBeSameAs(original);
         clone.ToolCalls.Should().NotBeNull();
@@ -54,7 +55,7 @@ public class DeepSeekApiServiceCloneTests
             },
         };
 
-        var clone = DeepSeekApiService.CloneMessage(original);
+        var clone = DeepSeekProvider.CloneMessage(original);
 
         // 模拟 Rule5 的就地清理
         clone.ToolCalls = null;
@@ -78,7 +79,7 @@ public class DeepSeekApiServiceCloneTests
             MultimodalContent = null,
         };
 
-        var clone = DeepSeekApiService.CloneMessage(original);
+        var clone = DeepSeekProvider.CloneMessage(original);
 
         clone.ToolCalls.Should().BeNull();
         clone.MultimodalContent.Should().BeNull();
@@ -109,7 +110,7 @@ public class DeepSeekApiServiceCloneTests
             },
         };
 
-        DeepSeekApiService.MergeAssistantToolCalls(target, source);
+        DeepSeekProvider.MergeAssistantToolCalls(target, source);
 
         target.ToolCalls.Should().NotBeNull();
         target.ToolCalls!.Select(tc => tc.Id).Should().Equal("call_1", "call_2", "call_3");
@@ -136,7 +137,7 @@ public class DeepSeekApiServiceCloneTests
             },
         };
 
-        DeepSeekApiService.MergeAssistantToolCalls(target, source);
+        DeepSeekProvider.MergeAssistantToolCalls(target, source);
 
         target.ToolCalls!.Select(tc => tc.Id).Should().Equal("call_1", "call_2");
     }

@@ -91,14 +91,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (_activeSession == null || _sessionsContainer == null) return;
 
             // ── 树状结构序列化 ──
+            //     树仍由 _tree 独立持有与序列化，这里只把结果作为快照的一部分，
+            //     避免「树写入成功、历史写入失败」造成双源不一致。
+            string? treeJson = null;
             if (_tree != null)
             {
                 try
                 {
                     var treeData = _tree.Serialize();
-                    string treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
+                    treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
                         new System.Text.Json.JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
-                    _activeSession.TreeDataJson = treeJson;
 
                     // ── 诊断日志：记录树状态 ──
                     var activePath = _tree.GetActivePath();
@@ -108,17 +110,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
                 catch (Exception ex)
                 {
+                    // 序列化失败时快照仍提交历史部分，只是本轮不携带树数据
                     Logger.Error($"[Tree] 序列化失败: {ex.Message}", ex);
                 }
             }
             else
             {
-                Logger.Warn("[Tree] 保存时 _tree 为 null，仅保存 ApiHistory");
+                Logger.Warn("[Tree] 保存时 _tree 为 null，快照将不包含树数据");
             }
 
-            // ── ApiHistory 始终保存（含 tool/system 消息，树结构不包含）──
-            _activeSession.ApiHistory = _contextManager.GetFullContext();
-            _activeSession.CompressedSummaries = _contextManager.GetCompressedSummariesSnapshot();
+            // ── 历史、摘要、游标与用量：一次导出、一次赋值 ──
+            _activeSession.History = _contextManager.ExportSnapshot(treeDataJson: treeJson);
 
             // ── 持久化累计 Cache 统计（重启后恢复显示）──
             if (_apiService != null)
@@ -688,13 +690,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _apiService?.ResetAccumulatedStats();
                 RestoreCacheStatsFromSession();
 
-                // ── 从 TreeData 恢复树状结构（UI 展示用）──
-                if (!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson))
+                // ── 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）──
+                var sessionSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+
+                // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                if (!string.IsNullOrWhiteSpace(sessionSnapshot?.TreeDataJson))
                 {
                     try
                     {
                         var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            _activeSession.TreeDataJson,
+                            sessionSnapshot!.TreeDataJson,
                             new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                         if (treeData != null)
                         {
@@ -714,21 +719,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _tree = null;
                 }
 
-                // ── 从 ApiHistory 恢复完整上下文（权威数据源，含 tool_calls/reasoning/system）──
-                if (_activeSession.ApiHistory.Count > 0)
+                // ── 从同一快照恢复完整上下文（含 tool_calls/reasoning/system）──
+                if (sessionSnapshot is { Entries.Count: > 0 })
                 {
                     try
                     {
-                        _contextManager.RestoreFullContext(_activeSession.ApiHistory);
-                        _contextManager.RestoreCompressedSummaries(_activeSession.CompressedSummaries);
-                        Logger.Info($"[Context] SwitchToSession 从 ApiHistory 恢复上下文成功 ({_activeSession.ApiHistory.Count} 条消息)");
+                        _contextManager.Restore(sessionSnapshot);
+                        Logger.Info($"[Context] SwitchToSession 从快照恢复上下文成功 ({sessionSnapshot.Entries.Count} 条条目)");
 
                         if (_contextManager.TurnCount == 0 && _tree != null)
                             RebuildContextFromTree();
                     }
                     catch (Exception ex)
                     {
-                        Logger.Error($"[Context] SwitchToSession 从 ApiHistory 恢复上下文失败，回退到树重建: {ex.Message}", ex);
+                        Logger.Error($"[Context] SwitchToSession 从快照恢复上下文失败，回退到树重建: {ex.Message}", ex);
                         RebuildContextFromTree();
                     }
                 }
@@ -1191,13 +1195,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (_activeSession != null)
                 {
-                    // ── 从 TreeData 恢复树状结构（UI 展示用）──
-                    if (!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson))
+                    // ── 统一快照：新格式优先，旧格式惰性迁移 ──
+                    var fallbackSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+
+                    // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                    if (!string.IsNullOrWhiteSpace(fallbackSnapshot?.TreeDataJson))
                     {
                         try
                         {
                             var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                                _activeSession.TreeDataJson,
+                                fallbackSnapshot!.TreeDataJson,
                                 new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                             if (treeData != null)
                             {
@@ -1211,22 +1218,26 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             Logger.Warn($"[Tree] DeleteCurrentSession TreeData 反序列化失败: {ex.Message}");
                         }
                     }
+                    else
+                    {
+                        // 接替会话没有树数据时必须显式置空，否则会残留已删除会话的树
+                        _tree = null;
+                    }
 
-                    // ── 从 ApiHistory 恢复完整上下文（权威数据源）──
-                    if (_activeSession.ApiHistory.Count > 0)
+                    // ── 从同一快照恢复完整上下文 ──
+                    if (fallbackSnapshot is { Entries.Count: > 0 })
                     {
                         try
                         {
-                            _contextManager.RestoreFullContext(_activeSession.ApiHistory);
-                            _contextManager.RestoreCompressedSummaries(_activeSession.CompressedSummaries);
-                            Logger.Info($"[Context] DeleteCurrentSession 从 ApiHistory 恢复上下文成功 ({_activeSession.ApiHistory.Count} 条消息)");
+                            _contextManager.Restore(fallbackSnapshot);
+                            Logger.Info($"[Context] DeleteCurrentSession 从快照恢复上下文成功 ({fallbackSnapshot.Entries.Count} 条条目)");
 
                             if (_contextManager.TurnCount == 0 && _tree != null)
                                 RebuildContextFromTree();
                         }
                         catch (Exception ex)
                         {
-                            Logger.Error($"[Context] DeleteCurrentSession 从 ApiHistory 恢复上下文失败，回退到树重建: {ex.Message}", ex);
+                            Logger.Error($"[Context] DeleteCurrentSession 从快照恢复上下文失败，回退到树重建: {ex.Message}", ex);
                             RebuildContextFromTree();
                         }
                     }

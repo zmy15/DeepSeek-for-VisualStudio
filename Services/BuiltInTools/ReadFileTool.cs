@@ -1,4 +1,5 @@
-﻿using DeepSeek_v4_for_VisualStudio.Models;
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
+using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
 using System.Collections.Concurrent;
@@ -39,14 +40,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
 
         /// <summary>
         /// 视觉模型探测委托。由 BuiltInToolService 在注册工具时绑定到
-        /// DeepSeekApiService.CurrentIsVision 的运行时读取，避免会话中途切换模型后状态过期。
+        /// DeepSeekProvider.CurrentIsVision 的运行时读取，避免会话中途切换模型后状态过期。
         /// 为 null 时按「非视觉模型」处理（保守回退 OCR）。
         /// </summary>
         public Func<bool>? IsVisionModelProvider { get; set; }
 
         /// <summary>
         /// 运行时判定当前请求的模型是否具备视觉能力。
-        /// 单一事实源：最终读取 DeepSeekApiService.CurrentIsVision（经注入委托）。
+        /// 单一事实源：最终读取 DeepSeekProvider.CurrentIsVision（经注入委托）。
         /// </summary>
         private bool IsVisionModel() => IsVisionModelProvider?.Invoke() == true;
 

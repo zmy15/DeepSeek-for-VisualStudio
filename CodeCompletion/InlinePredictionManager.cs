@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Settings;
@@ -20,7 +21,7 @@ namespace DeepSeek_v4_for_VisualStudio.CodeCompletion
     /// <summary>
     /// 内联预测管理器。管理单个 <see cref="IWpfTextView"/> 的幽灵文本代码补全。
     /// 使用 <see cref="GhostTextTagger"/> 渲染灰色装饰文本，
-    /// 通过 <see cref="DeepSeekApiService"/> 调用 DeepSeek API 获取预测。
+    /// 通过 <see cref="DeepSeekProvider"/> 调用 DeepSeek API 获取预测。
     /// </summary>
     internal class InlinePredictionManager
     {
@@ -240,7 +241,7 @@ namespace DeepSeek_v4_for_VisualStudio.CodeCompletion
                     return null;
                 }
 
-                using var apiService = new DeepSeekApiService(
+                using var apiService = new DeepSeekProvider(
                     config.ApiKey,
                     config.Model,
                     requestTimeoutSeconds: currentOptions.LlmTimeoutSeconds,

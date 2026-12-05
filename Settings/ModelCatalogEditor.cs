@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -1242,7 +1243,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         private static string FormatOfficialEndpoint()
         {
             var l = LocalizationService.Instance;
-            return $"{l["settings.customEndpoints.officialName"]} · {DeepSeekApiService.DefaultBaseUrl}";
+            return $"{l["settings.customEndpoints.officialName"]} · {DeepSeekProvider.DefaultBaseUrl}";
         }
 
         private static string FormatEndpoint(CustomEndpointConfig endpoint)
@@ -1300,7 +1301,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                     _baseUrlBox.ReadOnly = true;
                     _nameBox.Text = LocalizationService.Instance[
                         "settings.customEndpoints.officialName"];
-                    _baseUrlBox.Text = DeepSeekApiService.DefaultBaseUrl;
+                    _baseUrlBox.Text = DeepSeekProvider.DefaultBaseUrl;
                     _apiKeyBox.Text = _officialApiKey;
                     _removeButton.Enabled = false;
                     _hintLabel.Text = LocalizationService.Instance[

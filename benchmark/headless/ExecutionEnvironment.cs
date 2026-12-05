@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using System.Collections.Generic;
 
 namespace BenchmarkRunner
@@ -9,7 +10,7 @@ namespace BenchmarkRunner
             return new Dictionary<string, object?>
             {
                 ["agent_runtime"] = "production AgentFactory/BaseAgent",
-                ["api_runtime"] = "production DeepSeekApiService",
+                ["api_runtime"] = "production DeepSeekProvider",
                 ["build_service"] = "headless HeadlessBuildService (dotnet/cmake CLI)",
                 ["test_service"] = "headless HeadlessTestService (dotnet/ctest CLI)",
                 ["diagnostics"] = "benchmark proxy parses CLI compiler output",

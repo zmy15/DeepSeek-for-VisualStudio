@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -62,7 +63,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
         }
 
-        public PlanAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Plan)
+        public PlanAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Plan)
         {
             var explore = new ExploreAgent(apiService);
             RegisterExploreAgent(explore, ref _exploreAgent);

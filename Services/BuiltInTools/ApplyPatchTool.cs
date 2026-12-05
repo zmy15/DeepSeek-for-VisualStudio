@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.EditTools;
@@ -23,7 +24,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
         /// <summary>
         /// API 服务引用（可选注入）。设置后启用 AI Healing 修复失败 Hunk。
         /// </summary>
-        public DeepSeekApiService? ApiService { get; set; }
+        public DeepSeekProvider? ApiService { get; set; }
 
         /// <summary>
         /// StagedEditWorkspace 引用（可选注入）。

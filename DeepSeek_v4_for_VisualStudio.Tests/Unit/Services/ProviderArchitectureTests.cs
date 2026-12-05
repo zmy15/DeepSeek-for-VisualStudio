@@ -10,9 +10,9 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 public class ProviderArchitectureTests
 {
     [Fact]
-    public void DeepSeekApiService_DelegatesThroughProviderAbstraction()
+    public void DeepSeekProvider_DelegatesThroughProviderAbstraction()
     {
-        using var service = new DeepSeekApiService("test-key");
+        using var service = new DeepSeekProvider("test-key");
 
         service.Should().BeAssignableTo<IChatCompletionProvider>();
         service.ProviderId.Should().Be("DeepSeek");

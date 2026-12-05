@@ -251,7 +251,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     SolutionPath = _solutionPath,
                     ContextManager = _contextManager,
-                    ConversationHistory = _contextManager.GetConversationHistory(),
                     CurrentUserContent = _pendingHandoff.Prompt,
                     IsPlanningMode = true,
                     PreClassifiedTaskSize = TaskSize.Medium,

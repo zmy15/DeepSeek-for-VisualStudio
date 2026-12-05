@@ -1,13 +1,14 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 
-public class DeepSeekApiServiceTimeoutTests
+public class DeepSeekProviderTimeoutTests
 {
     [Fact]
     public void Constructor_AppliesConfiguredTimeout()
     {
-        using var service = new DeepSeekApiService(
+        using var service = new DeepSeekProvider(
             "test-key",
             requestTimeoutSeconds: 120);
 
@@ -17,7 +18,7 @@ public class DeepSeekApiServiceTimeoutTests
     [Fact]
     public void UpdateRequestTimeout_ClampsAndAppliesNewValue()
     {
-        using var service = new DeepSeekApiService("test-key");
+        using var service = new DeepSeekProvider("test-key");
 
         service.UpdateRequestTimeout(5);
         service.RequestTimeout.Should().Be(TimeSpan.FromSeconds(30));

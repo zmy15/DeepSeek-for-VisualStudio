@@ -1,5 +1,9 @@
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Services.Context;
+using DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization;
+using DeepSeek_v4_for_VisualStudio.Services.Providers.Streaming;
+using DeepSeek_v4_for_VisualStudio.Services.Telemetry;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
 using System.Collections.Generic;
@@ -254,7 +258,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             // ── 创建优化的 HttpClientHandler ──
             //     目标：最大化 Agent 间 TCP 连接复用，提高服务端缓存亲和性概率。
             //     同一 HttpClient 实例的所有请求共享连接池；
-            //     所有 Agent 通过 AgentFactory 共享同一个 DeepSeekApiService → 同一个 HttpClient。
+            //     所有 Agent 通过 AgentFactory 共享同一个 DeepSeekProvider → 同一个 HttpClient。
             var handler = new HttpClientHandler
             {
                 AllowAutoRedirect = true,
@@ -492,6 +496,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             }
         }
 
+        /// <summary>
+        /// 可选的事件接收端。非 null 时，<see cref="ChatStreamAsync"/> 在产出字符串前缀的同时
+        /// 投递对应的结构化事件（<see cref="ReasoningDeltaEvent"/> / <see cref="ToolCallDeltaEvent"/>）。
+        /// <para>
+        /// 字符串通道保持不变：UI 增量渲染与既有测试仍按前缀解析，因此本字段为 null 时行为完全不变。
+        /// </para>
+        /// </summary>
+        public IChatStreamSink? StreamSink { get; set; }
+
         public async IAsyncEnumerable<string> ChatStreamAsync(
             IEnumerable<ChatApiMessage> messages,
             List<ToolDefinition>? tools = null,
@@ -534,269 +547,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             ApplyProviderEndpointShaping(request, isStreaming: true);
             Logger.Info($"[Reasoning] Provider={ProviderName}, 端点={_baseUrl}, 模型={request.Model}");
 
-            // ── 消息清理：防止无效消息导致 HTTP 400 ──
-            // DeepSeek API 对消息格式有严格要求：
-            // 1. tool 消息必须有 tool_call_id
-            // 2. assistant 消息有 tool_calls 时可以没有 content，但不能既无 content 又无 tool_calls
-            // 3. 不能有连续的相同 role 消息（user-user, assistant-assistant）→ 合并而非丢弃
+            // ── 消息清理：交由规范化管道执行（规则顺序即语义）──
+            //   1 移除无 tool_call_id 的 tool → 2 移除空 assistant → 3 补 reasoning_content
+            //   → 4 合并连续同角色 → 5 剥离未配对 tool_calls → 6 移除孤立 tool
             //
-            //  缓存关键（v1.1.10）：所有清理操作在 SHALLOW CLONE 上进行，
-            //    不修改原始 ChatApiMessage 对象，确保下次请求的前缀不变，
-            //    DeepSeek Prefix Cache 可持续命中。
-            var cleanedMessages = new List<ChatApiMessage>();
-            string? lastRole = null;
-            int removedCount = 0;
-            int mergedCount = 0;
-            var mergedPositions = new List<string>(); // 记录合并位置用于诊断
-            int msgIndex = 0;
+            //  缓存关键：管道内部整体深克隆，绝不修改调用方（ConversationContextManager）
+            //  持有的消息实例，确保下次请求前缀不变，DeepSeek Prefix Cache 可持续命中。
             bool requiresReasoningReplay = RequiresReasoningContentForAllAssistants(request);
-            foreach (var msg in request.Messages)
+            var requestMode = normalizedTools is { Count: > 0 }
+                ? ChatRequestMode.ToolEnabled
+                : ChatRequestMode.ToolDisabled;
+
+            // ── 分层回退开关：关闭时跳过规范化，消息原样上行 ──
+            //    注意：ProtocolV2=false 的语义是「不做清洗」，不等同于旧的内联实现
+            //    （旧内联代码已删除），仅在排障时用于排除规则集干扰。
+            if (ContextPipelineFlags.ProtocolV2)
             {
-                // ── 规则 1：tool 消息必须有 tool_call_id ──
-                if (msg.Role == "tool" && string.IsNullOrEmpty(msg.ToolCallId))
-                {
-                    Logger.Warn($"[API] 移除无效 tool 消息：缺少 tool_call_id (content={msg.Content?.Truncate(80)})");
-                    removedCount++;
-                    msgIndex++;
-                    continue;
-                }
-
-                // ── 规则 2：assistant 消息既无 content 又无 tool_calls → 移除 ──
-                if (msg.Role == "assistant"
-                    && string.IsNullOrEmpty(msg.Content)
-                    && (msg.ToolCalls == null || msg.ToolCalls.Count == 0))
-                {
-                    Logger.Warn($"[API] 移除无效 assistant 消息：无 content 且无 tool_calls");
-                    removedCount++;
-                    msgIndex++;
-                    continue;
-                }
-
-                // ── 深克隆：后续所有修改仅影响克隆对象，不污染调用方原始消息 ──
-                // 注意：ToolCalls 内的元素同样新建（Rule5 会写 m.ToolCalls / ReasoningContent，
-                // 且泛型阶段式修改不应改到调用方 ConversationContextManager 的对象）。
-                var clone = CloneMessage(msg);
-
-                // ── 规则 3：严格思考模式下 assistant 缺少 reasoning_content → 补全 ──
-                // 工具调用消息在任何 Provider 下都必须携带该字段；其余 assistant 仅在
-                // DeepSeek 思考模式等严格协议下补空，兼容旧会话/异常中断留下的不完整历史。
-                if (clone.Role == "assistant"
-                    && clone.ReasoningContent == null
-                    && ((clone.ToolCalls != null && clone.ToolCalls.Count > 0)
-                        || requiresReasoningReplay))
-                {
-                    clone.ReasoningContent = string.Empty;
-                }
-
-                // ── 规则 4：防止连续相同 role（DeepSeek API 要求 user/assistant 交替）──
-                // tool 消息连续出现是合法的（多个工具调用结果），不检查
-                // 对于连续 user 或 assistant 消息，合并内容而非丢弃
-                if (lastRole != null && clone.Role == lastRole
-                    && (clone.Role == "user" || clone.Role == "assistant"))
-                {
-                    if (cleanedMessages.Count > 0)
-                    {
-                        var lastMsg = cleanedMessages[cleanedMessages.Count - 1];
-                        string existingContent = lastMsg.Content ?? string.Empty;
-                        string newContent = clone.Content ?? string.Empty;
-
-                        // ── 记录合并位置（含原索引、角色、前后内容长度）──
-                        bool lastHasTc = lastMsg.ToolCalls != null && lastMsg.ToolCalls.Count > 0;
-                        bool currHasTc = clone.ToolCalls != null && clone.ToolCalls.Count > 0;
-                        mergedPositions.Add($"[{msgIndex}]{clone.Role}(lastTc={lastHasTc},curTc={currHasTc},exist={existingContent.Length},new={newContent.Length})");
-
-                        if (clone.Role == "user"
-                            && (clone.MultimodalContent is { Count: > 0 }
-                                || lastMsg.MultimodalContent is { Count: > 0 }))
-                        {
-                            // 视觉消息不能简单按字符串拼接，否则会把图片块丢成纯文本。
-                            lastMsg.MultimodalContent = MergeUserContentParts(lastMsg, clone);
-                            lastMsg.Content = null;
-                        }
-                        else if (!string.IsNullOrWhiteSpace(newContent))
-                        {
-                            // ── 合并内容：用分隔线连接 ──
-                            lastMsg.Content = string.IsNullOrWhiteSpace(existingContent)
-                                ? newContent
-                                : existingContent + "\n\n---\n\n" + newContent;
-                        }
-                        // else: 后者无内容，直接跳过（保留前者的内容）
-
-                        // 如果后者有 reasoning_content，保留后者
-                        if (!string.IsNullOrWhiteSpace(clone.ReasoningContent))
-                            lastMsg.ReasoningContent = clone.ReasoningContent;
-                        // 连续 assistant 可能各自声明过工具调用，必须合并而不是覆盖，
-                        // 否则前一批 tool_call_id 会变成孤儿，对应 tool 消息随后被 Rule6 删除。
-                        MergeAssistantToolCalls(lastMsg, clone);
-
-                        mergedCount++;
-                        msgIndex++;
-                        continue;
-                    }
-                }
-
-                cleanedMessages.Add(clone);
-                lastRole = clone.Role;
-                msgIndex++;
+                request.Messages = MessageNormalizer.Default.Normalize(
+                    request.Messages,
+                    requestMode,
+                    // Logger.Warn 带 CallerMemberName 可选参数，方法组无法直接转成 Action<string>，此处显式包装
+                    new NormalizationContext(requiresReasoningReplay, message => Logger.Warn(message)));
             }
 
-            if (removedCount > 0 || mergedCount > 0)
-            {
-                var parts = new List<string>();
-                if (removedCount > 0) parts.Add($"移除了 {removedCount} 条无效消息");
-                if (mergedCount > 0) parts.Add($"合并了 {mergedCount} 条连续消息 ({string.Join(", ", mergedPositions)})");
-                Logger.Warn($"[API] 消息清理完成：{string.Join("，", parts)}，剩余 {cleanedMessages.Count} 条");
-            }
-
-            // ── P1-3 修复：无条件使用已克隆的 cleanedMessages。──
-            // 即便没有移除/合并（最常见路径），也必须切换到克隆对象，
-            // 保证后续 Rule5/Rule6 对 m.ToolCalls / m.ReasoningContent 的就地修改
-            // 只作用在克隆上，绝不污染调用方（ConversationContextManager）的消息对象。
-            request.Messages = cleanedMessages;
-
-            // ── 规则 5：assistant-with-tool_calls 完整性检测 ──
-            // 场景：ExploreAgent/PlanAgent 从 ContextManager 拿到父对话的 assistant(tool_calls)，
-            // 但对应 tool 结果不在 _entries 中，导致 assistant(tool_calls) 后直接跟 system/user。
-            // DeepSeek API 要求每个 tool_call_id 都有 tool 消息；并行调用只回来部分结果时，
-            // 上游会返回 "insufficient tool messages"。此处剥离未配对的 tool_calls。
-            var finalMessages = request.Messages;
-            int rule5StrippedCount = 0;
-            for (int i = 0; i < finalMessages.Count; i++)
-            {
-                var m = finalMessages[i];
-                if (m.Role == "assistant" && m.ToolCalls != null && m.ToolCalls.Count > 0)
-                {
-                    // 收集该 assistant 的 tool_call IDs
-                    var expectedIds = new HashSet<string>(
-                        m.ToolCalls
-                            .Where(tc => !string.IsNullOrEmpty(tc.Id))
-                            .Select(tc => tc.Id!),
-                        StringComparer.Ordinal);
-                    var resolvedIds = new HashSet<string>(StringComparer.Ordinal);
-                    int stopAtIndex = -1;
-
-                    // DeepSeek 要求每个 tool_call_id 都有对应 tool 消息；只有存在非 tool
-                    // 消息或已收齐全部结果时才停止扫描。
-                    for (int j = i + 1; j < finalMessages.Count; j++)
-                    {
-                        var next = finalMessages[j];
-                        if (next.Role != "tool")
-                        {
-                            stopAtIndex = j;
-                            break;
-                        }
-
-                        if (!string.IsNullOrEmpty(next.ToolCallId)
-                            && expectedIds.Contains(next.ToolCallId))
-                        {
-                            resolvedIds.Add(next.ToolCallId);
-                        }
-
-                        if (resolvedIds.Count == expectedIds.Count)
-                            break;
-                    }
-
-                    bool hasCompleteToolChain =
-                        expectedIds.Count > 0 && resolvedIds.Count == expectedIds.Count;
-                    if (!hasCompleteToolChain)
-                    {
-                        var tcNames = string.Join(", ", m.ToolCalls.Select(tc => tc.Function?.Name ?? "?"));
-                        var missingTools = string.Join(", ", m.ToolCalls
-                            .Where(tc => string.IsNullOrEmpty(tc.Id) || !resolvedIds.Contains(tc.Id))
-                            .Select(tc => $"{tc.Function?.Name ?? "?"}({tc.Id ?? "?"})"));
-                        string stopReason = stopAtIndex >= 0
-                            ? $"遇到非tool消息[{stopAtIndex}](role={finalMessages[stopAtIndex].Role})"
-                            : "到达消息列表末尾";
-                        int originalToolCount = m.ToolCalls.Count;
-
-                        Logger.Warn(
-                            $"[API] Rule5 工具链不完整 assistant[{i}]: " +
-                            $"expected={expectedIds.Count}, resolved={resolvedIds.Count}, " +
-                            $"toolCount={originalToolCount} names=[{tcNames}] missing=[{missingTools}] " +
-                            $"stopReason={stopReason} hasContent={!string.IsNullOrEmpty(m.Content)}");
-
-                        if (resolvedIds.Count == 0)
-                        {
-                            // 没有任何 tool 结果：整个 tool_calls 链是孤立的，剥离全部。
-                            m.ToolCalls = null;
-                            m.ReasoningContent = null;
-                            rule5StrippedCount += originalToolCount;
-                        }
-                        else
-                        {
-                            // 只保留已配对的 tool_calls，避免把缺失结果的 ID 发给上游。
-                            m.ToolCalls = m.ToolCalls
-                                .Where(tc => !string.IsNullOrEmpty(tc.Id) && resolvedIds.Contains(tc.Id))
-                                .ToList();
-                            rule5StrippedCount += originalToolCount - m.ToolCalls.Count;
-                            Logger.Warn(
-                                $"[API] Rule5 保留已配对 tool_calls {m.ToolCalls.Count}/{originalToolCount}");
-                        }
-
-                        if ((m.ToolCalls == null || m.ToolCalls.Count == 0)
-                            && string.IsNullOrEmpty(m.Content))
-                        {
-                            Logger.Warn($"[API] Rule5 不完整 assistant[{i}] 无 content，标记移除");
-                        }
-                    }
-                }
-            }
-            // 移除空的孤立 assistant（无 content 且 tool_calls 已被剥离）
-            int beforeRemove = request.Messages.Count;
-            request.Messages = finalMessages
-                .Where(m => !(m.Role == "assistant" && string.IsNullOrEmpty(m.Content) && (m.ToolCalls == null || m.ToolCalls.Count == 0)))
-                .ToList();
-            int removedEmptyAssistants = beforeRemove - request.Messages.Count;
-            if (rule5StrippedCount > 0 || removedEmptyAssistants > 0)
-            {
-                Logger.Info($"[API] Rule5 汇总: stripped={rule5StrippedCount} removedEmpty={removedEmptyAssistants} remaining={request.Messages.Count}");
-            }
-
-            // ── 规则 6：移除孤立的 tool 消息（tool_call_id 找不到对应 assistant）──
-            // 场景：ExploreAgent 内部 tool 结果泄漏到主 ContextManager，但对应 assistant(tool_calls) 未写入，
-            // 导致 tool 消息的 tool_call_id 没有前置 assistant 声明 → DeepSeek API 返回 400。
-            var validToolCallIds = new HashSet<string>();
-            foreach (var m in request.Messages)
-            {
-                if (m.Role == "assistant" && m.ToolCalls != null)
-                {
-                    foreach (var tc in m.ToolCalls)
-                        if (!string.IsNullOrEmpty(tc.Id))
-                            validToolCallIds.Add(tc.Id);
-                }
-            }
-
-            // ──  诊断：遍历所有 tool 消息，记录哪些会被移除及原因 ──
-            int totalToolMsgs = 0;
-            var orphanDetails = new List<string>();
-            for (int i = 0; i < request.Messages.Count; i++)
-            {
-                var m = request.Messages[i];
-                if (m.Role != "tool") continue;
-                totalToolMsgs++;
-                if (string.IsNullOrEmpty(m.ToolCallId))
-                {
-                    orphanDetails.Add($"  [{i}] name={m.Name} — 缺少 tool_call_id");
-                    continue;
-                }
-                if (!validToolCallIds.Contains(m.ToolCallId))
-                {
-                    orphanDetails.Add($"  [{i}] name={m.Name} tcid={m.ToolCallId.Truncate(40)} — tool_call_id 无匹配 assistant");
-                }
-            }
-            if (orphanDetails.Count > 0)
-            {
-                Logger.Info($"[API] Rule6 诊断: totalToolMsgs={totalToolMsgs}, validToolCallIds={validToolCallIds.Count}, orphanCandidates={orphanDetails.Count}");
-                foreach (var detail in orphanDetails)
-                    Logger.Info(detail);
-            }
-
-            int orphanToolCount = request.Messages.RemoveAll(m =>
-                m.Role == "tool" && !string.IsNullOrEmpty(m.ToolCallId) && !validToolCallIds.Contains(m.ToolCallId));
-            if (orphanToolCount > 0)
-            {
-                Logger.Warn($"[API] 移除 {orphanToolCount} 条孤立 tool 消息（tool_call_id 无匹配 assistant），避免 HTTP 400；剩余 {request.Messages.Count} 条");
-            }
 
             // ── 保存本次实际发送的消息快照，供 Handoff 复用 ──
             LastSentMessages = ChatMessageCloner.CloneAll(request.Messages);
@@ -1231,7 +1004,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 string? reasoning = null;
                 string? content = null;
                 string? toolCallJson = null;
-                string? cacheInfo = null;
                 string? conversationTitle = null;
                 try
                 {
@@ -1262,7 +1034,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                         LastUsage = chunk.Usage;
                         usageCaptured = true;
                         AccumulateStats(chunk.Usage, model);
-                        cacheInfo = $"{chunk.Usage.EffectiveHitTokens}|{chunk.Usage.EffectiveMissTokens}|{chunk.Usage.PromptTokens}|{chunk.Usage.CompletionTokens}";
+                        // [CACHE] 伪前缀已移除：缓存统计改由遥测接收端消费，不再进入字符串流
+                        CacheHitTelemetrySink.Instance.OnCacheStats(
+                            (int)chunk.Usage.EffectiveHitTokens,
+                            (int)chunk.Usage.PromptTokens);
                     }
                 }
                 catch (Exception ex) when (ex is JsonException || ex is FormatException || ex is InvalidOperationException)
@@ -1279,10 +1054,42 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                     contentBatch.Clear();
                 }
 
-                if (!string.IsNullOrEmpty(reasoning)) yield return $"[THINKING]{reasoning}";
-                if (!string.IsNullOrEmpty(toolCallJson)) yield return $"[TOOL_CALL]{toolCallJson}";
-                if (!string.IsNullOrEmpty(cacheInfo)) yield return $"[CACHE]{cacheInfo}";
-                if (!string.IsNullOrEmpty(conversationTitle)) yield return $"[TITLE]{conversationTitle}";
+                if (!string.IsNullOrEmpty(reasoning))
+                {
+                    yield return $"[THINKING]{reasoning}";
+                    StreamSink?.OnEvent(new ReasoningDeltaEvent(reasoning));
+                }
+                if (!string.IsNullOrEmpty(toolCallJson))
+                {
+                    yield return $"[TOOL_CALL]{toolCallJson}";
+                    // 事件通道与字符串通道由同一份 payload 驱动，避免两套判别逻辑。
+                    // 仅在挂了 sink 时反序列化，不挂时不产生额外开销。
+                    if (StreamSink != null)
+                    {
+                        try
+                        {
+                            var streamDeltas = JsonSerializer.Deserialize<List<ToolCallDelta>>(toolCallJson);
+                            if (streamDeltas != null)
+                            {
+                                foreach (var streamDelta in streamDeltas)
+                                {
+                                    StreamSink.OnEvent(new ToolCallDeltaEvent(
+                                        streamDelta.Index, streamDelta.Id,
+                                        streamDelta.Function?.Name, streamDelta.Function?.Arguments));
+                                }
+                            }
+                        }
+                        catch (JsonException ex)
+                        {
+                            Logger.Warn($"[API] 事件通道解析 tool_call 增量失败: {ex.Message}");
+                        }
+                    }
+                }
+                if (!string.IsNullOrEmpty(conversationTitle))
+                {
+                    // 会话标题属元数据，由既有 title 回调消费，不进内容事件通道
+                    yield return $"[TITLE]{conversationTitle}";
+                }
 
                 // ── 普通内容：聚合到缓冲区，达到阈值再 yield ──
                 if (!string.IsNullOrEmpty(content))
@@ -1307,12 +1114,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             RaiseRequestCompleted();
             } // using(response) — 重试块闭合
         }
-
         /// <summary>
         /// 合并连续的用户消息，同时保留视觉内容块。视觉模型的 content 是数组，
         /// 不能像纯文本一样直接字符串拼接，否则 image_url 块会丢失。
         /// </summary>
-        private static List<ChatContentPart> MergeUserContentParts(
+        internal static List<ChatContentPart> MergeUserContentParts(
             ChatApiMessage first,
             ChatApiMessage second)
         {

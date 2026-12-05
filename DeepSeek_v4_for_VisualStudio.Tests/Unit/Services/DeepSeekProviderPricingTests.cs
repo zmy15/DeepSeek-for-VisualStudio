@@ -3,7 +3,7 @@ using DeepSeek_v4_for_VisualStudio.Services.Providers;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 
-public class DeepSeekApiServicePricingTests
+public class DeepSeekProviderPricingTests
 {
     [Theory]
     [InlineData("deepseek-v4-flash", false, "USD", 0.15, 0.003, 0.6)]

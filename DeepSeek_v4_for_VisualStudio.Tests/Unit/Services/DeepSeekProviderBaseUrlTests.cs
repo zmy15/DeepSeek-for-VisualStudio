@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -11,7 +12,7 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 /// HttpClient 对以 / 开头的相对 URI 会从主机根开始拼接，
 /// 导致自定义端点 BaseAddress 中的路径段（如 /v1）丢失。
 /// </summary>
-public class DeepSeekApiServiceBaseUrlTests
+public class DeepSeekProviderBaseUrlTests
 {
     private const string ChatOkResponse =
         """{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""";
@@ -25,7 +26,7 @@ public class DeepSeekApiServiceBaseUrlTests
         var handler = new RecordingHandler();
         handler.Route["https://gateway.example.com/v1/chat/completions"] = ChatOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "deepseek-v4-pro",
             baseUrl: "https://gateway.example.com/v1/");
 
@@ -45,7 +46,7 @@ public class DeepSeekApiServiceBaseUrlTests
         var handler = new RecordingHandler();
         handler.Route["https://x.example.com/v1/chat/completions"] = ChatOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "deepseek-v4-pro",
             baseUrl: "https://x.example.com/v1/chat/completions");
 
@@ -64,7 +65,7 @@ public class DeepSeekApiServiceBaseUrlTests
         var handler = new RecordingHandler();
         handler.Route["https://api.deepseek.com/chat/completions"] = ChatOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com");
 
@@ -81,7 +82,7 @@ public class DeepSeekApiServiceBaseUrlTests
     [Fact]
     public void IsDeepSeekEndpoint_TrailingSlash_StillTrue()
     {
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(), "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com/");
 
@@ -94,7 +95,7 @@ public class DeepSeekApiServiceBaseUrlTests
         var handler = new RecordingHandler();
         handler.Route["https://api.deepseek.com/user/balance"] = BalanceOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com");
 
@@ -110,7 +111,7 @@ public class DeepSeekApiServiceBaseUrlTests
     {
         var handler = new RecordingHandler();
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "custom-model",
             baseUrl: "https://relay.example.com/v1");
 
@@ -125,7 +126,7 @@ public class DeepSeekApiServiceBaseUrlTests
     {
         var handler = new RecordingHandler();
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "custom-model",
             baseUrl: "https://relay.example.com/v1", isCustom: true);
 
@@ -141,7 +142,7 @@ public class DeepSeekApiServiceBaseUrlTests
         var handler = new RecordingHandler();
         handler.Route["https://relay.example.com/v1/chat/completions"] = ChatOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "custom-model",
             baseUrl: "https://relay.example.com/v1", isCustom: true);
 
@@ -159,7 +160,7 @@ public class DeepSeekApiServiceBaseUrlTests
         handler.Route["https://relay.example.com/v1/chat/completions"] = ChatOkResponse;
         handler.Route["https://api.deepseek.com/chat/completions"] = ChatOkResponse;
 
-        var service = new DeepSeekApiService(
+        var service = new DeepSeekProvider(
             new HttpClient(handler), "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com");
 

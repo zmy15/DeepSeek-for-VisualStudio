@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Net;
 using System.Net.Http;
@@ -10,7 +11,7 @@ public class AgentFactoryTests
     [Fact]
     public void Constructor_WithValidApiService_CreatesSuccessfully()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
 
         var factory = new AgentFactory(apiService);
 
@@ -20,7 +21,7 @@ public class AgentFactoryTests
     [Fact]
     public void AskAgent_IsCreatedLazily()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var agent = factory.AskAgent;
@@ -32,7 +33,7 @@ public class AgentFactoryTests
     [Fact]
     public void ExploreAgent_IsCreatedLazily()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var agent = factory.ExploreAgent;
@@ -43,7 +44,7 @@ public class AgentFactoryTests
     [Fact]
     public void PlanAgent_IsCreatedLazily()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var agent = factory.PlanAgent;
@@ -54,7 +55,7 @@ public class AgentFactoryTests
     [Fact]
     public void EditAgent_IsCreatedLazily()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var agent = factory.EditAgent;
@@ -65,7 +66,7 @@ public class AgentFactoryTests
     [Fact]
     public void GetAgent_ByType_ReturnsCorrectAgent()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var askAgent = factory.GetAgent(AgentType.Ask);
@@ -78,7 +79,7 @@ public class AgentFactoryTests
     [Fact]
     public void UpdateMcpManager_WithNull_DoesNotThrow()
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var act = () => factory.UpdateMcpManager(null!);
@@ -97,7 +98,7 @@ public class AgentFactoryTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var apiService = new DeepSeekApiService(httpClient);
+        var apiService = new DeepSeekProvider(httpClient);
         var factory = new AgentFactory(apiService);
 
         var context = new AgentContext
@@ -126,7 +127,7 @@ public class AgentFactoryTests
     [InlineData(AgentType.Build)]
     public void AllAgents_ExposeBothCaptureTools(AgentType agentType)
     {
-        var apiService = new DeepSeekApiService("test-key");
+        var apiService = new DeepSeekProvider("test-key");
         var factory = new AgentFactory(apiService);
 
         var agent = factory.GetAgent(agentType);

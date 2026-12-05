@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -845,7 +846,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     FileContext = fileContext,
                     VisionContent = visionContent,
                     CurrentUserContent = currentUserContent,
-                    ConversationHistory = _contextManager.GetConversationHistory(),
                     ContextManager = _contextManager,
                     PendingAppendMessages = _pendingAppendMessages,
                     IsPlanningMode = routing?.NeedsPlanning == true || routing?.TargetAgent == AgentType.Plan,
@@ -2014,7 +2014,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 为并行记忆提取创建独立 API 客户端，避免与总结请求竞争 LastUsage / LastSentMessages。
         /// </summary>
-        private DeepSeekApiService? CreateIsolatedMemoryApiService()
+        private DeepSeekProvider? CreateIsolatedMemoryApiService()
         {
             if (_options == null)
                 return null;
@@ -2023,7 +2023,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (string.IsNullOrWhiteSpace(config.ApiKey))
                 return null;
 
-            var api = new DeepSeekApiService(
+            var api = new DeepSeekProvider(
                 config.ApiKey,
                 config.Model,
                 baseUrl: config.BaseUrl,

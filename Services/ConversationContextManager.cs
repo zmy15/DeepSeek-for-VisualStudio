@@ -1,4 +1,5 @@
 using DeepSeek_v4_for_VisualStudio.Models;
+using DeepSeek_v4_for_VisualStudio.Services.Context;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
 using System.Collections.Generic;
@@ -31,8 +32,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     /// </summary>
     public class ConversationContextManager : IConversationContextManager
     {
-        /// <summary>内部对话历史存储（单一数据源）</summary>
-        private readonly List<ContextEntry> _entries = new();
+#pragma warning disable IDE1006 // 过渡期：下列转发属性沿用原私有字段名，避免同时改动数百处引用；收敛为原子方法后移除本抑制
+        /// <summary>会话历史的唯一可变存储（条目 / 压缩摘要 / 全部游标均由其持有）</summary>
+        private readonly SessionHistory _history = new();
+
+        /// <summary>
+        /// 内部对话历史存储（单一数据源）的读写入口。
+        /// 实际数据由 <see cref="_history"/> 持有；此处保留原字段名与 <c>List</c> 类型，
+        /// 使既有装配 / 压缩 / 对账逻辑在结构迁移期间无需改动即可继续工作。
+        /// </summary>
+        private List<ContextEntry> _entries => _history.MutableEntries;
 
         /// <summary>系统提示词（独立存储，不参与 turn 管理）</summary>
         private string? _systemPrompt;
@@ -62,37 +71,66 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>当前工作区根目录（用于 Working Set 摘要相对路径生成）</summary>
         private string? _workspaceRoot;
 
-        /// <summary>当前 Token 估算计数器（字符级原始估算，未校准）</summary>
-        private int _estimatedTokens;
+        /// <summary>当前 Token 估算计数器（字符级原始估算，未校准）；实际状态由 <see cref="_history"/> 持有。</summary>
+        private int _estimatedTokens
+        {
+            get => _history.EstimatedTokens;
+            set => _history.EstimatedTokens = value;
+        }
 
-        /// <summary>上下文条目单调递增 ID，用于判断压缩边界内是否仍有新内容。</summary>
-        private long _nextEntryId;
+        /// <summary>上下文条目单调递增 ID；实际状态由 <see cref="_history"/> 持有。</summary>
+        private long _nextEntryId
+        {
+            get => _history.NextEntryId;
+            set => _history.NextEntryId = value;
+        }
 
-        /// <summary>已经压缩过的最大条目 ID。</summary>
-        private long _lastCompressedEntryId;
+        /// <summary>已经压缩过的最大条目 ID；实际状态由 <see cref="_history"/> 持有。</summary>
+        private long _lastCompressedEntryId
+        {
+            get => _history.LastCompressedEntryId;
+            set => _history.LastCompressedEntryId = value;
+        }
 
-        /// <summary>当前真实用户轮次。压缩移除旧 user 后仍保持单调递增。</summary>
-        private int _currentTurnIndex;
+        /// <summary>当前真实用户轮次；实际状态由 <see cref="_history"/> 持有。</summary>
+        private int _currentTurnIndex
+        {
+            get => _history.CurrentTurnIndex;
+            set => _history.CurrentTurnIndex = value;
+        }
 
-        /// <summary>最近一次执行压缩的用户轮次，用于保证同一轮最多变更一次前缀。</summary>
-        private int _lastCompressedTurnIndex = -1;
+        /// <summary>最近一次执行压缩的用户轮次；实际状态由 <see cref="_history"/> 持有。</summary>
+        private int _lastCompressedTurnIndex
+        {
+            get => _history.LastCompressedTurnIndex;
+            set => _history.LastCompressedTurnIndex = value;
+        }
 
         /// <summary>是否需要在本次完整对话结束后提示用户切换新对话。</summary>
         private bool _conversationResetNoticePending;
 
-        /// <summary>从会话持久化恢复、等待 compressor 初始化后注入的摘要。</summary>
-        private readonly List<CompressedTurnSummary> _pendingCompressedSummaries = new();
-
-        /// <summary>Token 估算校准系数（基于 API 实际 usage 的指数移动平均，1.0 = 无校准）</summary>
-        private double _calibrationFactor = 1.0;
+        /// <summary>
+        /// Token 估算校准系数（基于 API 实际 usage 的指数移动平均，1.0 = 无校准）。
+        /// 实际状态由 <see cref="_history"/> 持有。
+        /// </summary>
+        private double _calibrationFactor
+        {
+            get => _history.CalibrationFactor;
+            set => _history.CalibrationFactor = value;
+        }
 
         /// <summary>
-        /// 上一次已参与校准的 API prompt_tokens。
+        /// 上一次已参与校准的 API prompt_tokens；实际状态由 <see cref="_history"/> 持有。
         /// 同一份 usage 会被两条链路各上报一次（BaseAgent 工具循环内按轮上报、
         /// UI 层 RefreshConsumptionDisplay 收尾上报），若不做去重，同一 ratio 会被
         /// EMA 连续叠加两次（α=0.15），导致估算因子被过快拉向单次观测值并在并发下抖动。
         /// </summary>
-        private long _lastCalibratedPromptTokens;
+        private long _lastCalibratedPromptTokens
+        {
+            get => _history.LastCalibratedPromptTokens;
+            set => _history.LastCalibratedPromptTokens = value;
+        }
+#pragma warning restore IDE1006
 
         /// <summary>校准样本权重（EMA α 值，0.15 约等于最近 ~7 次调用的加权）</summary>
         private const double CalibrationAlpha = 0.15;
@@ -368,46 +406,32 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 注入上下文压缩服务。
-        /// 设置后，当 Token 超出预算时将自动调用压缩而非直接删除旧消息。
+        /// <para>
+        /// 压缩器本身是无状态策略，只负责「给定条目 → 产出摘要」；
+        /// 摘要的存储与生命周期由会话存储统一负责，因此更换实例不会影响已有摘要，
+        /// 也不再需要在换实例时克隆迁移。
+        /// </para>
         /// </summary>
         public void SetCompressor(ContextCompressorService? compressor)
         {
-            if (!ReferenceEquals(_compressor, compressor))
-            {
-                // 设置热重载会创建新的压缩器。必须先迁移旧摘要，
-                // 否则换语言/换模型等无关设置变更也会导致对话历史摘要消失。
-                var summaries = _compressor is { CompressedSummaries.Count: > 0 }
-                    ? _compressor.CompressedSummaries.Select(CloneCompressedSummary).ToList()
-                    : _pendingCompressedSummaries.Select(CloneCompressedSummary).ToList();
-
-                _pendingCompressedSummaries.Clear();
-                _pendingCompressedSummaries.AddRange(summaries);
-                _compressor = compressor;
-            }
-
-            if (_compressor != null)
-                _compressor.ReplaceSummaries(_pendingCompressedSummaries);
+            _compressor = compressor;
         }
 
         /// <summary>
-        /// 获取当前压缩摘要的持久化快照。
+        /// 获取当前压缩摘要的持久化快照（深拷贝，调用方可安全持有与修改）。
         /// </summary>
         public List<CompressedTurnSummary> GetCompressedSummariesSnapshot()
         {
-            var source = _compressor?.CompressedSummaries ?? _pendingCompressedSummaries;
-            return source.Select(CloneCompressedSummary).ToList();
+            return _history.CompressedSummaries.Select(CloneCompressedSummary).ToList();
         }
 
         /// <summary>
-        /// 从会话持久化恢复压缩摘要，并在 compressor 已初始化时立即注入。
+        /// 从会话持久化恢复压缩摘要。
+        /// 摘要直接写入会话存储，不再依赖压缩器实例是否已初始化。
         /// </summary>
         public void RestoreCompressedSummaries(IEnumerable<CompressedTurnSummary>? summaries)
         {
-            _pendingCompressedSummaries.Clear();
-            if (summaries != null)
-                _pendingCompressedSummaries.AddRange(summaries.Select(CloneCompressedSummary));
-
-            _compressor?.ReplaceSummaries(_pendingCompressedSummaries);
+            _history.ReplaceSummaries(summaries?.Select(CloneCompressedSummary));
             _cachedDynamicBlock = null;
         }
 
@@ -478,12 +502,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private bool IsSystemAndCompressedContextAtBudget()
         {
-            if (_compressor == null || TokenBudget <= 0)
+            if (TokenBudget <= 0)
                 return false;
 
             string? systemPrompt = _fixedSystemPrompt ?? BuildFinalSystemPrompt();
             int systemTokens = EstimateTokens(systemPrompt);
-            int compressedTokens = EstimateTokens(_compressor.GetCompressedContextText());
+            int compressedTokens = EstimateTokens(
+                ContextCompressorService.BuildCompressedContextText(_history.CompressedSummaries));
             int irreducibleTokens = (int)((systemTokens + compressedTokens) * _calibrationFactor);
             return irreducibleTokens >= TokenBudget;
         }
@@ -810,7 +835,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public List<ChatApiMessage> BuildApiMessages()
         {
-            return BuildApiMessagesCore(0);
+            return BuildRequest(RequestScope.Full);
         }
 
         /// <summary>
@@ -829,26 +854,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </remarks>
         public List<ChatApiMessage> BuildApiMessagesWithSubTaskPrompt(string userPrompt, string systemPrompt)
         {
-            // ── 复用主对话完整快照（稳定前缀 + 动态块 + 完整历史，含工具调用记录）──
-            var messages = BuildApiMessages();
-
-            // ── 尾部恒为 [user][system]，与主对话「user 在前、system 固定在最后」的签名保持一致 ──
-            if (messages.Count > 0 && messages[messages.Count - 1].Role == "system")
-            {
-                // 末尾已是 system（如主对话的 Agent 行为指令）：在其位置前插入 user 提示，
-                // 并以新对象替换原末尾 system——不修改原对象、不污染内部状态。
-                int last = messages.Count - 1;
-                messages.Insert(last, new ChatApiMessage { Role = "user", Content = userPrompt });
-                messages[last + 1] = new ChatApiMessage { Role = "system", Content = systemPrompt };
-            }
-            else
-            {
-                // 末尾非 system（含空列表）：直接追加 user + system 两条新消息。
-                messages.Add(new ChatApiMessage { Role = "user", Content = userPrompt });
-                messages.Add(new ChatApiMessage { Role = "system", Content = systemPrompt });
-            }
-
-            return messages;
+            return BuildRequest(RequestScope.SubTask(userPrompt, systemPrompt));
         }
 
         /// <summary>
@@ -1059,36 +1065,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private int FindMatchingEntryIndex(ChatApiMessage msg, int fromIndex, int entryLimit)
         {
-            int limit = Math.Min(entryLimit, _entries.Count);
-            for (int i = Math.Max(0, fromIndex); i < limit; i++)
-            {
-                var entry = _entries[i];
-                if (entry.Role != msg.Role)
-                    continue;
-
-                if (entry.Role == "tool")
-                {
-                    if (!string.Equals(entry.ToolCallId, msg.ToolCallId, StringComparison.Ordinal))
-                        continue;
-                }
-                else if (entry.Role == "assistant" && msg.ToolCalls is { Count: > 0 })
-                {
-                    var entryIds = entry.ToolCalls?.Select(tc => tc.Id).Where(id => !string.IsNullOrEmpty(id))
-                        .OrderBy(id => id, StringComparer.Ordinal).ToList()
-                        ?? new List<string?>();
-                    var msgIds = msg.ToolCalls.Select(tc => tc.Id).Where(id => !string.IsNullOrEmpty(id))
-                        .OrderBy(id => id, StringComparer.Ordinal).ToList();
-                    if (!entryIds.SequenceEqual(msgIds, StringComparer.Ordinal))
-                        continue;
-                }
-
-                if (!string.Equals(entry.Content ?? string.Empty, msg.Content ?? string.Empty, StringComparison.Ordinal))
-                    continue;
-
-                return i;
-            }
-
-            return -1;
+            return HistoryReconciler.TryMatch(msg, fromIndex, entryLimit, _entries);
         }
 
         /// <summary>
@@ -1152,40 +1129,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 判断一条 user 消息是否代表「真实用户轮次」。
-        ///
-        /// 规则：带「当前任务目标」前缀的（Handoff 任务提示、Edit 步骤提示）属于当前轮的执行内容，
-        /// 不是新轮次；其余一律视为真实轮次 —— 包括纯图片/附件的 multimodal 轮次（文本为空）。
-        /// </summary>
-        private static bool IsRealUserTurn(ChatApiMessage msg)
-        {
-            string? content = msg.Content;
-
-            // 纯图片/附件轮次：文本为空但带 content 块，仍是真实用户轮次
-            if (string.IsNullOrWhiteSpace(content))
-                return msg.MultimodalContent is { Count: > 0 };
-
-            string handoffPrefix = LocalizationService.Instance["system.agent.handoffTaskGoalPrefix"];
-            if (!string.IsNullOrWhiteSpace(handoffPrefix)
-                && content.StartsWith(handoffPrefix, StringComparison.Ordinal))
-            {
-                return false;
-            }
-
-            return true;
-        }
-
-        /// <summary>
         /// 构建仅包含稳定缓存前缀的 API 消息列表（固定 system prompt + 动态上下文块）。
         /// 不包含任何对话历史，供需要隔离历史的 Agent 阶段复用同一前缀，避免缓存失效。
         /// </summary>
         public List<ChatApiMessage> BuildContextPrefix()
         {
-            string? dynamicBlock = _cachedDynamicBlock ?? BuildDynamicContextBlock();
-            return BuildApiMessagesSnapshot(
-                startEntryIdx: 0,
-                dynamicBlock,
-                entryLimitOverride: 0);
+            return BuildRequest(RequestScope.PrefixOnly);
         }
 
         /// <summary>
@@ -1456,20 +1405,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private string? BuildDynamicContextBlock()
         {
-            var parts = new List<string>();
-
-            // 压缩摘要
-            if (_compressor != null)
-            {
-                string compressedText = _compressor.GetCompressedContextText();
-                if (!string.IsNullOrWhiteSpace(compressedText))
-                    parts.Add(compressedText);
-            }
-
-            if (parts.Count == 0)
-                return null;
-
-            return string.Join("\n\n", parts);
+            // 压缩摘要的唯一来源是会话存储；此处只做纯投影拼接，不持有任何副本。
+            string compressedText = ContextCompressorService.BuildCompressedContextText(_history.CompressedSummaries);
+            return string.IsNullOrWhiteSpace(compressedText) ? null : compressedText;
         }
 
         /// <summary>
@@ -1661,8 +1599,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                             toTurn,
                             compressionPrefix,
                             CancellationToken.None,
-                            targetSummaryTokens)).GetAwaiter().GetResult();
+                            targetSummaryTokens,
+                            _history.CompressedSummaries.Count > 0)).GetAwaiter().GetResult();
 
+                    // 摘要的唯一写入点是会话存储；压缩器只负责产出。
+                    _history.AppendSummary(summary);
                     _cachedDynamicBlock = BuildDynamicContextBlock();
                     Logger.Info($"[ContextCompression] 压缩第 {fromTurn}-{toTurn} 轮: " +
                         $"{removedTokens} → {summary.CompressedTokens} tokens (摘要)");
@@ -1704,26 +1645,179 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="maxTurns">保留的最大轮次数</param>
         public List<ChatApiMessage> BuildApiMessagesRecentTurns(int maxTurns)
         {
+            return BuildRequest(RequestScope.RecentTurns(maxTurns));
+        }
+
+        /// <summary>
+        /// 统一的请求消息构建入口。
+        /// <para>
+        /// 历史构建路径（全量 / 最近 N 轮 / 仅前缀 / 子任务）全部经由本方法；
+        /// scope 只决定「历史起始索引」与「尾部注入内容」，
+        /// 稳定前缀、动态块、压缩判定、缓存边界与条目转换由既有核心共用，行为与拆分前一致。
+        /// </para>
+        /// <para>
+        /// 说明：当前没有额外的装配开关，因此未引入 extras 参数；
+        /// 若后续出现「同时改历史区间与尾部」的需求，再扩展为 BuildRequest(scope, extras)。
+        /// </para>
+        /// </summary>
+        /// <param name="scope">装配范围，不能为 null。</param>
+        /// <returns>构建好的消息列表。</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="scope"/> 为 null。</exception>
+        public List<ChatApiMessage> BuildRequest(RequestScope scope)
+        {
+            if (scope == null)
+                throw new ArgumentNullException(nameof(scope));
+
+            // ── 分层回退：关闭装配层 V2 时走改造前的内联路径 ──
+            //    BuildLegacy 逐条复刻改造前四个方法体（不经 RequestScope 抽象），
+            //    用于定位「统一入口」本身引入的问题。
+            if (!ContextPipelineFlags.AssemblyV2)
+                return BuildLegacy(scope);
+
+            switch (scope.Kind)
+            {
+                case RequestScopeKind.PrefixOnly:
+                {
+                    string? dynamicBlock = _cachedDynamicBlock ?? BuildDynamicContextBlock();
+                    return BuildApiMessagesSnapshot(
+                        startEntryIdx: 0,
+                        dynamicBlock,
+                        entryLimitOverride: 0);
+                }
+
+                case RequestScopeKind.RecentTurns:
+                {
+                    int startEntryIdx = ResolveRecentTurnsStartIndex(scope.TurnCount);
+                    return BuildApiMessagesCore(startEntryIdx < 0 ? 0 : startEntryIdx);
+                }
+
+                case RequestScopeKind.SubTask:
+                {
+                    var messages = BuildApiMessagesCore(0);
+                    AppendSubTaskTail(
+                        messages,
+                        scope.SubTaskUserPrompt ?? string.Empty,
+                        scope.SubTaskSystemPrompt ?? string.Empty);
+                    return messages;
+                }
+
+                default:
+                    return BuildApiMessagesCore(0);
+            }
+        }
+
+        /// <summary>
+        /// 装配层 V2 关闭时的旧路径：逐条复刻改造前四个公开方法的内联实现。
+        /// <para>
+        /// 与 <see cref="BuildRequest"/> 的差别仅在于「不经 scope 抽象直接分派」，
+        /// 两者最终都落到 <c>BuildApiMessagesCore</c> / <c>BuildApiMessagesSnapshot</c>，
+        /// 因此回退只影响入口层，不改变六层顺序与缓存边界。
+        /// </para>
+        /// </summary>
+        /// <param name="scope">装配范围，不能为 null。</param>
+        /// <returns>构建好的消息列表。</returns>
+        private List<ChatApiMessage> BuildLegacy(RequestScope scope)
+        {
+            switch (scope.Kind)
+            {
+                case RequestScopeKind.PrefixOnly:
+                {
+                    string? dynamicBlock = _cachedDynamicBlock ?? BuildDynamicContextBlock();
+                    return BuildApiMessagesSnapshot(0, dynamicBlock, 0);
+                }
+
+                case RequestScopeKind.RecentTurns:
+                {
+                    if (TurnCount <= scope.TurnCount)
+                        return BuildApiMessagesCore(0);
+
+                    int turnsToSkip = TurnCount - scope.TurnCount;
+                    int userCount = 0;
+                    int startEntryIdx = 0;
+                    for (int i = 0; i < _entries.Count; i++)
+                    {
+                        if (_entries[i].Role == "user")
+                        {
+                            userCount++;
+                            if (userCount > turnsToSkip)
+                            {
+                                startEntryIdx = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    return BuildApiMessagesCore(startEntryIdx);
+                }
+
+                case RequestScopeKind.SubTask:
+                {
+                    var messages = BuildApiMessagesCore(0);
+                    AppendSubTaskTail(
+                        messages,
+                        scope.SubTaskUserPrompt ?? string.Empty,
+                        scope.SubTaskSystemPrompt ?? string.Empty);
+                    return messages;
+                }
+
+                default:
+                    return BuildApiMessagesCore(0);
+            }
+        }
+
+        /// <summary>
+        /// 计算「最近 N 轮」的起始条目索引。
+        /// </summary>
+        /// <param name="maxTurns">保留的用户轮数。</param>
+        /// <returns>起始索引；返回 -1 表示现有轮数未超出，可走全量。</returns>
+        private int ResolveRecentTurnsStartIndex(int maxTurns)
+        {
             if (TurnCount <= maxTurns)
-                return BuildApiMessages();
+                return -1;
 
             int turnsToSkip = TurnCount - maxTurns;
             int userCount = 0;
-            int startEntryIdx = 0;
             for (int i = 0; i < _entries.Count; i++)
             {
                 if (_entries[i].Role == "user")
                 {
                     userCount++;
                     if (userCount > turnsToSkip)
-                    {
-                        startEntryIdx = i;
-                        break;
-                    }
+                        return i;
                 }
             }
 
-            return BuildApiMessagesCore(startEntryIdx);
+            return 0;
+        }
+
+        /// <summary>
+        /// 在消息尾部追加子任务提示，保证尾部签名恒为 [user][system]。
+        /// <para>
+        /// 末尾原为 system 时以新对象替换（不修改原对象），否则直接追加两条。
+        /// 这些提示与子任务返回结果一律不落库，避免污染下一轮主对话历史。
+        /// </para>
+        /// </summary>
+        /// <param name="messages">待修改的消息列表，不能为 null。</param>
+        /// <param name="userPrompt">子任务 user 提示。</param>
+        /// <param name="systemPrompt">子任务 system 指令。</param>
+        /// <exception cref="ArgumentNullException"><paramref name="messages"/> 为 null。</exception>
+        private static void AppendSubTaskTail(
+            List<ChatApiMessage> messages, string userPrompt, string systemPrompt)
+        {
+            if (messages == null)
+                throw new ArgumentNullException(nameof(messages));
+
+            if (messages.Count > 0 && messages[messages.Count - 1].Role == "system")
+            {
+                int last = messages.Count - 1;
+                messages.Insert(last, new ChatApiMessage { Role = "user", Content = userPrompt });
+                messages[last + 1] = new ChatApiMessage { Role = "system", Content = systemPrompt };
+            }
+            else
+            {
+                messages.Add(new ChatApiMessage { Role = "user", Content = userPrompt });
+                messages.Add(new ChatApiMessage { Role = "system", Content = systemPrompt });
+            }
         }
 
         /// <summary>
@@ -2096,8 +2190,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     .Count(),
                 ToolCallCount = entries.Sum(e => e.ToolCalls?.Count ?? 0),
                 SystemPromptTokens = EstimateTokens(_systemPrompt),
-                CompressedTurns = _compressor?.CompressedSummaries.Count ?? 0,
-                CompressedSummaryTokens = _compressor?.TotalCompressedTokens ?? 0,
+                CompressedTurns = _history.CompressedSummaries.Count,
+                CompressedSummaryTokens = ContextCompressorService.SumCompressedTokens(_history.CompressedSummaries),
             };
 
             // 统计工具调用结果 token
@@ -2200,69 +2294,127 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 从完整消息列表恢复上下文（含 tool 消息）。
+        /// <para>
+        /// 兼容入口：内部复用旧格式迁移逻辑，先转成快照再一次性恢复，
+        /// 从而与「从旧会话文件迁移」采用完全相同的映射口径（system 归入冻结提示词、
+        /// tool 消息按相邻 assistant.tool_calls 关联、TurnIndex 逐 user 递增）。
+        /// </para>
         /// </summary>
+        /// <param name="fullHistory">旧格式的消息列表；null 或空表示清空上下文。</param>
         public void RestoreFullContext(List<ChatApiMessage> fullHistory)
         {
-            Clear();
-            foreach (var msg in fullHistory)
+            if (fullHistory == null || fullHistory.Count == 0)
             {
-                switch (msg.Role)
-                {
-                    case "user":
-                        // ── 区分「真实用户轮次」与「请求侧注入的 user」──
-                        //     真实轮次在落库时带「本轮用户需求」前缀（AddUserMessage 写入）；
-                        //     Handoff 任务提示 / Edit 步骤提示带「当前任务目标」前缀，
-                        //     它们属于当前轮的执行内容，不是新轮次。
-                        //     若不区分，恢复后每个步骤提示都会被算作一轮，污染轮次统计。
-                        if (IsRealUserTurn(msg))
-                            AddUserMessage(msg.Content ?? string.Empty, msg.MultimodalContent);
-                        else
-                            AddCustomMessage("user", msg.Content ?? string.Empty, CurrentTurnIndex);
-                        break;
-                    case "assistant":
-                        AddAssistantMessage(msg.Content, msg.ReasoningContent, msg.ToolCalls);
-                        break;
-                    case "tool":
-                        if (!string.IsNullOrEmpty(msg.ToolCallId))
-                            AddToolResult(msg.ToolCallId!, msg.Name ?? "unknown", msg.Content ?? string.Empty, msg.MultimodalContent);
-                        break;
-                    case "system":
-                        AddCustomMessage("system", msg.Content ?? string.Empty);
-                        break;
-                }
+                Reset();
+                return;
             }
-        }
 
-        /// <summary>
-        /// 从持久化的 ChatApiMessage 列表恢复上下文。
-        /// 用于会话切换时重建上下文。
-        /// </summary>
-        public void RestoreFromHistory(List<ChatApiMessage> history)
-        {
-            Clear();
-            foreach (var msg in history)
+            var legacySession = new ChatSession { ApiHistory = fullHistory };
+            var snapshot = legacySession.UpgradeLegacyHistory();
+            if (snapshot == null)
             {
-                if (msg.Role == "user")
-                {
-                    if (IsRealUserTurn(msg))
-                        AddUserMessage(msg.Content ?? string.Empty, msg.MultimodalContent);
-                    else
-                        AddCustomMessage("user", msg.Content ?? string.Empty, CurrentTurnIndex);
-                }
-                else if (msg.Role == "assistant")
-                {
-                    AddAssistantMessage(msg.Content, msg.ReasoningContent);
-                }
+                Reset();
+                return;
             }
+
+            Restore(snapshot);
         }
 
         /// <summary>
         /// 清空所有上下文。
+        /// 单点转发到 <see cref="Reset"/>，避免逐字段手工清理时遗漏新增状态。
         /// </summary>
         public void Clear()
         {
-            _entries.Clear();
-            _estimatedTokens = 0;
+            Reset();
+        }
+
+        /// <summary>
+        /// 导出当前会话的完整快照：存储状态（条目 / 摘要 / 游标）+ 会话级上下文配置。
+        /// 快照是持久化与跨会话恢复的唯一载体，一次导出即包含全部权威状态。
+        /// </summary>
+        /// <param name="treeDataJson">对话分支树的序列化 JSON；由界面层传入，保证树与历史来自同一次导出。</param>
+        /// <returns>可持久化的快照实例。</returns>
+        public SessionHistorySnapshot ExportSnapshot(string? treeDataJson = null)
+        {
+            var snapshot = new SessionHistorySnapshot
+            {
+                NextEntryId = _history.NextEntryId,
+                LastCompressedEntryId = _history.LastCompressedEntryId,
+                CurrentTurnIndex = _history.CurrentTurnIndex,
+                LastCompressedTurnIndex = _history.LastCompressedTurnIndex,
+                EstimatedTokens = _history.EstimatedTokens,
+                CalibrationFactor = _history.CalibrationFactor,
+                LastCalibratedPromptTokens = _history.LastCalibratedPromptTokens,
+                FixedSystemPrompt = _fixedSystemPrompt,
+                MemoryContext = _memoryContext,
+                SkillContext = _skillContext,
+                AlwaysInjectSkillsContext = _alwaysInjectSkillsContext,
+                IdeContext = _ideContext,
+                SolutionContext = _solutionContext,
+                WorkspaceRoot = _workspaceRoot,
+                TreeDataJson = treeDataJson,
+                Usage = _history.Usage.Clone(),
+            };
+
+            foreach (var entry in _history.Entries)
+                snapshot.Entries.Add(ContextEntryDto.FromEntry(entry));
+
+            foreach (var summary in _history.CompressedSummaries)
+                snapshot.CompressedSummaries.Add(summary);
+
+            return snapshot;
+        }
+
+        /// <summary>
+        /// 用快照整体恢复会话状态：条目、压缩摘要、全部游标与会话级上下文配置。
+        /// 条目按快照原样还原，保留 <c>EntryId</c> / <c>TurnIndex</c> / <c>Replay</c> 语义，
+        /// 因此恢复时无需再依据内容前缀猜测「是否真实用户轮次」。
+        /// </summary>
+        /// <param name="snapshot">由 <see cref="ExportSnapshot"/> 或老数据迁移产出的快照。</param>
+        /// <exception cref="ArgumentNullException"><paramref name="snapshot"/> 为 null。</exception>
+        public void Restore(SessionHistorySnapshot snapshot)
+        {
+            if (snapshot == null)
+                throw new ArgumentNullException(nameof(snapshot));
+
+            var entries = new List<ContextEntry>(snapshot.Entries.Count);
+            foreach (var dto in snapshot.Entries)
+                entries.Add(dto.ToEntry());
+
+            _history.ReplaceEntries(entries);
+            _history.ReplaceSummaries(snapshot.CompressedSummaries);
+
+            _history.NextEntryId = snapshot.NextEntryId;
+            _history.LastCompressedEntryId = snapshot.LastCompressedEntryId;
+            _history.CurrentTurnIndex = snapshot.CurrentTurnIndex;
+            _history.LastCompressedTurnIndex = snapshot.LastCompressedTurnIndex;
+            _history.EstimatedTokens = snapshot.EstimatedTokens;
+            _history.CalibrationFactor = snapshot.CalibrationFactor;
+            _history.LastCalibratedPromptTokens = snapshot.LastCalibratedPromptTokens;
+
+            _fixedSystemPrompt = snapshot.FixedSystemPrompt;
+            _memoryContext = snapshot.MemoryContext;
+            _skillContext = snapshot.SkillContext;
+            _alwaysInjectSkillsContext = snapshot.AlwaysInjectSkillsContext;
+            _ideContext = snapshot.IdeContext;
+            _solutionContext = snapshot.SolutionContext;
+            _workspaceRoot = snapshot.WorkspaceRoot;
+
+            _history.ReplaceUsage(snapshot.Usage);
+
+            _cacheSnapshotEntryIndex = null;
+            _cachedDynamicBlock = null;
+        }
+
+        /// <summary>
+        /// 一次性重置会话状态。
+        /// 与 <see cref="Clear"/> 行为一致，但存储侧状态由 <see cref="SessionHistory.Reset"/> 统一归零，
+        /// 避免新增字段时遗漏手工清理。
+        /// </summary>
+        public void Reset()
+        {
+            _history.Reset();
             _systemPrompt = null;
             _fixedSystemPrompt = null;
             _ideContext = null;
@@ -2270,17 +2422,43 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             _skillContext = null;
             _alwaysInjectSkillsContext = null;
             _memoryContext = null;
-            _compressor?.Clear();
-            _pendingCompressedSummaries.Clear();
             _cacheSnapshotEntryIndex = null;
             _cachedDynamicBlock = null;
-            _nextEntryId = 0;
-            _lastCompressedEntryId = 0;
-            _lastCompressedTurnIndex = -1;
-            _currentTurnIndex = 0;
             _conversationResetNoticePending = false;
-            // 新会话的校准去重标记需复位，否则首个 usage 若与上一会话末次值相同会被误判重复
-            _lastCalibratedPromptTokens = 0;
+        }
+
+        /// <summary>
+        /// 把一次调用的用量增量累加进会话级计数器。
+        /// </summary>
+        /// <param name="delta">本次增量；null 时不做任何修改。</param>
+        public void ApplyUsageDelta(SessionUsageCounters? delta)
+        {
+            if (delta == null)
+                return;
+
+            var usage = _history.Usage;
+            usage.CacheHitTokens += delta.CacheHitTokens;
+            usage.CacheMissTokens += delta.CacheMissTokens;
+            usage.PromptTokens += delta.PromptTokens;
+            usage.CompletionTokens += delta.CompletionTokens;
+            usage.CostYuan += delta.CostYuan;
+            usage.CostUsd += delta.CostUsd;
+            usage.OfficialSearchCount += delta.OfficialSearchCount;
+            usage.OfficialFetchCount += delta.OfficialFetchCount;
+            usage.OfficialOcrPageCount += delta.OfficialOcrPageCount;
+        }
+
+        /// <summary>
+        /// 用外部权威快照整体覆盖会话级用量计数器。
+        /// 用于界面层把服务端累计值同步进会话，避免逐字段分别写入造成不一致。
+        /// </summary>
+        /// <param name="snapshot">最新累计值；null 时忽略。</param>
+        public void AbsorbUsageSnapshot(SessionUsageCounters? snapshot)
+        {
+            if (snapshot == null)
+                return;
+
+            _history.ReplaceUsage(snapshot.Clone());
         }
 
         /// <summary>
@@ -2291,8 +2469,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             _entries.Clear();
             _estimatedTokens = 0;
-            _compressor?.Clear();
-            _pendingCompressedSummaries.Clear();
+            _history.ClearSummaries();
             _cacheSnapshotEntryIndex = null;
             _cachedDynamicBlock = null;
             _nextEntryId = 0;

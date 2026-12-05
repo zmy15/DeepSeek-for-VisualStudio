@@ -127,11 +127,38 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             try
             {
                 var json = JsonSerializer.Serialize(container, JsonOptions);
-                File.WriteAllText(filePath, json, Encoding.UTF8);
+
+                // 原子写：先写同目录临时文件，再替换正式文件。
+                // 直接在目标文件上覆盖写，一旦进程在写盘途中被强杀就会留下半截 JSON，
+                // 下次加载会整体失败，用户视角是「历史全丢」。
+                string tempPath = filePath + ".tmp";
+                File.WriteAllText(tempPath, json, Encoding.UTF8);
+
+                if (File.Exists(filePath))
+                {
+                    File.Replace(tempPath, filePath, null);
+                }
+                else
+                {
+                    File.Move(tempPath, filePath);
+                }
+
                 Logger.Info($"会话已保存 ({container.Sessions.Count} 个会话) → {Path.GetFileName(filePath)}");
             }
             catch (Exception ex)
             {
+                // 失败时清理残留临时文件，避免下次误判为有效数据
+                try
+                {
+                    string tempPath = filePath + ".tmp";
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch (Exception)
+                {
+                    // 清理失败不影响主流程的错误上报
+                }
+
                 Logger.Error(LocalizationService.Instance["session.saveFailed"], ex);
             }
         }
@@ -329,11 +356,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (session == null) return true;
 
-            // 有 TreeData → 使用过
+            // 新格式：快照中已有条目或树 → 使用过
+            var history = session.History;
+            if (history != null)
+            {
+                if (history.Entries is { Count: > 0 }) return false;
+                if (!string.IsNullOrWhiteSpace(history.TreeDataJson)) return false;
+            }
+
+            // 兼容旧格式：有 TreeData → 使用过
             if (!string.IsNullOrWhiteSpace(session.TreeDataJson)) return false;
 
-            // 有 API 历史记录 → 使用过
-            if (session.ApiHistory.Count > 0) return false;
+            // 兼容旧格式：有 API 历史记录 → 使用过。
+            // 用模式匹配而非直接取 Count，避免旧文件显式写入 "apiHistory": null 时的空引用
+            // （该异常会被加载入口吞掉，最终表现为「历史全空」）。
+            if (session.ApiHistory is { Count: > 0 }) return false;
 
             // 已有标题（AI 生成或回退标题）→ 使用过。
             // 注意：这里**不能**拿标题与当前语言的「新对话」文案比较 ——

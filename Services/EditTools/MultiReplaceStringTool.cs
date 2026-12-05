@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -23,7 +24,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
 
         protected override string ToolName => "multi_replace_string_in_file";
 
-        public MultiReplaceStringTool(DeepSeekApiService apiService, string workspaceRoot)
+        public MultiReplaceStringTool(DeepSeekProvider apiService, string workspaceRoot)
             : base(apiService, workspaceRoot)
         {
             _healing = new EditFileHealing(apiService);

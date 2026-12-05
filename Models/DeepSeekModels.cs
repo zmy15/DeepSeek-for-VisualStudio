@@ -1,3 +1,5 @@
+using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -878,15 +880,21 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public bool HasEmptyTitle => string.IsNullOrWhiteSpace(Title);
 
         /// <summary>
-        /// API 级别的完整对话历史（含 tool 消息、reasoning_content 等）。
-        /// 用于完整恢复上下文。
+        /// 会话历史的唯一持久化载体：条目、压缩摘要、游标、会话级上下文配置、树与用量汇总于一处。
+        /// 保存与恢复都只经由这一个字段完成，不再需要在多个字段之间保持一致。
+        /// </summary>
+        [DataMember]
+        public SessionHistorySnapshot? History { get; set; }
+
+        /// <summary>
+        /// 已废弃：仅为读取旧会话文件保留，新代码一律使用 <see cref="History"/>。
+        /// 保留该属性是为了让序列化器能反序列化历史文件，写入时不再填充。
         /// </summary>
         [DataMember]
         public List<ChatApiMessage> ApiHistory { get; set; } = new();
 
         /// <summary>
-        /// 已生成的上下文压缩摘要。ApiHistory 中只保留未压缩条目，
-        /// 因此摘要必须单独持久化，否则重启后动态上下文会丢失压缩结果。
+        /// 已废弃：压缩摘要已并入 <see cref="History"/>。
         /// </summary>
         [DataMember]
         public List<CompressedTurnSummary> CompressedSummaries { get; set; } = new();
@@ -908,11 +916,156 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public DateTime LastActiveAt { get; set; } = DateTime.Now;
 
         /// <summary>
-        /// 树结构的 JSON 序列化数据。
-        /// 包含所有 user/assistant 消息，是对话的唯一权威数据源。
+        /// 已废弃：树 JSON 已并入 <see cref="History"/>。
+        /// 仅为读取旧会话文件保留；树本身仍由界面层的 ConversationTree 独立持有。
         /// </summary>
         [DataMember]
         public string? TreeDataJson { get; set; }
+
+        /// <summary>
+        /// 把旧格式（<see cref="ApiHistory"/> / <see cref="CompressedSummaries"/> / <see cref="TreeDataJson"/>）
+        /// 惰性迁移为单一快照。
+        /// <para>
+        /// 仅在 <see cref="History"/> 为 null 且存在旧数据时执行；成功后不回写旧字段，
+        /// 由用户下次保存时自然以新格式落盘。迁移是幂等的：重复调用返回同一结果。
+        /// </para>
+        /// <para>
+        /// 轮次推导说明：旧格式未保存 TurnIndex，此处按「每遇到一条 user 消息递增」重建。
+        /// 这与运行时「Handoff 提示不新开轮次」的判定存在差异，但迁移只发生一次，
+        /// 且仅影响历史会话的轮次统计，不影响装配出的消息序列本身。
+        /// </para>
+        /// </summary>
+        /// <returns>迁移后的快照；无任何旧数据时返回 null。</returns>
+        internal SessionHistorySnapshot? UpgradeLegacyHistory()
+        {
+            if (History != null)
+                return History;
+
+            bool hasLegacyData = (ApiHistory is { Count: > 0 })
+                || (CompressedSummaries is { Count: > 0 })
+                || !string.IsNullOrWhiteSpace(TreeDataJson);
+            if (!hasLegacyData)
+                return null;
+
+            var snapshot = new SessionHistorySnapshot
+            {
+                TreeDataJson = TreeDataJson,
+                SchemaVersion = 1,
+                LastCompressedTurnIndex = -1,
+            };
+
+            if (CompressedSummaries != null)
+                snapshot.CompressedSummaries.AddRange(CompressedSummaries);
+
+            long nextEntryId = 1;
+            int turnIndex = 0;
+
+            foreach (var message in ApiHistory ?? new List<ChatApiMessage>())
+            {
+                if (message == null || string.IsNullOrEmpty(message.Role))
+                    continue;
+
+                bool isSystem = string.Equals(message.Role, "system", StringComparison.Ordinal);
+                bool isUser = string.Equals(message.Role, "user", StringComparison.Ordinal);
+
+                // 步骤提示（Handoff 任务目标 / Edit 步骤）属于当前轮的执行内容，不新开轮次。
+                bool isStepPrompt = isUser && IsHandoffStepPrompt(message);
+
+                int entryTurnIndex;
+                if (isSystem)
+                {
+                    // system 与原 RestoreFullContext 一致：作为普通条目保留且不归属任何轮次。
+                    // 不能收进 FrozenSystemPrompt —— 否则会与请求侧重建的稳定前缀重复，
+                    // 且像「身份边界提示」这类必须可持久化的 system 会直接从历史里消失。
+                    entryTurnIndex = -1;
+                }
+                else if (isUser && !isStepPrompt)
+                {
+                    entryTurnIndex = ++turnIndex;
+                }
+                else
+                {
+                    entryTurnIndex = turnIndex;
+                }
+
+                snapshot.Entries.Add(new ContextEntryDto
+                {
+                    EntryId = nextEntryId++,
+                    Role = message.Role,
+                    Content = message.Content,
+                    MultimodalContent = message.MultimodalContent,
+                    ReasoningContent = message.ReasoningContent,
+                    ToolCalls = message.ToolCalls,
+                    HasToolCalls = message.ToolCalls is { Count: > 0 },
+                    ToolCallId = message.ToolCallId,
+                    Name = message.Name,
+                    TurnIndex = entryTurnIndex,
+                    IsVolatileSnapshot = false,
+                    Replay = true,
+                });
+            }
+
+            snapshot.NextEntryId = nextEntryId;
+            snapshot.CurrentTurnIndex = turnIndex;
+            return snapshot;
+        }
+
+        /// <summary>
+        /// 判断一条 user 消息是否为「步骤提示」（Handoff 任务目标 / Edit 步骤），
+        /// 这类消息归属当前轮次、不新开轮次。
+        /// <para>
+        /// 判定规则与原 <c>ConversationContextManager.IsRealUserTurn</c> 保持一致：
+        /// 纯图片/附件轮次（文本为空但带内容块）仍算真实轮次；文本以任务目标前缀开头的才算步骤提示。
+        /// </para>
+        /// </summary>
+        /// <param name="message">待判定的消息，不能为 null。</param>
+        /// <returns>是步骤提示返回 true。</returns>
+        private static bool IsHandoffStepPrompt(ChatApiMessage message)
+        {
+            if (message.MultimodalContent is { Count: > 0 } && string.IsNullOrWhiteSpace(message.Content))
+                return false;
+
+            string content = message.Content ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(content))
+                return false;
+
+            string prefix = LocalizationService.Instance["system.agent.handoffTaskGoalPrefix"];
+            return !string.IsNullOrWhiteSpace(prefix)
+                && content.StartsWith(prefix, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 获取有效的树 JSON：优先新快照，回退旧字段。
+        /// 供界面层与评测导出等只读消费方统一取值，避免各自判断存储格式。
+        /// </summary>
+        [JsonIgnore]
+        public string? EffectiveTreeDataJson => History?.TreeDataJson ?? TreeDataJson;
+
+        /// <summary>
+        /// 获取有效的 API 消息序列：优先新快照条目，回退旧字段。
+        /// 只返回参与重放的条目，与上下文装配口径保持一致。
+        /// </summary>
+        [JsonIgnore]
+        public List<ChatApiMessage> EffectiveApiHistory
+        {
+            get
+            {
+                if (History == null)
+                    return ApiHistory ?? new List<ChatApiMessage>();
+
+                var messages = new List<ChatApiMessage>(History.Entries.Count);
+                for (int i = 0; i < History.Entries.Count; i++)
+                {
+                    var entry = History.Entries[i];
+                    if (!entry.Replay)
+                        continue;
+
+                    messages.Add(entry.ToApiMessage());
+                }
+
+                return messages;
+            }
+        }
 
         /// <summary>
         /// 尚未正常收尾的 Agent 任务标记。任务开始时写入，收尾（含异常/取消）时清除。

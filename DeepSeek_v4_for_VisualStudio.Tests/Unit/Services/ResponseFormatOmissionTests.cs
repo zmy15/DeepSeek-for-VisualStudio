@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using System.Net;
@@ -13,7 +14,7 @@ public class ResponseFormatOmissionTests
     {
         var handler = new CapturingHandler(
             """{"choices":[{"message":{"role":"assistant","content":"{}"}}]}""");
-        using var service = new DeepSeekApiService(
+        using var service = new DeepSeekProvider(
             new HttpClient(handler),
             "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com");
@@ -30,7 +31,7 @@ public class ResponseFormatOmissionTests
         var handler = new CapturingHandler(
             "data: {\"choices\":[{\"delta\":{\"content\":\"{}\"}}]}\n\ndata: [DONE]\n\n",
             "text/event-stream");
-        using var service = new DeepSeekApiService(
+        using var service = new DeepSeekProvider(
             new HttpClient(handler),
             "deepseek-v4-pro",
             baseUrl: "https://api.deepseek.com");

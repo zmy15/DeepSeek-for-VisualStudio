@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.BuiltInTools;
@@ -22,7 +23,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public abstract partial class BaseAgent : IDisposable
     {
-        protected readonly DeepSeekApiService _apiService;
+        protected readonly DeepSeekProvider _apiService;
         protected readonly List<AgentLogEntry> _logs = new();
 
         /// <summary>Agent 元数据定义</summary>
@@ -96,7 +97,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         internal string CurrentActivity { get; private set; } =
             LocalizationService.Instance["agent.currentActivity.notStarted"];
 
-        protected BaseAgent(DeepSeekApiService apiService, AgentType agentType)
+        protected BaseAgent(DeepSeekProvider apiService, AgentType agentType)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
             Definition = CreateDefinition(agentType);
@@ -841,7 +842,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
             else if (chunk.StartsWith("[CACHE]"))
             {
-                // Cache 统计信息 — 过滤，不混入正文
+                // 防御性过滤：本 Provider 已不再产生该前缀（缓存统计改走遥测），
+                // 但旧版本或外部兼容端点仍可能发送，这里继续丢弃以保证不污染正文。
             }
             else if (chunk.StartsWith(ConversationTitleChunkPrefix))
             {
@@ -855,7 +857,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         }
 
         /// <summary>
-        /// 判断 chunk 是否为正文内容（过滤 [THINKING]/[TOOL_CALL]/[CACHE] 等控制前缀）。
+        /// 判断 chunk 是否为正文内容（过滤 [THINKING]/[TOOL_CALL]/[CACHE] 等控制前缀与官方会话标题元数据）。
+        /// [CACHE] 已不由本 Provider 产生，此处保留判断作防御性兼容。
         /// </summary>
         private static bool IsContentChunk(string chunk)
         {

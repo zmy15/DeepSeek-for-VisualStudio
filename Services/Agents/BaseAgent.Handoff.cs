@@ -163,9 +163,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             string handoffMessage = sb.ToString();
             // ── 保留 context 中已有的 ActivePlan，仅在非 null 时覆盖 ──
             context.ActivePlan = effectivePlan ?? context.ActivePlan;
-            // 注：不再刷新 context.ConversationHistory。该字段在生产代码中没有任何读取方
-            //     （UI/Agent 都直接读 ContextManager），每次 Handoff 重建它只是一次 O(entries)
-            //     的无效分配，恰好落在交接关键路径上。
             // ── Planning 模式仅对 Edit/Build 等执行类 Agent 生效 ──
             if (handoff.TargetAgent == AgentType.Edit || handoff.TargetAgent == AgentType.Build)
                 context.IsPlanningMode = true;
