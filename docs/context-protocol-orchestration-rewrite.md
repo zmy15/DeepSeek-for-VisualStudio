@@ -8,7 +8,7 @@
 
 | 层 | 计划项 | 实际状态 |
 |---|---|---|
-| 协议层 | 6 条清洗规则抽规则集 | **已完成** |
+| 协议层 | 6 条清洗规则抽规则集 | **已完成并精简为 3 条**：管道保留 `ReasoningContentBackfill` / `ToolCallPairStrip` / `OrphanToolRemoval`；原「tool 缺 id」「空 assistant」「连续同角色」三条已上移到产出侧（写入不变量 + 写时合并 + 恢复入口规范化） |
 | 协议层 | 伪前缀改结构化事件 | **部分完成**：`[CACHE]` 已端到端移除并改遥测；`[THINKING]`/`[TOOL_CALL]` 仅完成**消费侧**事件化（`ChatStreamToSinkAsync`），产侧仍产出字符串前缀 |
 | 协议层 | `ChatStreamAsync` 拆四段 | **部分完成**：消息规范化已规则集化；请求构造 / SSE 解析仍内联 |
 | 协议层 | 删除 `DeepSeekApiService` | **已完成**（54 个文件改名为 `DeepSeekProvider`，门面文件已删除） |
@@ -16,7 +16,7 @@
 | 装配层 | 五套构建路径收敛为 `BuildRequest` | **已完成**（`RequestScope` + `BuildRequest(scope)` 唯一入口，4 个公开方法转薄包装；未引入 `RequestExtras`） |
 | 装配层 | 对账算法重写 | **已完成**（抽出 `HistoryReconciler.TryMatch`，规则与顺序游标保持等价） |
 | 编排层 | `ToolLoopState` + 12 终止策略 | **已完成**（类型、策略、评估器均有单测） |
-| 编排层 | 主循环接管状态对象 | **部分完成**：`loopState` 已承载轮次记录（`RecordRound`）；**终止判定仍由原有散落分支负责** |
+| 编排层 | 主循环接管状态对象 | **部分完成**：`loopState` 已承载轮次记录（`RecordRound`）；`ToolLoopTerminationEvaluator` 以**兜底**身份接入（`BaseAgent.ToolLoop.cs:1264-1283`），主终止路径仍由原有散落分支负责 |
 | 编排层 | 主循环瘦身 ≤200 行 | **未执行** |
 | 编排层 | `ToolDispatch` 四段拆分 | **部分完成**：`ToolResultShaper` 已接入裁剪入口、`AgentDiagnosticsSink` 已接入轮次上报；权限门控与分流未拆 |
 | 编排层 | `AgentContext` 字段收敛 | **已完成**（Handoff 五项转发至 `HandoffContext`） |
@@ -25,13 +25,13 @@
 
 | 旧实现 | 新实现 | 位置 |
 |---|---|---|
-| `ChatStreamAsync` 内 `:537-799` 的内联清洗（规则 1-6，260 余行） | `MessageNormalizer.Default.Normalize(messages, mode, context)` | `Services\Providers\Normalization\MessageNormalizer.cs` |
-| 规则 1「tool 必须有 tool_call_id」（原 `:555`） | `ToolCallIdRequiredRule` | `Normalization\Rules\ToolCallIdRequiredRule.cs` |
-| 规则 2「空 assistant 移除」（原 `:564`） | `EmptyAssistantRemovalRule` | `Normalization\Rules\EmptyAssistantRemovalRule.cs` |
-| 规则 3「补 reasoning_content」（原 `:580`） | `ReasoningContentBackfillRule` | `Normalization\Rules\ReasoningContentBackfillRule.cs` |
-| 规则 4「合并连续同角色」（原 `:591`） | `ConsecutiveSameRoleMergeRule` | `Normalization\Rules\ConsecutiveSameRoleMergeRule.cs` |
-| 规则 5「剥离未配对 tool_calls」（原 `:657`） | `ToolCallPairStripRule` | `Normalization\Rules\ToolCallPairStripRule.cs` |
-| 规则 6「移除孤立 tool」（原 `:755`） | `OrphanToolRemovalRule` | `Normalization\Rules\OrphanToolRemovalRule.cs` |
+| `ChatStreamAsync` 内 `:537-799` 的内联清洗（规则 1-6，260 余行） | `MessageNormalizer.Default.Normalize(messages, mode, context)`；管道现只注册规则 3/5/6 三条 | `Services\Providers\Normalization\MessageNormalizer.cs` |
+| 规则 1「tool 必须有 tool_call_id」（原 `:555`） | `ToolCallIdRequiredRule`（**已移出 Default 管道**；改由 `ConversationContextManager.TryCreateEntry:508` 写入侧拦截，规则类保留供恢复入口与单测使用） | `Normalization\Rules\ToolCallIdRequiredRule.cs` |
+| 规则 2「空 assistant 移除」（原 `:564`） | `EmptyAssistantRemovalRule`（**已移出 Default 管道**；由 `TryCreateEntry:508` 拒绝空壳 assistant） | `Normalization\Rules\EmptyAssistantRemovalRule.cs` |
+| 规则 3「补 reasoning_content」（原 `:580`） | `ReasoningContentBackfillRule`（**仍在管道内**） | `Normalization\Rules\ReasoningContentBackfillRule.cs` |
+| 规则 4「合并连续同角色」（原 `:591`） | `ConsecutiveSameRoleMergeRule`（**已移出 Default 管道**；由 `AddUserMessage:730` 写时合并与 `NormalizeRestoredEntries:2578` 负责） | `Normalization\Rules\ConsecutiveSameRoleMergeRule.cs` |
+| 规则 5「剥离未配对 tool_calls」（原 `:657`） | `ToolCallPairStripRule`（**仍在管道内**） | `Normalization\Rules\ToolCallPairStripRule.cs` |
+| 规则 6「移除孤立 tool」（原 `:755`） | `OrphanToolRemovalRule`（**仍在管道内**） | `Normalization\Rules\OrphanToolRemovalRule.cs` |
 | 无（原由 tools 是否为空隐含） | `ChatRequestMode.ToolEnabled / ToolDisabled` | `Normalization\ChatRequestMode.cs`（文件位于 `Request\` 目录，命名空间归入 `Normalization`） |
 | `[CACHE]` 伪前缀（产出 + 消费侧过滤） | `CacheHitTelemetrySink.Instance.OnCacheStats(...)`；产出侧已删除，消费侧保留防御性过滤 | `Services\Telemetry\CacheHitTelemetrySink.cs` |
 | `[THINKING]` / `[TOOL_CALL]` 字符串流（无事件模型） | `ChatStreamAsync` 新增 `StreamSink` 字段，三处产出点在 yield 字符串的同时投递 `ReasoningDeltaEvent` / `ToolCallDeltaEvent`；字符串通道保留（sink 为 null 时行为完全不变） | `Services\Providers\OpenAiCompatibleProvider.cs`、`Providers\Streaming\ChatStreamEvent.cs`、`IChatStreamSink.cs` |
@@ -73,19 +73,21 @@
 |---|---|---|
 | `ProtocolV2` | `OpenAiCompatibleProvider.ChatStreamAsync` | 跳过 `MessageNormalizer`，消息原样上行 |
 | `AssemblyV2` | `ConversationContextManager.BuildRequest` | 走 `BuildLegacy`（逐条复刻改造前四方法的内联实现） |
-| `OrchestrationV2` | `BaseAgent.ToolLoop.CallAiWithToolLoopAsync` | 不记录 `ToolLoopState`、不上报诊断，等价改造前 |
+| `OrchestrationV2` | `BaseAgent.ToolLoop.CallAiWithToolLoopAsync` | 不记录 `ToolLoopState`、不上报诊断，且**跳过终止评估器兜底** |
 
 **回退语义**：回退是「绕过新结构」，不是「恢复旧代码」。协议层的 260 行内联清洗已删除，因此
 `ProtocolV2=false` 只表示不做清洗，不等于回到旧内联实现。三个开关仅用于排障定位，**不可作为长期兼容手段**。
 
-`OrchestrationV2` 不影响终止行为——终止判定目前仍由主循环原有分支负责。
+`OrchestrationV2` 控制评估器兜底是否生效：开启时（默认 `true`）在旧分支未终止的情况下追加一层 12 策略评估
+（`BaseAgent.ToolLoop.cs:1264-1283`），命中即置 `loopDetected = true` 并跳出循环；关闭则跳过该兜底。
+**因此它影响终止行为**——影响的是兜底而非主路径，不等于「无影响」。
 
 
 ## 5. 风险与对策
 
 | 风险 | 等级 | 现状与对策 |
 |---|---|---|
-| 终止策略拆分 | 最高 | 12 个策略已独立成类，顺序由单测固定（`DefaultEvaluator_OrderIsFixed`）；策略**尚未接管主循环**，故当前零运行时影响 |
+| 终止策略拆分 | 最高 | 12 个策略已独立成类，顺序由单测固定（`DefaultEvaluator_OrderIsFixed`）；策略**以兜底身份接入主循环**（`BaseAgent.ToolLoop.cs:1264-1283`，`ReasoningLoopRetry` 排除），命中即终止——**不是零运行时影响**，但主终止路径仍由旧分支负责 |
 | 对账语义变更 | 高 | `HistoryReconciler` 与旧实现规则逐条等价（角色 + 工具标识 + 内容 Ordinal 相等、`fromIndex` 起限 `entryLimit`），三条事故防护（压缩中不对账、上界用 `_entries.Count`、system 不补写）留在 `SyncSentMessagesToHistory` 未动；对账路径测试全绿 |
 | 装配层 `BuildRequest` 收敛 | 中 | 四入口改为薄包装，核心仍走原 `BuildApiMessagesCore` / `BuildApiMessagesSnapshot`，压缩判定与缓存边界未改；`BuildRequest` 单测与四组上下文测试（112 个用例）通过 |
 | `ToolDisabled` 下 reasoning 剥离 | 中 | **未实施**：`ReasoningContentBackfillRule` 两种模式均保持原补空语义，`messages` 与改造前一致 |

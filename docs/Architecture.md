@@ -464,9 +464,10 @@ JS→C# 消息统一经 `__sendToHost` 进入 `CoreWebView2_WebMessageReceived`�
 正文累积到 100 字符才产出，以减少迭代开销；另有独立的 120 秒读超时防止流挂起
 （这是必要的，因为 .NET Framework 4.7.2 的 `ReadLineAsync` 不接受取消令牌）。
 
-发送前，消息会经过一道清洗流程，且**全程操作深克隆**，因此调用方的 `ConversationContextManager`
-状态 —— 也就是前缀缓存 —— 不会被扰动。清洗规则会移除孤立的 `tool` 消息、删除空 assistant、
-回填 `reasoning_content`、合并连续同角色消息，并剥离会导致 400 错误的未配对工具调用。
+发送前，消息会经过一道规范化流程，且**全程操作深克隆**，因此调用方的 `ConversationContextManager`
+状态 —— 也就是前缀缓存 —— 不会被扰动。当前管道保留三条规则：回填 `reasoning_content`、
+剥离会导致 400 错误的未配对工具调用、移除找不到声明的孤立 `tool` 消息。
+「tool 缺 id」「空 assistant」「连续同角色」三类问题已改在**产出侧**消除，不再依赖发送前清理。
 
 网络失败统一按设置中的 `API 重试次数` 做指数退避（默认 3 次，1s / 2s / 4s…，0 表示不重试）；
 4xx（429 除外）不重试。响应体中的永久性错误码（如 `model_not_found`、`invalid_request_error`、
@@ -604,17 +605,19 @@ C/C++ 的上下文由 `CppBlockContextScanner` 纯文本扫描（先屏蔽注释
 
 ### 协议层：消息规范化规则集
 
-`OpenAiCompatibleProvider.ChatStreamAsync` 原先内联的 6 条消息清洗规则已抽为有序规则集，由
-`Services\Providers\Normalization\MessageNormalizer` 统一执行：
+`OpenAiCompatibleProvider.ChatStreamAsync` 原先内联的消息清洗已抽为有序规则集，由
+`Services\Providers\Normalization\MessageNormalizer` 统一执行。当前管道保留 3 条：
 
-1. `ToolCallIdRequiredRule` —— `role=tool` 必须有 `tool_call_id`
-2. `EmptyAssistantRemovalRule` —— assistant 既无 content 又无 tool_calls 时移除
-3. `ReasoningContentBackfillRule` —— 带工具调用的 assistant 缺失 `reasoning_content` 时补空串
-4. `ConsecutiveSameRoleMergeRule` —— 连续 user/assistant 合并（含视觉块与 tool_calls 合并）
-5. `ToolCallPairStripRule` —— 剥离未配对的 tool_calls
-6. `OrphanToolRemovalRule` —— 移除找不到 assistant 声明的 tool 消息
+1. `ReasoningContentBackfillRule` —— assistant 缺失 `reasoning_content` 时补空串（补协议必需字段）
+2. `ToolCallPairStripRule` —— 剥离未配对的 tool_calls
+3. `OrphanToolRemovalRule` —— 移除找不到 assistant 声明的 tool 消息
 
-规则顺序即语义，由单测 `MessageNormalizerTests.DefaultPipeline_RuleOrderIsFixed` 固定。管道在**深克隆副本**上执行，
+原「`role=tool` 必须有 `tool_call_id`」「移除空 assistant」「合并连续同角色」三条已上移到产出侧：
+由 `ConversationContextManager.TryCreateEntry`（`ConversationContextManager.cs:508`）的写入不变量与
+`AddUserMessage` 的写时合并（`:730`）保证不再产生，旧持久化数据则由恢复入口 `NormalizeRestoredEntries`
+（`:2578`）一次性修复。规则类文件全部保留，单测仍直接实例化它们验证逐条行为。
+
+规则顺序即语义，由单测 `MessageNormalizerTests.DefaultPipeline_RuleOrderIsFixed` 固定（现断言 3 条）。管道在**深克隆副本**上执行，
 绝不修改 `ConversationContextManager` 持有的实例（前缀缓存能持续命中的前提）。
 
 `reasoning_content` 的回传规则按官方协议建模为显式请求形态 `ChatRequestMode`：带工具时历史思维链必须全量回传
@@ -654,7 +657,13 @@ C/C++ 的上下文由 `CppBlockContextScanner` 纯文本扫描（先屏蔽注释
 
 **当前状态**：主循环已创建 `ToolLoopState` 并在每轮结束调用 `RecordRound` 记录本轮事实
 （工具调用签名、参数指纹、结果摘要、错误轮标记），同时上报 `AgentDiagnosticsSink.OnToolLoopRound`。
-**终止判定仍由原有散落分支负责**，因此评估器对运行时行为零影响。接管前需先给 `RepeatedToolCallPolicy`
+
+**终止判定主路径仍由主循环原有分支负责；`ToolLoopTerminationEvaluator` 以「兜底」身份接入**
+（`BaseAgent.ToolLoop.cs:1264-1283`，受 `ContextPipelineFlags.OrchestrationV2` 门控）：仅当上面所有旧分支都未终止时才评估，
+命中即置 `loopDetected = true` 并跳出循环。**它确实能终止循环，不是无影响的死代码，不要按「零影响」的前提删除。**
+`ReasoningLoopRetry` 被显式排除（`:1268`），因为其语义是「注入重试提示后继续」，交给评估器会误变成直接终止。
+
+评估器接管主路径前需先给 `RepeatedToolCallPolicy`
 补「同结果」维度——原逻辑在结果不同时会重置计数并继续（视为用户在修复问题），只按签名判定会提前终止。
 
 ### 编排层：Handoff 状态收敛
