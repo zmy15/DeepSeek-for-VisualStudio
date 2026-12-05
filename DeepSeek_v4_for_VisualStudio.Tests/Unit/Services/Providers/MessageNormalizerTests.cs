@@ -1,14 +1,19 @@
 using System.Collections.Generic;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization;
+using DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization.Rules;
 using FluentAssertions;
 using Xunit;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
 {
     /// <summary>
-    /// 消息规范化管道测试。
-    /// 覆盖 6 条规则的逐条语义、规则顺序、双请求模式差异，以及「不污染调用方实例」的浅克隆不变式。
+    /// 消息规范化测试。
+    /// <para>
+    /// 发送前管道现只保留三条规则（3 补 reasoning、5 剥离未配对 tool_calls、6 移除孤立 tool）；
+    /// 原规则 1/2/4 已上移到产出侧（写入不变量 + 写时合并 + 恢复入口规范化），
+    /// 因此这三条改为直测规则类，保留其逐条行为覆盖。
+    /// </para>
     /// </summary>
     public class MessageNormalizerTests
     {
@@ -27,27 +32,35 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
                                                       bool requiresReasoningReplay = false)
             => MessageNormalizer.Default.Normalize(input, mode, new NormalizationContext(requiresReasoningReplay));
 
-        /// <summary>规则 1：缺少 tool_call_id 的 tool 消息被移除。</summary>
+        /// <summary>
+        /// 规则 1：缺少 tool_call_id 的 tool 消息被移除。
+        /// 已移出 Default 管道（写入侧 TryCreateEntry 拦住这类消息），改为直测规则类。
+        /// </summary>
         [Fact]
         public void Rule1_ToolWithoutCallId_IsRemoved()
         {
             var messages = new List<ChatApiMessage> { User("q"), Tool(null!) };
 
-            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+            bool changed = new ToolCallIdRequiredRule().Apply(messages, new NormalizationContext(false));
 
-            result.Should().ContainSingle();
-            result[0].Role.Should().Be("user");
+            changed.Should().BeTrue();
+            messages.Should().ContainSingle();
+            messages[0].Role.Should().Be("user");
         }
 
-        /// <summary>规则 2：assistant 既无 content 又无 tool_calls 时被移除。</summary>
+        /// <summary>
+        /// 规则 2：assistant 既无 content 又无 tool_calls 时被移除。
+        /// 已移出 Default 管道（写入侧 TryCreateEntry 拦住这类消息），改为直测规则类。
+        /// </summary>
         [Fact]
         public void Rule2_EmptyAssistant_IsRemoved()
         {
             var messages = new List<ChatApiMessage> { User("q"), Assistant(null) };
 
-            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+            bool changed = new EmptyAssistantRemovalRule().Apply(messages, new NormalizationContext(false));
 
-            result.Should().ContainSingle();
+            changed.Should().BeTrue();
+            messages.Should().ContainSingle();
         }
 
         /// <summary>规则 3：带工具调用的 assistant 缺失 reasoning_content 时补空串。</summary>
@@ -88,19 +101,26 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
             result.Should().Contain(m => m.Role == "assistant" && m.ReasoningContent == null);
         }
 
-        /// <summary>规则 4：连续 user 消息按既有分隔线合并。</summary>
+        /// <summary>
+        /// 规则 4：连续 user 消息按既有分隔线合并。
+        /// 已移出 Default 管道（写入侧写时合并已保证不产生连续同角色），改为直测规则类。
+        /// </summary>
         [Fact]
         public void Rule4_ConsecutiveUser_MergedWithSeparator()
         {
             var messages = new List<ChatApiMessage> { User("first"), User("second") };
 
-            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+            bool changed = new ConsecutiveSameRoleMergeRule().Apply(messages, new NormalizationContext(false));
 
-            result.Should().ContainSingle();
-            result[0].Content.Should().Be("first\n\n---\n\nsecond");
+            changed.Should().BeTrue();
+            messages.Should().ContainSingle();
+            messages[0].Content.Should().Be("first\n\n---\n\nsecond");
         }
 
-        /// <summary>规则 4：连续 assistant 的工具调用按 id 合并而非覆盖。</summary>
+        /// <summary>
+        /// 规则 4：连续 assistant 的工具调用按 id 合并而非覆盖。
+        /// 已移出 Default 管道，改为直测规则类。
+        /// </summary>
         [Fact]
         public void Rule4_ConsecutiveAssistant_MergesToolCalls()
         {
@@ -113,9 +133,9 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
                 Tool("c2"),
             };
 
-            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+            new ConsecutiveSameRoleMergeRule().Apply(messages, new NormalizationContext(false));
 
-            var assistant = result.FindAll(m => m.Role == "assistant");
+            var assistant = messages.FindAll(m => m.Role == "assistant");
             assistant.Should().ContainSingle();
             assistant[0].ToolCalls.Should().HaveCount(2);
         }
@@ -175,7 +195,7 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
             input.Should().HaveCount(2);
         }
 
-        /// <summary>管道规则顺序必须固定，顺序改变会破坏前缀缓存与工具链配对语义。</summary>
+        /// <summary>管道规则顺序必须固定，顺序改变会破坏工具链配对语义。</summary>
         [Fact]
         public void DefaultPipeline_RuleOrderIsFixed()
         {
@@ -183,11 +203,9 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
             foreach (var rule in MessageNormalizer.Default.Rules)
                 names.Add(rule.Name);
 
+            // 规则 1/2/4 已上移到产出侧，管道只保留三条；5 剥离会新造孤儿，必须由 6 收尾。
             names.Should().Equal(
-                "ToolCallIdRequired",
-                "EmptyAssistantRemoval",
                 "ReasoningContentBackfill",
-                "ConsecutiveSameRoleMerge",
                 "ToolCallPairStrip",
                 "OrphanToolRemoval");
         }

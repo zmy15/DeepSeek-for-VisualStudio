@@ -1,5 +1,7 @@
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services.Context;
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
+using DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization.Rules;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
 using System.Collections.Generic;
@@ -467,7 +469,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 Role = Role,
                 Content = Content,
                 MultimodalContent = MultimodalContent,
-                ReasoningContent = ReasoningContent,
+                // assistant 的思维链字段永不写 null：带 tools 的请求要求历史 assistant 全量回传
+                // reasoning_content，字段为 null 会被序列化成缺字段 → 上游 HTTP 400。
+                // 统一归一化为空串后，发送前的规范化管道不再需要补写这一步。
+                ReasoningContent = Role == "assistant" ? ReasoningContent ?? string.Empty : ReasoningContent,
                 ToolCalls = ToolCalls,
                 HasToolCalls = HasToolCalls,
                 ToolCallId = ToolCallId,
@@ -476,6 +481,75 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 IsVolatileSnapshot = IsVolatileSnapshot,
                 Replay = Replay,
             };
+        }
+
+        /// <summary>
+        /// 尝试构造条目并校验写入不变量；违反则不分配 EntryId、不写入历史。
+        /// <para>
+        /// 两条不变量对应上游协议的硬要求（违反即 HTTP 400）：
+        /// ① tool 消息必须携带 tool_call_id；
+        /// ② assistant 消息 content 与 tool_calls 不能同时为空。
+        /// 在写入侧拦住它们，发送前的规范化管道就不必再清理这两类消息。
+        /// </para>
+        /// </summary>
+        /// <param name="Entry">成功时返回新条目；被拒绝时为 null。</param>
+        /// <param name="Role">消息角色。</param>
+        /// <param name="Content">文本内容。</param>
+        /// <param name="MultimodalContent">多模态内容块。</param>
+        /// <param name="ReasoningContent">思维链内容。</param>
+        /// <param name="ToolCalls">工具调用声明。</param>
+        /// <param name="HasToolCalls">是否声明了工具调用。</param>
+        /// <param name="ToolCallId">tool 消息对应的调用 id。</param>
+        /// <param name="Name">工具名。</param>
+        /// <param name="TurnIndex">归属轮次。</param>
+        /// <param name="IsVolatileSnapshot">是否为易变上下文快照。</param>
+        /// <param name="Replay">是否参与历史重放。</param>
+        /// <returns>条目合法并已构造时返回 <c>true</c>；被不变量拒绝时返回 <c>false</c>。</returns>
+        private bool TryCreateEntry(out ContextEntry? Entry,
+            string Role,
+            string? Content = null,
+            List<ChatContentPart>? MultimodalContent = null,
+            string? ReasoningContent = null,
+            List<ToolCall>? ToolCalls = null,
+            bool HasToolCalls = false,
+            string? ToolCallId = null,
+            string? Name = null,
+            int TurnIndex = -1,
+            bool IsVolatileSnapshot = false,
+            bool Replay = true)
+        {
+            Entry = null;
+
+            // 不变量 ①：tool 消息没有 tool_call_id 无法与任何 assistant 声明配对
+            if (string.Equals(Role, "tool", StringComparison.Ordinal) && string.IsNullOrEmpty(ToolCallId))
+            {
+                Logger.Warn("[ContextManager] 拒绝写入 tool 消息：缺少 tool_call_id（上游会返回 HTTP 400）");
+                return false;
+            }
+
+            // 不变量 ②：assistant 既无正文也无工具调用时是空壳消息，上游会拒绝
+            bool hasBody = !string.IsNullOrEmpty(Content) || MultimodalContent is { Count: > 0 };
+            bool declaresToolCalls = HasToolCalls || ToolCalls is { Count: > 0 };
+            if (string.Equals(Role, "assistant", StringComparison.Ordinal) && !hasBody && !declaresToolCalls)
+            {
+                Logger.Warn("[ContextManager] 拒绝写入 assistant 消息：content 与 tool_calls 同时为空（上游会返回 HTTP 400）");
+                return false;
+            }
+
+            Entry = CreateEntry(
+                Role: Role,
+                Content: Content,
+                MultimodalContent: MultimodalContent,
+                ReasoningContent: ReasoningContent,
+                ToolCalls: ToolCalls,
+                HasToolCalls: HasToolCalls,
+                ToolCallId: ToolCallId,
+                Name: Name,
+                TurnIndex: TurnIndex,
+                IsVolatileSnapshot: IsVolatileSnapshot,
+                Replay: Replay);
+
+            return true;
         }
 
         /// <summary>
@@ -643,6 +717,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 _cacheSnapshotEntryIndex = null;
             }
 
+            // ── 写时合并连续 user 消息（仅纯文本）──
+            //    连续 user 会让发送前的规则 4 不得不合并，改变消息内容并影响前缀缓存；
+            //    在写入侧就直接合并，保证 _entries 里不存在相邻同角色。
+            //    含多模态的轮次保持独立：视觉块需要字节级去重，这里不重复实现一套合并逻辑。
+            if (hasText
+                && !hasMultimodal
+                && _entries.Count > 0
+                && string.Equals(_entries[_entries.Count - 1].Role, "user", StringComparison.Ordinal)
+                && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 })
+            {
+                var lastUserEntry = _entries[_entries.Count - 1];
+                lastUserEntry.Content = string.IsNullOrWhiteSpace(lastUserEntry.Content)
+                    ? content
+                    : lastUserEntry.Content + ConsecutiveSameRoleMergeRule.MergeSeparator + content;
+
+                _estimatedTokens += EstimateTokens(content);
+                _cachedDynamicBlock = BuildDynamicContextBlock();
+                return;
+            }
+
             _currentTurnIndex = Math.Max(_currentTurnIndex, TurnCount) + 1;
             _entries.Add(CreateEntry(
                 Role: "user",
@@ -731,13 +825,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            _entries.Add(CreateEntry(
+            if (!TryCreateEntry(out var assistantEntry,
                 Role: "assistant",
                 Content: content,
                 ReasoningContent: reasoningContent,
                 ToolCalls: toolCalls,
                 HasToolCalls: toolCalls != null && toolCalls.Count > 0,
-                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount));
+                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount))
+            {
+                // 空壳 assistant 不落库：这正是发送前规则 2 原本要清理的消息
+                return;
+            }
+
+            _entries.Add(assistantEntry!);
             _estimatedTokens += EstimateTokens(content);
             if (!string.IsNullOrEmpty(reasoningContent))
                 _estimatedTokens += EstimateTokens(reasoningContent);
@@ -774,13 +874,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 });
             }
 
-            _entries.Add(CreateEntry(
+            if (!TryCreateEntry(out var toolEntry,
                 Role: "tool",
                 Content: result,
                 MultimodalContent: normalizedMultimodalContent,
                 ToolCallId: toolCallId,
                 Name: toolName,
-                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount));
+                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount))
+            {
+                // 缺 tool_call_id 的工具结果无法与 assistant 声明配对，落库只会让上游 400
+                return;
+            }
+
+            _entries.Add(toolEntry!);
             _estimatedTokens += EstimateTokens(result);
             _estimatedTokens += EstimateMultimodalTokens(normalizedMultimodalContent);
         }
@@ -992,7 +1098,49 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     && i > lastUserSentIndex;
                 bool isVolatile = IsVolatileSnapshotContent(msg.Content);
 
-                _entries.Add(CreateEntry(
+                // ── 同角色合并：历史里不能出现相邻 user/assistant ──
+                //    tool 角色连续是正常的（多个工具结果相邻），不参与合并。
+                //    任一方含多模态时保持独立：视觉块需要字节级去重，此处不重复实现一套合并逻辑。
+                bool mergeableRole = string.Equals(msg.Role, "user", StringComparison.Ordinal)
+                    || string.Equals(msg.Role, "assistant", StringComparison.Ordinal);
+                if (mergeableRole
+                    && _entries.Count > 0
+                    && string.Equals(_entries[_entries.Count - 1].Role, msg.Role, StringComparison.Ordinal)
+                    && msg.MultimodalContent is not { Count: > 0 }
+                    && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 })
+                {
+                    var lastSameRoleEntry = _entries[_entries.Count - 1];
+
+                    if (!string.IsNullOrWhiteSpace(msg.Content))
+                    {
+                        lastSameRoleEntry.Content = string.IsNullOrWhiteSpace(lastSameRoleEntry.Content)
+                            ? msg.Content
+                            : lastSameRoleEntry.Content + ConsecutiveSameRoleMergeRule.MergeSeparator + msg.Content;
+                    }
+
+                    // assistant 的 tool_calls 取并集：连续同角色常由「纯文本 + 工具调用」分两次写入造成，
+                    // 取并集才能保住两份声明的 tool_call_id，否则其后的 tool 消息会变成孤儿。
+                    if (msg.ToolCalls is { Count: > 0 })
+                    {
+                        lastSameRoleEntry.ToolCalls ??= new List<ToolCall>();
+                        foreach (var incomingCall in msg.ToolCalls)
+                        {
+                            bool alreadyDeclared = lastSameRoleEntry.ToolCalls
+                                .Any(existing => string.Equals(existing.Id, incomingCall.Id, StringComparison.Ordinal));
+                            if (!alreadyDeclared)
+                                lastSameRoleEntry.ToolCalls.Add(incomingCall);
+                        }
+                        lastSameRoleEntry.HasToolCalls = true;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(msg.ReasoningContent))
+                        lastSameRoleEntry.ReasoningContent = msg.ReasoningContent;
+
+                    cursor = _entries.Count;
+                    continue;
+                }
+
+                if (!TryCreateEntry(out var syncedEntry,
                     Role: msg.Role,
                     Content: msg.Content,
                     MultimodalContent: CloneContentParts(msg.MultimodalContent),
@@ -1003,7 +1151,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     Name: msg.Name,
                     TurnIndex: currentTurn,
                     IsVolatileSnapshot: isVolatile,
-                    Replay: !isTailSystem));
+                    Replay: !isTailSystem))
+                {
+                    continue;
+                }
+
+                _entries.Add(syncedEntry!);
 
                 cursor = _entries.Count;
                 appended++;
@@ -2382,6 +2535,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             foreach (var dto in snapshot.Entries)
                 entries.Add(dto.ToEntry());
 
+            // ── 旧数据入口的一次性结构规范化 ──
+            //    发送前的规范化管道已不再处理这四类问题（改由写入不变量与写时合并保证），
+            //    但持久化数据可能是旧版本写下的，必须在这里补齐，否则打开旧会话后首个请求即 400。
+            NormalizeRestoredEntries(entries);
+
             _history.ReplaceEntries(entries);
             _history.ReplaceSummaries(snapshot.CompressedSummaries);
 
@@ -2405,6 +2563,120 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             _cacheSnapshotEntryIndex = null;
             _cachedDynamicBlock = null;
+        }
+
+        /// <summary>
+        /// 对「从持久化数据恢复」的条目做一次性结构规范化。
+        /// <para>
+        /// 覆盖四类历史遗留缺陷：tool 缺 <c>tool_call_id</c>、assistant 无正文且无工具调用、
+        /// assistant 缺 <c>reasoning_content</c>、相邻同角色。
+        /// 运行时路径由 <see cref="TryCreateEntry"/> 的写入不变量与写时合并保证不再产生这些问题，
+        /// 因此该规范化只在恢复入口执行一次，发送前不再重复清洗。
+        /// </para>
+        /// </summary>
+        /// <param name="entries">恢复出的条目列表，就地修改。</param>
+        private static void NormalizeRestoredEntries(List<ContextEntry> entries)
+        {
+            if (entries == null || entries.Count == 0)
+                return;
+
+            int removed = 0;
+            int backfilled = 0;
+            int mergedCount = 0;
+
+            // ① tool 缺 tool_call_id：无法与任何 assistant 声明配对
+            removed += entries.RemoveAll(entry =>
+                string.Equals(entry.Role, "tool", StringComparison.Ordinal)
+                && string.IsNullOrEmpty(entry.ToolCallId));
+
+            // ② assistant 既无正文也无工具调用：空壳消息
+            removed += entries.RemoveAll(entry =>
+                string.Equals(entry.Role, "assistant", StringComparison.Ordinal)
+                && string.IsNullOrEmpty(entry.Content)
+                && entry.MultimodalContent is not { Count: > 0 }
+                && entry.ToolCalls is not { Count: > 0 });
+
+            // ③ assistant 缺 reasoning_content：归一化为空串（带 tools 的请求要求全量回传该字段）
+            foreach (var entry in entries)
+            {
+                if (string.Equals(entry.Role, "assistant", StringComparison.Ordinal)
+                    && entry.ReasoningContent == null)
+                {
+                    entry.ReasoningContent = string.Empty;
+                    backfilled++;
+                }
+            }
+
+            // ④ 相邻同角色（user / assistant）：合并而非保留，tool 连续是合法的
+            for (int i = entries.Count - 1; i > 0; i--)
+            {
+                var current = entries[i];
+                var previous = entries[i - 1];
+
+                bool sameMergeableRole =
+                    (string.Equals(current.Role, "user", StringComparison.Ordinal)
+                     && string.Equals(previous.Role, "user", StringComparison.Ordinal))
+                    || (string.Equals(current.Role, "assistant", StringComparison.Ordinal)
+                        && string.Equals(previous.Role, "assistant", StringComparison.Ordinal));
+                if (!sameMergeableRole)
+                    continue;
+
+                // 视觉块需要字节级去重，复用发送侧的同一实现，避免两套合并语义
+                if (current.MultimodalContent is { Count: > 0 } || previous.MultimodalContent is { Count: > 0 })
+                {
+                    previous.MultimodalContent = OpenAiCompatibleProvider.MergeUserContentParts(
+                        new ChatApiMessage
+                        {
+                            Role = previous.Role,
+                            Content = previous.Content,
+                            MultimodalContent = previous.MultimodalContent,
+                        },
+                        new ChatApiMessage
+                        {
+                            Role = current.Role,
+                            Content = current.Content,
+                            MultimodalContent = current.MultimodalContent,
+                        });
+                    previous.Content = null;
+                }
+                else if (!string.IsNullOrWhiteSpace(current.Content))
+                {
+                    previous.Content = string.IsNullOrWhiteSpace(previous.Content)
+                        ? current.Content
+                        : previous.Content + ConsecutiveSameRoleMergeRule.MergeSeparator + current.Content;
+                }
+
+                if (!string.IsNullOrWhiteSpace(current.ReasoningContent))
+                    previous.ReasoningContent = current.ReasoningContent;
+
+                // tool_calls 取并集：否则并入的那一方声明的 tool_call_id 会变成孤儿
+                if (current.ToolCalls is { Count: > 0 })
+                {
+                    previous.ToolCalls ??= new List<ToolCall>();
+                    foreach (var incomingCall in current.ToolCalls)
+                    {
+                        bool alreadyDeclared = previous.ToolCalls
+                            .Any(existing => string.Equals(existing.Id, incomingCall.Id, StringComparison.Ordinal));
+                        if (!alreadyDeclared)
+                            previous.ToolCalls.Add(incomingCall);
+                    }
+                    previous.HasToolCalls = true;
+                }
+
+                // 保留更宽松的语义：任一方参与重放 / 是易变快照，则合并后仍保留该属性
+                previous.Replay = previous.Replay || current.Replay;
+                previous.IsVolatileSnapshot = previous.IsVolatileSnapshot || current.IsVolatileSnapshot;
+
+                entries.RemoveAt(i);
+                mergedCount++;
+            }
+
+            if (removed > 0 || backfilled > 0 || mergedCount > 0)
+            {
+                Logger.Info(
+                    $"[ContextManager] 旧数据规范化：移除 {removed} 条无效条目、" +
+                    $"补 {backfilled} 条 reasoning_content、合并 {mergedCount} 组相邻同角色");
+            }
         }
 
         /// <summary>

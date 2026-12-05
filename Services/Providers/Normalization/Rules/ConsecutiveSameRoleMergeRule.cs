@@ -14,8 +14,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization.Rules
     /// </summary>
     public sealed class ConsecutiveSameRoleMergeRule : IMessageNormalizationRule
     {
-        /// <summary>合并多段文本时使用的分隔线，必须与重构前完全一致（前缀缓存依赖）。</summary>
-        private const string MergeSeparator = "\n\n---\n\n";
+        /// <summary>
+        /// 合并多段文本时使用的分隔线，必须与重构前完全一致（前缀缓存依赖）。
+        /// <para>
+        /// 提升为 <c>internal</c> 是为了让写入侧（<c>ConversationContextManager</c> 的写时合并）
+        /// 复用同一常量，避免两处各写一份字面量后悄悄漂移。
+        /// </para>
+        /// </summary>
+        internal const string MergeSeparator = "\n\n---\n\n";
 
         /// <inheritdoc />
         public string Name => "ConsecutiveSameRoleMerge";

@@ -14,8 +14,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization
     /// 这是前缀缓存能持续命中的前提。
     /// </para>
     /// <para>
-    /// 规则顺序即语义，禁止重排：1 移除无 id 的 tool → 2 移除空 assistant → 3 补 reasoning →
-    /// 4 合并连续同角色 → 5 剥离未配对 tool_calls → 6 移除孤立 tool。
+    /// 发送前保留三条：3 补 reasoning_content → 5 剥离未配对 tool_calls → 6 移除孤立 tool。
+    /// 第 3 条是「补协议必需字段」，直连 Provider 的调用方也依赖它；
+    /// 第 5、6 条守护配对完整性，顺序不可变（5 剥离会新造孤儿，必须由 6 收尾）。
+    /// </para>
+    /// <para>
+    /// 原规则 1/2/4（tool 缺 id、空 assistant、连续同角色）已上移到产出侧：
+    /// 由 <c>ConversationContextManager.TryCreateEntry</c> 的写入不变量与写时合并保证不再产生，
+    /// 旧持久化数据则在恢复入口 <c>Restore</c> 一次性规范化。
     /// </para>
     /// </summary>
     public sealed class MessageNormalizer
@@ -25,10 +31,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization
         /// <summary>默认管道实例（规则无状态，可安全复用）。</summary>
         public static MessageNormalizer Default { get; } = new MessageNormalizer(new IMessageNormalizationRule[]
         {
-            new ToolCallIdRequiredRule(),
-            new EmptyAssistantRemovalRule(),
+            // 规则 3（reasoning_content 补空串）保留：它是「补协议必需字段」而不是「清理违规消息」，
+            // 且直连 Provider 的路径（代码补全、benchmark）不经过 ConversationContextManager，
+            // 去掉后这些调用方在思考模式下会因缺字段返回 HTTP 400。
+            // 规则 1/2/4（tool 缺 id、空 assistant、连续同角色）已上移到产出侧，
+            // 旧持久化数据由 ConversationContextManager.Restore 一次性规范化。
+            // 顺序不可变：5 剥离未配对 tool_calls 会新造孤儿，由 6 收尾。
             new ReasoningContentBackfillRule(),
-            new ConsecutiveSameRoleMergeRule(),
             new ToolCallPairStripRule(),
             new OrphanToolRemovalRule(),
         });

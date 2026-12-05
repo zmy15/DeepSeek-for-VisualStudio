@@ -100,9 +100,10 @@ public class SyncCursorCascadeTests
 
         mgr.SyncSentMessagesToHistory(sent);
 
-        // 隔离漂移不能以"丢主流程消息"为代价：任务提示仍必须被记录并重放
+        // 隔离漂移不能以"丢主流程消息"为代价：任务提示仍必须被记录并重放。
+        // 它与末条 user（q2）同角色，写入侧会合并成同一条消息，因此按子串断言。
         var rebuilt = mgr.BuildApiMessages();
-        rebuilt.Should().Contain(m => m.Content == "[当前任务目标] Edit 步骤提示",
+        rebuilt.Should().Contain(m => (m.Content ?? string.Empty).Contains("[当前任务目标] Edit 步骤提示"),
             "主流程的 Handoff 任务提示不得因隔离前缀漂移而丢失");
     }
 }

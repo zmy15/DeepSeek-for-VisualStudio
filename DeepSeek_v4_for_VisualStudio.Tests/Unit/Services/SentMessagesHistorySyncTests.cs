@@ -94,8 +94,14 @@ public class SentMessagesHistorySyncTests
             Msg("user", "[本轮用户需求] 原始提问"),
             Msg("user", "[当前任务目标] Edit 步骤提示"));
 
-        // 真实用户轮次在落库时已写入「本轮用户需求」前缀，故只有任务提示属于脱节内容
-        mgr.SyncSentMessagesToHistory(sent).Should().Be(1);
+        // 真实用户轮次在落库时已写入「本轮用户需求」前缀，故只有任务提示属于脱节内容。
+        // 任务提示与末条 user 同角色，写入侧会合并而非新增条目，因此补写数为 0——但内容不得丢失。
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "同角色的脱节内容应合并进末条 user，而不是新增条目");
+
+        var rebuilt = mgr.BuildApiMessages();
+        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("[当前任务目标] Edit 步骤提示"))
+            .Should().Be(1, "合并后的内容必须仍在历史里");
+
         mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "重复对账不得重复写入");
     }
 

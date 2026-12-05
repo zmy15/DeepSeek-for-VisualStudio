@@ -770,15 +770,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     });
                     toolInsertPos++;
 
-                    // ── 同步 assistant 消息（含 tool_calls）到全局 ContextManager，确保重启后可恢复完整对话 ──
-                    //     子任务（persistToHistory=false）不落库：其提示词/返回结果不属于主流程对话。
-                    if (persistToHistory && Context?.ContextManager != null)
-                    {
-                        Context.ContextManager.AddAssistantMessage(
-                            contentBuilder.Length > 0 ? contentBuilder.ToString() : null,
-                            reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null,
-                            toolCalls);
-                    }
+                    // ── assistant 与工具结果必须原子成对写入 ──
+                    //    这里只捕获快照，实际落库推迟到本轮全部工具结果收集完成之后。
+                    //    若执行器在收集途中抛异常/被取消，历史里 assistant 与 tool 都未写入，
+                    //    不会留下「有 tool_calls 声明但缺 tool 结果」的残缺结构（上游会 400）。
+                    //    子任务（persistToHistory=false）仍不落库。
+                    string? persistedAssistantContent = contentBuilder.Length > 0 ? contentBuilder.ToString() : null;
+                    string? persistedAssistantReasoning = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null;
+                    var pendingToolPersists = new List<(string Id, string Name, string Content, List<ChatContentPart>? Parts)>();
+                    var contextManagerToPersist = persistToHistory ? Context?.ContextManager : null;
 
                     // ── 并行执行工具调用（带超时保护，长时工具使用更长超时，已去重）──
                     //    被白名单拦截的工具跳过执行，直接返回拒绝消息。
@@ -952,16 +952,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         messages.Insert(toolInsertPos, toolResultMessage);
                         toolInsertPos++;
 
-                        // ── 同步 tool 结果到全局 ContextManager，确保重启后可恢复完整对话 ──
+                        // ── 工具结果暂存：等本轮全部结果收集完成后与 assistant 一起批量落库 ──
                         //     图片等多模态块必须一并落库，否则下一次请求会把内容数组降级为字符串。
-                        //     子任务（persistToHistory=false）不落库。
-                        if (persistToHistory && Context?.ContextManager != null)
+                        if (contextManagerToPersist != null)
                         {
-                            Context.ContextManager.AddToolResult(
+                            pendingToolPersists.Add((
                                 tc.Id,
                                 tc.Function.Name,
                                 contextResult,
-                                toolResultMessage.MultimodalContent);
+                                toolResultMessage.MultimodalContent));
                         }
 
                         Logger.Info($"[Agent:{Definition.Name}] 工具 {tc.Function.Name} 返回: {(toolResult.Length > 200 ? toolResult.Substring(0, 200) + "..." : toolResult)}");
@@ -973,6 +972,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                             string resultSummary = BuiltInToolService.GetToolResultSummary(tc.Function.Name, resultText);
                             if (!string.IsNullOrWhiteSpace(resultSummary))
                                 AddLog("TOOLRESULT", resultSummary);
+                        }
+                    }
+
+                    // ── 批量落库：assistant 声明 + 全部工具结果一次写入 ──
+                    //    顺序与 messages 完全一致；缺 tool_call_id 的结果会被
+                    //    ConversationContextManager.TryCreateEntry 直接拒绝，不会留下孤儿 tool 消息。
+                    if (contextManagerToPersist != null)
+                    {
+                        contextManagerToPersist.AddAssistantMessage(
+                            persistedAssistantContent,
+                            persistedAssistantReasoning,
+                            toolCalls);
+
+                        foreach (var pendingTool in pendingToolPersists)
+                        {
+                            contextManagerToPersist.AddToolResult(
+                                pendingTool.Id,
+                                pendingTool.Name,
+                                pendingTool.Content,
+                                pendingTool.Parts);
                         }
                     }
 
