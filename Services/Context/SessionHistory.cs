@@ -23,15 +23,97 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         /// <summary>压缩摘要，按压缩先后排列。唯一权威实例。</summary>
         private readonly List<CompressedTurnSummary> _summaries = new();
 
-        /// <summary>
-        /// 条目的可变列表（过渡期入口）。
-        /// 仅供 <c>ConversationContextManager</c> 在收敛为原子方法之前使用，
-        /// 后续阶段应改为 AppendEntry / RemoveRangeBefore 等原子变更方法。
-        /// </summary>
-        internal List<ConversationContextManager.ContextEntry> MutableEntries => _entries;
-
         /// <summary>全部条目的只读视图。</summary>
         internal IReadOnlyList<ConversationContextManager.ContextEntry> Entries => _entries;
+
+        /// <summary>
+        /// 追加一条对话条目，并在同一次调用内完成 Token 记账。
+        /// <para>
+        /// 为什么把「结构变更」与「Token 记账」绑成一个操作：过去两者由调用方分别执行，
+        /// 新增写入路径一旦忘记累加估算值，使用率就会偏低、压缩迟迟不触发；
+        /// 忘记扣减则会让使用率虚高、提前压缩并丢掉本应保留的历史。
+        /// 收敛为单一入口后，这类遗漏不会再出现（条目列表已无法从外部直接增删）。
+        /// </para>
+        /// </summary>
+        /// <param name="entry">要追加的条目；调用方应已通过写入不变量校验。</param>
+        /// <param name="tokenDelta">
+        /// 该条目占用的估算 Token 增量（正数）。
+        /// 传 0 表示调用方随后会用整体重算覆盖本值，此时不要传真实值，否则会重复记账。
+        /// </param>
+        /// <exception cref="System.ArgumentNullException"><paramref name="entry"/> 为 null。</exception>
+        internal void AppendEntry(ConversationContextManager.ContextEntry entry, int tokenDelta = 0)
+        {
+            if (entry == null)
+                throw new System.ArgumentNullException(nameof(entry));
+
+            _entries.Add(entry);
+            EstimatedTokens += tokenDelta;
+        }
+
+        /// <summary>
+        /// 在指定位置插入一条对话条目，并同步完成 Token 记账。
+        /// 用于 volatile 上下文快照：它必须落在「当前 user 之前」，
+        /// 否则下一轮前缀缓存会在旧快照位置断裂。
+        /// </summary>
+        /// <param name="index">插入位置（0 基）。</param>
+        /// <param name="entry">要插入的条目。</param>
+        /// <param name="tokenDelta">该条目占用的估算 Token 增量（正数）。</param>
+        /// <exception cref="System.ArgumentNullException"><paramref name="entry"/> 为 null。</exception>
+        internal void InsertEntry(int index, ConversationContextManager.ContextEntry entry, int tokenDelta = 0)
+        {
+            if (entry == null)
+                throw new System.ArgumentNullException(nameof(entry));
+
+            _entries.Insert(index, entry);
+            EstimatedTokens += tokenDelta;
+        }
+
+        /// <summary>
+        /// 移除指定区间的条目，并同步完成 Token 记账。
+        /// </summary>
+        /// <param name="index">起始下标（0 基）。</param>
+        /// <param name="count">要移除的条目数；小于等于 0 时不做任何事（也不记账）。</param>
+        /// <param name="tokenDelta">
+        /// 被移除条目占用的估算 Token 增量的相反数（即负数）。
+        /// 传 0 表示调用方随后会用整体重算覆盖本值。
+        /// </param>
+        internal void RemoveRange(int index, int count, int tokenDelta = 0)
+        {
+            if (count <= 0)
+                return;
+
+            _entries.RemoveRange(index, count);
+            EstimatedTokens += tokenDelta;
+        }
+
+        /// <summary>
+        /// 移除单条对话条目，并同步完成 Token 记账。
+        /// </summary>
+        /// <param name="index">要移除的下标（0 基）。</param>
+        /// <param name="tokenDelta">该条目占用的估算 Token 增量的相反数（即负数）；0 表示随后整体重算。</param>
+        internal void RemoveAt(int index, int tokenDelta = 0)
+        {
+            _entries.RemoveAt(index);
+            EstimatedTokens += tokenDelta;
+        }
+
+        /// <summary>
+        /// 清空全部对话条目，并把 Token 估算归零。
+        /// 两者必须同进同退：只清列表不归零，
+        /// 会让新会话的使用率凭空继承旧值而立即触发压缩。
+        /// </summary>
+        internal void ClearEntries()
+        {
+            _entries.Clear();
+            EstimatedTokens = 0;
+        }
+
+        /// <summary>
+        /// 就地调整 Token 估算值，用于「条目内容被改写但列表结构不变」的场景
+        /// （如连续 user 消息的写时合并），这类操作没有对应的列表增删方法可承载记账。
+        /// </summary>
+        /// <param name="delta">增量；追加内容为正，截断内容为负。</param>
+        internal void AddEstimatedTokens(int delta) => EstimatedTokens += delta;
 
         /// <summary>全部压缩摘要的只读视图。</summary>
         internal IReadOnlyList<CompressedTurnSummary> CompressedSummaries => _summaries;

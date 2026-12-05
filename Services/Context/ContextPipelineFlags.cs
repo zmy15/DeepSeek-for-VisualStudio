@@ -23,6 +23,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         /// <para>
         /// 注意：旧的内联清洗代码已删除，关闭开关不会恢复它，仅在排障时用于排除规则集干扰。
         /// </para>
+        /// <para>
+        /// <b>关闭后的剩余防线（重要）</b>：<c>ProtocolV2=false</c> 时消息不经任何清洗，
+        /// 此时防止上游 HTTP 400 的只剩两条产出侧约束 ——
+        /// 写入不变量 <c>ConversationContextManager.TryCreateEntry</c>（拒绝缺 <c>tool_call_id</c>
+        /// 的 tool 消息、拒绝 content 与 tool_calls 同时为空的 assistant 消息），
+        /// 以及恢复入口 <c>NormalizeRestoredEntries</c> 对旧持久化数据的一次性规范化。
+        /// 也就是说：本次会话新产生的消息仍然合规，但<b>已存在的历史不会被重新整理</b>，
+        /// 规则 5（剥离未配对 tool_calls）/ 规则 6（移除孤立 tool）提供的配对兜底也会消失。
+        /// 因此该开关只应在「怀疑规则集本身误伤消息」时用于排障，<b>不可用于绕过 400</b>；
+        /// 若关闭后 400 反而消失，说明是规则实现有问题，应修规则而不是长期保留开关。
+        /// </para>
         /// </summary>
         public static bool ProtocolV2 { get; set; } = true;
 

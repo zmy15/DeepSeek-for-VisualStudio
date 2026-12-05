@@ -39,11 +39,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private readonly SessionHistory _history = new();
 
         /// <summary>
-        /// 内部对话历史存储（单一数据源）的读写入口。
-        /// 实际数据由 <see cref="_history"/> 持有；此处保留原字段名与 <c>List</c> 类型，
-        /// 使既有装配 / 压缩 / 对账逻辑在结构迁移期间无需改动即可继续工作。
+        /// 内部对话历史存储（单一数据源）的只读投影。
+        /// 写操作一律走 <see cref="SessionHistory"/> 的原子方法
+        /// （AppendEntry / InsertEntry / RemoveRange / RemoveAt / ClearEntries），
+        /// 由存储侧在同一次调用内完成 Token 记账，避免调用方漏记导致使用率失真。
         /// </summary>
-        private List<ContextEntry> _entries => _history.MutableEntries;
+        private IReadOnlyList<ContextEntry> _entries => _history.Entries;
 
         /// <summary>系统提示词（独立存储，不参与 turn 管理）</summary>
         private string? _systemPrompt;
@@ -73,12 +74,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>当前工作区根目录（用于 Working Set 摘要相对路径生成）</summary>
         private string? _workspaceRoot;
 
-        /// <summary>当前 Token 估算计数器（字符级原始估算，未校准）；实际状态由 <see cref="_history"/> 持有。</summary>
-        private int _estimatedTokens
-        {
-            get => _history.EstimatedTokens;
-            set => _history.EstimatedTokens = value;
-        }
+        /// <summary>
+        /// 当前 Token 估算计数器（字符级原始估算，未校准）的只读投影。
+        /// 写入只发生在 <see cref="_history"/> 的原子方法内，
+        /// 或由 <see cref="RecalculateEstimatedTokens"/> 整体重算，
+        /// 从而杜绝散落各处的增量写法漏记 / 重复记账。
+        /// </summary>
+        private int _estimatedTokens => _history.EstimatedTokens;
 
         /// <summary>上下文条目单调递增 ID；实际状态由 <see cref="_history"/> 持有。</summary>
         private long _nextEntryId
@@ -271,12 +273,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public void SetIdeContext(string? ideContext)
         {
             if (!string.IsNullOrEmpty(_ideContext))
-                _estimatedTokens -= EstimateTokens(_ideContext);
+                _history.AddEstimatedTokens(-EstimateTokens(_ideContext));
 
             _ideContext = ideContext;
 
             if (!string.IsNullOrEmpty(_ideContext))
-                _estimatedTokens += EstimateTokens(_ideContext);
+                _history.AddEstimatedTokens(EstimateTokens(_ideContext));
         }
 
         /// <summary>
@@ -290,12 +292,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 : LocalizationService.Instance.Format("system.contextSolutionLabel", solutionPath);
 
             if (!string.IsNullOrEmpty(_solutionContext))
-                _estimatedTokens -= EstimateTokens(_solutionContext);
+                _history.AddEstimatedTokens(-EstimateTokens(_solutionContext));
 
             _solutionContext = formatted;
 
             if (!string.IsNullOrEmpty(_solutionContext))
-                _estimatedTokens += EstimateTokens(_solutionContext);
+                _history.AddEstimatedTokens(EstimateTokens(_solutionContext));
         }
 
         // ── Context Debugger 只读探针（P2，序号 20 数据面）──
@@ -386,8 +388,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 while (cleaned.Contains("\n\n\n", StringComparison.Ordinal))
                     cleaned = cleaned.Replace("\n\n\n", "\n\n");
 
+                // 本方法结尾会整体重算估算值，故此处不逐条扣减（传 0 由重算覆盖）。
                 if (string.IsNullOrWhiteSpace(cleaned))
-                    _entries.RemoveAt(i);
+                    _history.RemoveAt(i);
                 else
                     entry.Content = cleaned;
 
@@ -395,7 +398,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
 
             if (changed)
-                _estimatedTokens = RecalculateEstimatedTokens();
+                RecalculateEstimatedTokens();
         }
 
         /// <summary>
@@ -732,20 +735,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     ? content
                     : lastUserEntry.Content + ConsecutiveSameRoleMergeRule.MergeSeparator + content;
 
-                _estimatedTokens += EstimateTokens(content);
+                _history.AddEstimatedTokens(EstimateTokens(content));
                 _cachedDynamicBlock = BuildDynamicContextBlock();
                 return;
             }
 
             _currentTurnIndex = Math.Max(_currentTurnIndex, TurnCount) + 1;
-            _entries.Add(CreateEntry(
-                Role: "user",
-                Content: content,
-                MultimodalContent: normalizedMultimodalContent,
-                TurnIndex: _currentTurnIndex));
-
-            _estimatedTokens += EstimateTokens(content);
-            _estimatedTokens += EstimateMultimodalTokens(multimodalContent);
+            // 记账口径沿用原有参数 multimodalContent（而非归一化后的副本）：
+            // 归一化只补一个文本块，图片块数量一致，两者估算结果相同，故不改动既有数值口径。
+            _history.AppendEntry(
+                CreateEntry(
+                    Role: "user",
+                    Content: content,
+                    MultimodalContent: normalizedMultimodalContent,
+                    TurnIndex: _currentTurnIndex),
+                EstimateTokens(content) + EstimateMultimodalTokens(multimodalContent));
 
             // ──  v1.1.11：冻结动态上下文块，确保同轮次内后续API调用
             //     messages[2] 内容不变 → DeepSeek前缀缓存可持续命中。──
@@ -808,9 +812,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         // 如果后者有 reasoning_content，保留后者
                         if (!string.IsNullOrWhiteSpace(reasoningContent))
                             last.ReasoningContent = reasoningContent;
-                        _estimatedTokens += EstimateTokens(content);
+                        _history.AddEstimatedTokens(EstimateTokens(content));
                         if (!string.IsNullOrEmpty(reasoningContent))
-                            _estimatedTokens += EstimateTokens(reasoningContent);
+                            _history.AddEstimatedTokens(EstimateTokens(reasoningContent));
 
                         // ── 诊断：记录非标准合并场景 ──
                         if (lastHasTc)
@@ -837,10 +841,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return;
             }
 
-            _entries.Add(assistantEntry!);
-            _estimatedTokens += EstimateTokens(content);
-            if (!string.IsNullOrEmpty(reasoningContent))
-                _estimatedTokens += EstimateTokens(reasoningContent);
+            _history.AppendEntry(
+                assistantEntry!,
+                EstimateTokens(content)
+                    + (string.IsNullOrEmpty(reasoningContent) ? 0 : EstimateTokens(reasoningContent)));
         }
 
         /// <summary>
@@ -886,9 +890,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return;
             }
 
-            _entries.Add(toolEntry!);
-            _estimatedTokens += EstimateTokens(result);
-            _estimatedTokens += EstimateMultimodalTokens(normalizedMultimodalContent);
+            _history.AppendEntry(
+                toolEntry!,
+                EstimateTokens(result) + EstimateMultimodalTokens(normalizedMultimodalContent));
         }
 
         /// <summary>
@@ -905,11 +909,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (string.IsNullOrEmpty(content)) return;
 
-            _entries.Add(CreateEntry(
-                Role: role,
-                Content: content,
-                TurnIndex: turnIndex));
-            _estimatedTokens += EstimateTokens(content);
+            _history.AppendEntry(
+                CreateEntry(
+                    Role: role,
+                    Content: content,
+                    TurnIndex: turnIndex),
+                EstimateTokens(content));
         }
 
         /// <summary>
@@ -1156,7 +1161,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     continue;
                 }
 
-                _entries.Add(syncedEntry!);
+                // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，
+                // 因此不传增量，避免与重算重复记账。
+                _history.AppendEntry(syncedEntry!);
 
                 cursor = _entries.Count;
                 appended++;
@@ -1164,7 +1171,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             if (appended > 0 || multimodalUpgraded > 0)
             {
-                _estimatedTokens = RecalculateEstimatedTokens();
+                RecalculateEstimatedTokens();
 
                 if (appended > 0)
                 {
@@ -1242,6 +1249,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (!string.IsNullOrEmpty(entry.ReasoningContent))
                     total += EstimateTokens(entry.ReasoningContent);
             }
+
+            // 重算即覆盖：估算值的整体写入只允许发生在这里，
+            // 调用方不再手工赋值，避免与增量记账混用后出现双算或漏算。
+            _history.EstimatedTokens = total;
             return total;
         }
 
@@ -1632,8 +1643,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex: turnIndex,
                 IsVolatileSnapshot: true);
 
-            _entries.Insert(lastUserIndex, snapshotEntry);
-            _estimatedTokens += EstimateTokens(snapshot);
+            _history.InsertEntry(lastUserIndex, snapshotEntry, EstimateTokens(snapshot));
             return true;
         }
 
@@ -1697,9 +1707,30 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 将指定索引之前的条目移出 _entries，可选压缩为摘要。
+        /// 将指定索引之前的条目移出会话存储，可选压缩为摘要。
         /// 即使没有压缩服务，也会移除旧条目以控制上下文大小。
+        /// <para>
+        /// <b>volatile 上下文快照会被一并移除（有意为之）</b>：落在压缩区间内的
+        /// <c>IsVolatileSnapshot</c> 条目（由 <see cref="PersistCurrentVolatileSnapshot"/> 插入，
+        /// 内容为「当前解决方案 + IDE 实时态 + Working Set 摘要」）不享受豁免，
+        /// 会随区间整体移除，其信息只能由随后的摘要间接承载。
+        /// </para>
+        /// <para>
+        /// 为什么不做豁免：这类内容每轮都由 <see cref="BuildVolatileContextBlock"/> 从 VS 实时状态
+        /// 重新捕获，快照体积远大于其信息密度（符号名、光标位置、诊断行号），
+        /// 保留旧快照既会占用预算，又会让模型看到早已失效的光标/选区，反而误导；
+        /// 而摘要里保留的「做过什么」这类结论才是压缩后仍有价值的部分。
+        /// 若将来确需保留，应在「选取压缩起点」（<c>ResolveCompressionStartIndex</c> /
+        /// <c>FindTokenTargetStartIndex</c>）处把快照条目的下标纳入边界计算，
+        /// 而不是在此处做区间过滤 —— 因为本方法的区间是由调用方给定的连续区间，
+        /// 跳过后重新插回会破坏条目顺序与前缀缓存的稳定性。
+        /// </para>
         /// </summary>
+        /// <param name="entryStartIdx">压缩边界：下标小于该值的条目都会被移出存储。</param>
+        /// <param name="compressionPrefix">
+        /// 从对话开头截取到压缩边界末尾的完整消息前缀，供摘要调用复用前缀缓存；可为 null。
+        /// </param>
+        /// <param name="targetSummaryTokens">摘要的目标 Token 预算，供摘要器控制输出长度。</param>
         private void CompressEntriesBefore(
             int entryStartIdx,
             IReadOnlyList<ChatApiMessage>? compressionPrefix,
@@ -1733,9 +1764,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int fromTurn = entriesToCompress.Where(e => e.TurnIndex > 0).Select(e => e.TurnIndex).DefaultIfEmpty(1).First();
             int toTurn = entriesToCompress.Where(e => e.TurnIndex > 0).Select(e => e.TurnIndex).DefaultIfEmpty(fromTurn).Last();
 
-            // ── 始终从 _entries 中移除（无论有无 compressor）──
-            _entries.RemoveRange(0, entryStartIdx);
-            _estimatedTokens -= removedTokens;
+            // ── 始终从会话存储中移除（无论有无 compressor）──
+            //     注意：此区间内的 volatile 上下文快照（IsVolatileSnapshot）也会随之被移除，
+            //     其原文由随后的摘要承载，属有意为之 —— 详见方法注释。
+            _history.RemoveRange(0, entryStartIdx, -removedTokens);
             _cachedDynamicBlock = null;
 
             // ── 同步完成摘要，确保同一轮后续消息构建立即包含压缩结果 ──
@@ -1982,16 +2014,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             int removeCount = _entries.Count - entryIndex;
 
-            // 重新计算被移除部分的 token
+            // 先算出被移除区间占用的 token，再连同结构变更一次性交给存储侧扣减：
+            // 两步分开写时，循环条件写错会让估算值与实际条目长期偏离却无人察觉。
+            int removedTokens = 0;
             for (int i = entryIndex; i < _entries.Count; i++)
             {
-                _estimatedTokens -= EstimateTokens(_entries[i].Content);
-                _estimatedTokens -= EstimateMultimodalTokens(_entries[i].MultimodalContent);
+                removedTokens += EstimateTokens(_entries[i].Content);
+                removedTokens += EstimateMultimodalTokens(_entries[i].MultimodalContent);
                 if (!string.IsNullOrEmpty(_entries[i].ReasoningContent))
-                    _estimatedTokens -= EstimateTokens(_entries[i].ReasoningContent);
+                    removedTokens += EstimateTokens(_entries[i].ReasoningContent);
             }
 
-            _entries.RemoveRange(entryIndex, removeCount);
+            _history.RemoveRange(entryIndex, removeCount, -removedTokens);
         }
 
         /// <summary>
@@ -2007,10 +2041,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 if (_entries[i].Role == "assistant")
                 {
-                    _estimatedTokens -= EstimateTokens(_entries[i].Content);
+                    // 口径与原实现保持一致：只扣正文与思维链，不扣多模态
+                    //（assistant 条目不含图片块，多扣会把估算值扣成负数）。
+                    int removedTokens = EstimateTokens(_entries[i].Content);
                     if (!string.IsNullOrEmpty(_entries[i].ReasoningContent))
-                        _estimatedTokens -= EstimateTokens(_entries[i].ReasoningContent);
-                    _entries.RemoveAt(i);
+                        removedTokens += EstimateTokens(_entries[i].ReasoningContent);
+                    _history.RemoveAt(i, -removedTokens);
                     return;
                 }
             }
@@ -2307,16 +2343,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            // 扣除 token
+            // 先算出被移除区间的 token，再连同结构变更一次性交给存储侧扣减
+            int removedTokens = 0;
             for (int i = startIdx; i < endIdx; i++)
             {
-                _estimatedTokens -= EstimateTokens(_entries[i].Content);
-                _estimatedTokens -= EstimateMultimodalTokens(_entries[i].MultimodalContent);
+                removedTokens += EstimateTokens(_entries[i].Content);
+                removedTokens += EstimateMultimodalTokens(_entries[i].MultimodalContent);
                 if (!string.IsNullOrEmpty(_entries[i].ReasoningContent))
-                    _estimatedTokens -= EstimateTokens(_entries[i].ReasoningContent);
+                    removedTokens += EstimateTokens(_entries[i].ReasoningContent);
             }
 
-            _entries.RemoveRange(startIdx, endIdx - startIdx);
+            _history.RemoveRange(startIdx, endIdx - startIdx, -removedTokens);
         }
 
         /// <summary>
@@ -2739,8 +2776,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public void ClearConversationHistory()
         {
-            _entries.Clear();
-            _estimatedTokens = 0;
+            _history.ClearEntries();
             _history.ClearSummaries();
             _cacheSnapshotEntryIndex = null;
             _cachedDynamicBlock = null;
