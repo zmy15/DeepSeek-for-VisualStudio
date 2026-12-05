@@ -223,9 +223,12 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services
         /// 校验装配输出与金样本一致。金样本不存在时先写盘（首次生成模式），
         /// 之后每次运行都比对，任何漂移立即失败。
         /// <para>
-        /// 比对前统一把换行归一为 LF：金样本在 git 中按 LF 存储（<c>.gitattributes</c> 首行
-        /// <c>* text=auto</c>），但 <c>core.autocrlf=true</c> 的检出（如 CI 的 Windows runner）
-        /// 会得到 CRLF，而 <see cref="Serialize"/> 恒产出 LF。若不归一，纯环境差异会让本测试误报。
+        /// 比对前把两侧的换行都归一为 LF。两侧都可能带 CRLF：
+        /// ① 金样本在 git 中按 LF 存储（<c>.gitattributes</c> 首行 <c>* text=auto</c>），
+        /// 但 <c>core.autocrlf=true</c> 的检出（如 CI 的 Windows runner）会得到 CRLF；
+        /// ② actual 中的压缩摘要块由 <c>ContextCompressorService.BuildCompressedContextText</c>
+        /// 使用 <see cref="StringBuilder.AppendLine"/> 生成，在 Windows 上是 CRLF。
+        /// 而 <see cref="Serialize"/> 自身硬编码 LF，两侧不归一就会因纯环境差异误报。
         /// </para>
         /// </summary>
         /// <param name="scenarioName">场景名。</param>
@@ -236,7 +239,12 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services
 
             string directory = ResolveGoldenDirectory();
             string filePath = Path.Combine(directory, scenarioName + ".txt");
-            string actual = Serialize(messages);
+            // 归一化换行：两侧都可能含 CRLF——
+            // ① 金样本因检出配置（CI 的 core.autocrlf=true）为 CRLF；
+            // ② actual 中的压缩摘要块由 ContextCompressorService.BuildCompressedContextText
+            //    使用 StringBuilder.AppendLine 生成，在 Windows 上是 CRLF。
+            // Serialize 自身硬编码 LF。两侧必须归一到同一基准，否则纯环境差异会误报。
+            string actual = Serialize(messages).Replace("\r\n", "\n");
 
             if (!File.Exists(filePath))
             {
@@ -247,8 +255,6 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services
                 return;
             }
 
-            // 金样本可能因检出配置带 CRLF（CI 的 core.autocrlf=true），
-            // 而 Serialize 恒产出 LF，比对前必须归一，否则纯环境差异会误报。
             string expected = File.ReadAllText(filePath, Encoding.UTF8).Replace("\r\n", "\n");
             actual.Should().Be(
                 expected,
