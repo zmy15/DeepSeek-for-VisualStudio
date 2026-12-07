@@ -556,6 +556,52 @@ public class WebViewReloadRecoveryTests
     }
 
     [Fact]
+    public void BatchStreamingUpdate_KeepsTimelineAndFinalAnswerInSeparateBuffers()
+    {
+        // 双通道契约：c 只装过程时间线（渲染在折叠块内），fc 只装最终答复（渲染在折叠块外）。
+        // 二者一旦混在一个缓冲里，工具调用行会漏进答复区、答复文本也会留在折叠块内。
+        RunOnStaThread(control =>
+        {
+            SetField(control, "_pageReady", false);
+            SetField(control, "_webViewInitialized", true);
+
+            var method = typeof(DeepSeekChatControl).GetMethod(
+                "BatchStreamingUpdate",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            method.Should().NotBeNull();
+
+            // 第 1 帧：过程时间线快照 + 最终答复全文（收尾 / 工具边界的调用形态）
+            method!.Invoke(control, new object?[]
+            {
+                0, "· 读取文件 A\n⟦think⟧思考⟦/think⟧", null, false, null, null, "结论文字",
+            });
+            // 第 2 帧：最终答复增量
+            method.Invoke(control, new object?[]
+            {
+                0, null, null, false, null, "，继续", null,
+            });
+
+            var states = (System.Collections.IDictionary)GetField<object>(control, "_streamBatchStates");
+            states.Count.Should().Be(1);
+            var state = states[0]!;
+
+            ReadStreamBuffer(state, "Content").Should().Be(
+                "· 读取文件 A\n⟦think⟧思考⟦/think⟧",
+                "c 通道只装过程时间线，最终答复不得混入折叠块");
+            ReadStreamBuffer(state, "FinalContent").Should().Be(
+                "结论文字，继续",
+                "答复全文与答复增量都累积到 fc 通道，渲染在折叠块之外");
+        });
+    }
+
+    private static string ReadStreamBuffer(object state, string field)
+    {
+        var info = state.GetType().GetField(field, BindingFlags.Public | BindingFlags.Instance);
+        info.Should().NotBeNull($"StreamBatchState 应包含字段 {field}");
+        return info!.GetValue(state)?.ToString() ?? string.Empty;
+    }
+
+    [Fact]
     public void FlushDeferredWebViewRendering_WhenStillHidden_ShouldKeepDirtyState()
     {
         RunOnStaThread(control =>

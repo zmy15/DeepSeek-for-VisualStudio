@@ -805,6 +805,8 @@ window._showCopyFeedback=function(msgIndex){
     function _renderProcessTimeline(container,raw){
         if(!container)return;
         raw=String(raw);
+        // 纯问答轮次没有过程时间线：不要为一条空 c 凭空造出空的折叠块。
+        if(raw.length===0&&!container.querySelector(':scope > .turn-process'))return;
         var bodyEl=_ensureTurnProcess(container);
         if(!bodyEl)return;
 
@@ -899,8 +901,8 @@ window._showCopyFeedback=function(msgIndex){
                 else container._rawStream=(container._rawStream||'')+msg.cd;
             }
 
-            // 更新正文内容：文本节点挂在 .turn-process-body 内，与外层折叠块结构保持一致
-            if(container&&(msg.c!==undefined||msg.cd!==undefined)){
+            // 更新正文内容：答复文本节点挂在 .turn-final-body（折叠块之外）内
+            if(container&&(msg.c!==undefined||msg.cd!==undefined||msg.fc!==undefined)){
                 // 防护：若 streamEnd 已将 _textNode 显式置为 null，说明已渲染完成，
                 //    此时不应再创建 textNode 覆盖 innerHTML（防止 late chunk 竞态）
                 if(container._textNode===null)continue;
@@ -913,7 +915,7 @@ window._showCopyFeedback=function(msgIndex){
                     // 正文挂在折叠块之外：折叠块只装过程内容，答复直接显示在气泡里。
                     finalBody.appendChild(textNode);
                 }
-                // 过程区落在折叠块内部：c 承载「时间线 + 正文」。
+                // 过程区落在折叠块内部：c 只承载过程时间线（工具调用 / 思考片段 / 中间步骤）。
                 // 思考片段不再整段剥离（那样标记位只剩空行，思考内容整段看不到），
                 // 而是按原文顺序就地渲染成 .think-line，与静态渲染结构一致。
                 if(msg.c!==undefined){
@@ -921,14 +923,16 @@ window._showCopyFeedback=function(msgIndex){
                 }
 
                 if(msg.fc!==undefined){
-                    // 纯答复：折叠块之外只显示它，时间线过程行不进入这里。
-                    // 内容未变时不重写，避免整块文本重排版。
-                    if(textNode.data!==msg.fc)textNode.textContent=msg.fc;
-                }else if(msg.c!==undefined){
-                    // 兼容旧帧与纯问答模式：整段内容就是答复本身。
-                    // 思考片段标记不参与正文展示：已由折叠的 think-line 块承载。
-                    var shown=_stripThinkSegments(msg.c);
-                    if(textNode.data!==shown)textNode.textContent=shown;
+                    // 最终答复：只落到折叠块之外。答复与过程分通道下发，
+                    // c 里不会再混入正文，因此这里也不需要剥离任何过程行。
+                    if(textNode.data!==msg.fc){
+                        // 纯追加时走 appendData：避免每帧整块改写文本、触发整段重排版
+                        if(textNode.data&&msg.fc.indexOf(textNode.data)===0){
+                            textNode.appendData(msg.fc.substring(textNode.data.length));
+                        }else{
+                            textNode.textContent=msg.fc;
+                        }
+                    }
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 

@@ -691,8 +691,9 @@ public class ChatHtmlServiceTests
         string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
 
         // 内容未变化时不重写 textNode：避免整块文本重排版（C# 侧已按 dirty 裁剪，JS 再兜一层）。
-        // 比较对象是剥离思考标记后的正文（思考已由平铺的 think-line 块承载）
-        html.Should().Contain("if(textNode.data!==shown)");
+        // 答复走 fc 通道，纯追加时用 appendData 增量续写而不是整块 textContent 覆盖。
+        html.Should().Contain("if(textNode.data!==msg.fc)");
+        html.Should().Contain("textNode.appendData(msg.fc.substring(textNode.data.length))");
         // 流式期间使用 auto 滚动：高频 smooth 会互相打断并在合成器里堆积动画。
         html.Should().Contain("window.__scrollToBottom('auto');");
     }

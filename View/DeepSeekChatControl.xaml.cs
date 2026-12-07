@@ -2633,25 +2633,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private class StreamBatchState
         {
             public int MessageIndex;
+            /// <summary>
+            /// 过程时间线快照（工具调用、思考片段、中间步骤），随 <c>c</c> 下发，
+            /// 只渲染在过程折叠块内部。<b>不包含最终答复</b>。
+            /// </summary>
             public StringBuilder Content = new(256);
+            /// <summary>待推送的最终答复增量，仅用于刷新策略的窗口计算与 <c>cd</c> 兼容通道。</summary>
             public StringBuilder ContentDelta = new(256);
             public StringBuilder Reasoning = new(64);
             public StringBuilder ReasoningDelta = new(256);
             /// <summary>
-            /// 纯答复内容（不含时间线过程文本），用于过程折叠块之外的最终答复渲染。
-            /// 与 <see cref="Content"/> 语义独立：后者承载「时间线 + 正文」，会包含工具调用等过程行。
+            /// 最终答复全文（不含过程行），随 <c>fc</c> 下发，渲染在过程折叠块之外的答复区。
+            /// 与 <see cref="Content"/> 严格分离：后者只装过程时间线，答复绝不进入折叠块。
             /// </summary>
             public StringBuilder FinalContent = new(256);
             public bool IsComplete;
             public long LastFlushTicks;
             /// <summary>上次刷新时的完整 Reason 长度，用于兼容全量更新调用点</summary>
             public int LastFlushedReasoningLength;
-            /// <summary>上次刷新时的整段正文长度，用于按"增长量"而非"绝对长度"节流。</summary>
+            /// <summary>上次刷新时的过程时间线长度，用于按"增长量"而非"绝对长度"节流。</summary>
             public int LastFlushedContentLength;
-            /// <summary>整段正文自上次推送后是否变化过（含整体替换），决定本帧是否携带 <c>c</c>。</summary>
+            /// <summary>过程时间线自上次推送后是否变化过（含整体替换），决定本帧是否携带 <c>c</c>。</summary>
             public bool ContentDirty;
-            /// <summary>整段正文替换后是否已经收到过增量，用于补段落分隔符。</summary>
-            public bool ContentDeltaStarted;
         }
 
         private readonly Dictionary<int, StreamBatchState> _streamBatchStates = new();
@@ -2699,6 +2702,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 批处理流式更新：累积内容变化，仅在间隔达标或显著变化时推送。
         /// </summary>
+        /// <param name="content">过程时间线快照（不含最终答复），随 <c>c</c> 渲染在折叠块内。</param>
+        /// <param name="finalContent">最终答复全文，随 <c>fc</c> 渲染在折叠块外。</param>
+        /// <param name="contentDelta">最终答复增量，并入 <paramref name="finalContent"/> 缓冲。</param>
         private void BatchStreamingUpdate(
             int messageIndex,
             string? content = null,
@@ -2718,38 +2724,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (content != null)
                 {
+                    // content 只承载过程时间线：工具调用、思考片段、中间步骤。
+                    // 最终答复走 finalContent / contentDelta，绝不能混进折叠块。
                     state.Content.Clear();
                     state.Content.Append(content);
-                    // 整段替换（工具时间线 / 最终定稿）之后，后续增量属于"新段落"。
-                    StreamBatchContentRules.ResetAfterFullContent(
-                        ref state.ContentDeltaStarted, ref state.LastFlushedContentLength);
+                    // 整段替换后按新快照重新计算增长量，避免时间线变短时永不刷新。
+                    state.LastFlushedContentLength = 0;
                     // 整段被替换：本帧必须携带 c（即使长度变短，例如时间线被重排）。
                     state.ContentDirty = true;
                 }
                 if (finalContent != null)
                 {
-                    // 纯答复独立缓存：与 Content 的合并/增量逻辑完全分离，
-                    // 避免过程行文本通过 c 漏到折叠块之外。
+                    // 最终答复独立缓存：与过程时间线完全分离，
+                    // 避免工具调用等过程行通过 c 漏到折叠块之外的答复区。
                     state.FinalContent.Clear();
                     state.FinalContent.Append(finalContent);
                 }
                 if (contentDelta != null)
                 {
-                    // 关键：整段正文非空（工具轮次已把时间线作为整段正文推过）时，
-                    // 增量必须同时并入整段正文。否则推送时会被整段快照挤掉、
-                    // 并随 ContentDelta 一起清空，最终回答只能等收尾定稿一次性出现——
-                    // 表现为「有工具调用时最终回答不流式、直接弹出来」。
-                    // 整段正文为空（纯问答流式）时保持原样，继续走高效的 cd 增量路径。
-                    if (!StreamBatchContentRules.TryMergeDelta(
-                            state.Content, contentDelta, ref state.ContentDeltaStarted))
-                    {
-                        state.ContentDelta.Append(contentDelta);
-                    }
-                    else
-                    {
-                        // 增量已并入整段正文：本帧需要带 c，否则这段文本要等到下次阈值才出现。
-                        state.ContentDirty = true;
-                    }
+                    // 内容增量就是最终答复增量：并入答复缓冲，随 fc 流式显示在折叠块外。
+                    // 同时保留一份到 ContentDelta，供刷新策略按窗口计算增长量（cd 通道兼容）。
+                    state.ContentDelta.Append(contentDelta);
+                    state.FinalContent.Append(contentDelta);
                 }
                 if (reasoning != null)
                 {

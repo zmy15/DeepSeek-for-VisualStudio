@@ -1537,7 +1537,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
-                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent, isComplete: true);
+                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
                     PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
@@ -1550,7 +1550,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
-                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent, isComplete: true);
+                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
                     PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
@@ -1562,7 +1562,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     assistantMsg.Content = $"抱歉，发生了错误，请重试。\n\n```\n{ex.Message}\n```";
                     assistantMsg.IsStreaming = false;
-                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent, isComplete: true);
+                    BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
                     PostStreamEnd(newAssistantIdx,
                         assistantMsg.Content, assistantMsg.ReasoningContent);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径

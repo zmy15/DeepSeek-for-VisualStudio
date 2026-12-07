@@ -1499,7 +1499,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 更新消息状态为最终完成态（下标无效时跳过更新，与旧分支行为一致）──
             string timelineContent;
-            string displayContent;
             // 收尾前补一次思考入线：本轮若没有工具调用，思考此前从未被 flush 过，
             // 不补这一次它就只能躺在 ReasoningContent 里，界面上完全不显示
             FlushStreamingReasoningToTimeline(msgIndex);
@@ -1527,13 +1526,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         && _currentAgentTurnProducedProcess;
                     TagMessageForWebView(msg, isProcess: hasAgentProcess);
                 }
-                displayContent = ChatHtmlService.BuildAssistantDisplayContent(timelineContent, content);
             }
 
             // ── 同步批处理缓冲并强制刷新，确保增量内容已推送 ──
             string combinedFooter = (extraFooterHtml ?? string.Empty) + footerHtml;
-            // 收尾帧同时带纯答复：避免流式期间折叠块外出现时间线过程文本
-            BatchStreamingUpdate(msgIndex, displayContent, reasoning, isComplete: true, finalContent: content);
+            // 收尾帧分通道：c 只带过程时间线（折叠块内），fc 带最终答复（折叠块外）
+            BatchStreamingUpdate(msgIndex, timelineContent, reasoning, isComplete: true, finalContent: content);
 
             // ── 使用非阻塞 PostWebMessageAsString 发送最终渲染 ──
             PostStreamEnd(msgIndex, content, reasoning, combinedFooter);
@@ -2558,7 +2556,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void AppendAgentThinking(string line)
         {
             int msgIndex;
-            string displayContent;
+            string timelineContent;
             string finalContent;
             lock (_lock)
             {
@@ -2577,14 +2575,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 var msg = _messages[msgIndex];
                 msg.TimelineContent = _agentTimelineContent.ToString();
-                displayContent = ChatHtmlService.BuildAssistantDisplayContent(
-                    msg.TimelineContent,
-                    msg.Content);
-                // 纯答复单独带出：折叠块之外只渲染它，避免时间线过程行混进答复区
+                // 过程与答复分通道下发：时间线只进折叠块，答复只进折叠块外的答复区。
+                // 二者合并（旧 displayContent）会让工具调用行随答复一起流出折叠块。
+                timelineContent = msg.TimelineContent;
                 finalContent = msg.Content;
             }
 
-            QueueAgentDisplayUpdate(msgIndex, displayContent, finalContent);
+            QueueAgentDisplayUpdate(msgIndex, timelineContent, finalContent);
         }
 
         /// <summary>
@@ -2674,7 +2671,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 || string.Equals(normalized, "Thinking…", StringComparison.OrdinalIgnoreCase);
         }
 
-        private void QueueAgentDisplayUpdate(int messageIndex, string displayContent, string? finalContent = null)
+        /// <summary>
+        /// 排队一次过程区刷新：<paramref name="timelineContent"/> 只进折叠块，
+        /// <paramref name="finalContent"/> 只进折叠块外的答复区。
+        /// </summary>
+        private void QueueAgentDisplayUpdate(int messageIndex, string timelineContent, string? finalContent = null)
         {
             _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
@@ -2682,7 +2683,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (ChatWebView.CoreWebView2 == null || messageIndex < 0) return;
                 try
                 {
-                    BatchStreamingUpdate(messageIndex, displayContent, string.Empty, finalContent: finalContent);
+                    BatchStreamingUpdate(messageIndex, timelineContent, string.Empty, finalContent: finalContent);
                 }
                 catch { }
             });

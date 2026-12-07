@@ -306,9 +306,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 构建流式增量更新的 JSON 消息（用于 PostWebMessageAsString）。
-        /// 短键名减少序列化开销：i=msgIndex, c=content（时间线 + 正文）, cd=content delta,
-        /// r=reasoning, rd=reasoning delta, f=isFinished,
-        /// fc=final content（纯答复，不含时间线过程文本）
+        /// 短键名减少序列化开销：i=msgIndex,
+        /// c=过程时间线快照（工具调用 / 思考片段 / 中间步骤，<b>不含最终答复</b>）,
+        /// cd=content delta（答复增量，兼容通道），r=reasoning, rd=reasoning delta,
+        /// fc=final content（最终答复全文，渲染在过程折叠块之外）, f=isFinished。
         /// </summary>
         public static string BuildStreamUpdateJson(int messageIndex, string? streamingContent,
             string? reasoningContent, bool isComplete,
@@ -329,8 +330,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 sb.Append(",\"cd\":");
                 AppendJsonString(sb, contentDelta);
             }
-            // fc = 纯答复（不含时间线过程文本）：折叠块外只渲染它；
-            // c 仍承载「时间线 + 正文」，用于过程区内容
+            // fc = 最终答复：折叠块之外只渲染它；
+            // c 只承载过程时间线，二者互不混入，答复不会漏进过程区、过程行也不会漏到答复区
             if (finalContent != null)
             {
                 sb.Append(",\"fc\":");
