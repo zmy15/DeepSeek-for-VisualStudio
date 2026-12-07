@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using Microsoft.Extensions.DependencyInjection;
 using System.Collections.Generic;
@@ -19,7 +20,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 var options = Settings.DeepSeekOptionsPage.Instance;
                 var config = DeepSeekEndpointResolver.Resolve(options);
-                var service = new DeepSeekApiService(config.ApiKey, config.Model,
+                var service = new DeepSeekProvider(config.ApiKey, config.Model,
                     requestTimeoutSeconds: options?.LlmTimeoutSeconds,
                     baseUrl: config.BaseUrl,
                     isVision: config.IsVision, isCustom: config.IsCustom);
@@ -49,7 +50,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             services.AddSingleton<IEditPatchService>(sp =>
             {
                 var apiService = sp.GetRequiredService<IDeepSeekApiService>();
-                return new EditPatchService((DeepSeekApiService)apiService);
+                return new EditPatchService((DeepSeekProvider)apiService);
             });
 
             // ── 上下文管理 ──
@@ -57,7 +58,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             services.AddSingleton<IPrefixCacheManager, PrefixCacheManager>();
             services.AddSingleton<IContextCompressorService>(sp =>
             {
-                // ContextCompressorService 可选 LLM 摘要器（通过 DeepSeekApiService）
+                // ContextCompressorService 可选 LLM 摘要器（通过 DeepSeekProvider）
                 var apiService = sp.GetRequiredService<IDeepSeekApiService>();
                 return new ContextCompressorService(
                     summarizer: async (messages, ct) =>
@@ -105,7 +106,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── Agent 工厂 ──
             services.AddSingleton<AgentFactory>(sp =>
             {
-                var apiService = sp.GetRequiredService<IDeepSeekApiService>() as DeepSeekApiService;
+                var apiService = sp.GetRequiredService<IDeepSeekApiService>() as DeepSeekProvider;
                 var builtInTools = sp.GetService<IBuiltInToolService>() as BuiltInToolService;
                 var mcpManager = sp.GetService<IMcpManagerService>() as McpManagerService;
 

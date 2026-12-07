@@ -1426,6 +1426,47 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                 }
 
+                // ── DOM 重置路径（优先于整页导航）──
+                // 场景：新建/清空会话、崩溃后恢复执行中快照 —— 页面壳本身没变，只是消息需要整体替换。
+                // 整页 NavigateToString 会让 WebView 丢弃当前文档并重新解析 CSS/JS（白屏 + 闪烁 + 丢焦点），
+                // 这里改为「清空消息容器 + 复用既有增量管道追加」，等价效果且代价低得多。
+                //
+                // 为什么必须要求 _pageReady：切换会话/主题切换/初始化路径会显式把 _pageReady 置 false，
+                // 因为它们依赖新页面触发的 pageReady 事件重建任务面板（见 RebuildPanelsWhenPageReadyAsync）。
+                // 若对这些路径跳过导航，事件不再触发，面板会永远等不到重建。用 _pageReady 做闸门，
+                // 正好把「需要整页导航」的路径排除在外，只对不依赖页面生命周期的重绘生效。
+                if (!_browserInitialized && _pageReady && allMessages.Length > 0
+                    && TryGetLiveCoreWebView(out var resetCore))
+                {
+                    try
+                    {
+                        // 先清空容器：连同上一会话残留的任务面板与「加载更早」按钮一起移除。
+                        // 返回 'ok'/'missing' 用于确认页面里确实存在该容器，缺失时必须继续走整页导航。
+                        string containerState = await resetCore!.ExecuteScriptAsync(
+                            "var c=document.getElementById('chat-container');"
+                            + "if(!c){'missing';}else{c.innerHTML='';'ok';}");
+
+                        if (containerState != null && containerState.Contains("ok", StringComparison.Ordinal))
+                        {
+                            string resetLiteral = System.Text.Json.JsonSerializer.Serialize(allMessages);
+                            await resetCore.ExecuteScriptAsync($"window.__appendMessageHtml({resetLiteral});");
+
+                            _browserInitialized = true;
+                            _pendingInitialHtml = null;
+                            _lastRenderedMessagesLength = allMessages.Length;
+                            Logger.Info($"[Render] 已用 DOM 重置重绘 {allMessages.Length:N0} 字符（未重建页面）");
+                            return;
+                        }
+
+                        Logger.Warn($"[Render] 消息容器不存在，回退整页导航: {containerState}");
+                    }
+                    catch (Exception ex)
+                    {
+                        // 容器可能已被清空：必须回退整页导航重新灌入内容，否则聊天区会永久空白
+                        Logger.Warn($"[Render] DOM 重置失败，回退整页导航: {ex.Message}");
+                    }
+                }
+
                 // ── 全量刷新路径（首次初始化、增量失败回退、或 _lastRenderedMessagesLength 被并发调用重置后）──
                 // WebView2 NavigateToString 上限为 2 MB；统一按字节数缩小窗口，避免整页导航抛
                 // ArgumentException 后聊天区永久空白。
@@ -1984,7 +2025,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string? reasoningContent,
             bool isComplete,
             string? reasoningDelta = null,
-            string? contentDelta = null)
+            string? contentDelta = null,
+            string? finalContent = null)
         {
             if (!CanPostStreamingUpdateNow())
             {
@@ -2000,7 +2042,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     reasoningContent,
                     isComplete,
                     reasoningDelta,
-                    contentDelta);
+                    contentDelta,
+                    finalContent);
                 ChatWebView.CoreWebView2.PostWebMessageAsString(json);
             }
             catch (Exception ex)
@@ -2077,6 +2120,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string? turnId = null;
                 bool isProcessMessage = false;
                 int toolCallCount = 0;
+                int turnDurationSeconds = 0;
                 lock (_lock)
                 {
                     if (messageIndex >= 0 && messageIndex < _messages.Count)
@@ -2086,6 +2130,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         turnId = finalizedMsg.TurnId;
                         isProcessMessage = finalizedMsg.IsProcessMessage;
                         toolCallCount = finalizedMsg.ToolCallCount;
+                        turnDurationSeconds = finalizedMsg.TurnDurationSeconds;
                     }
                 }
                 string json = ChatHtmlService.BuildStreamEndJson(
@@ -2096,7 +2141,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     timelineContent,
                     turnId,
                     isProcessMessage,
-                    toolCallCount);
+                    toolCallCount,
+                    turnDurationSeconds);
                 ChatWebView.CoreWebView2.PostWebMessageAsString(json);
             }
             catch (Exception ex)

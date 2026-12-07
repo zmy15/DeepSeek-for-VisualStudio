@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services.BuiltInTools;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -26,7 +27,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private readonly ITestService? _testService;
         private readonly IMemoryService? _memoryService;
         private readonly ISkillService _skillService;
-        private DeepSeekApiService? _apiService;
+        private DeepSeekProvider? _apiService;
 
         // ── 文件读取缓存：同一会话内相同路径只从磁盘读取一次 ──
         // 缓存条目包含内容 + 上次读取轮次，支持基于轮数的缓存过期
@@ -223,7 +224,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>
         /// API 服务引用（可选注入）。设置后会自动同步到 ApplyPatchTool 等需要 Healing 的工具。
         /// </summary>
-        public DeepSeekApiService? ApiService
+        public DeepSeekProvider? ApiService
         {
             get => _apiService;
             set
@@ -306,7 +307,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // 只读探索工具
             Register(new ListDirTool());
             // read_file 图片视觉直传判定：与 capture_window 白名单共用同一事实源
-            // （DeepSeekApiService.CurrentIsVision 经 DeepSeekEndpointResolver 权威判定）。
+            // （DeepSeekProvider.CurrentIsVision 经 DeepSeekEndpointResolver 权威判定）。
             // 闭包运行时读取实例字段，避免会话中途切换模型后状态过期；
             // _apiService 为 null 时返回 false → 保守回退 OCR。
             var readFileTool = new ReadFileTool(_fileReadCache);

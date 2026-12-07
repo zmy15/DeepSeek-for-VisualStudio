@@ -873,6 +873,9 @@
                     </Border>
                 </Popup>
 
+                <!-- 下列 MinHeight / MaxHeight 只是代码应用设置前的兜底值：
+                     ApplyBottomAreaScale 会依据 InputBoxHeight 动态覆盖两者，
+                     并把 Height 置为 Auto，使输入框随内容增高、超过上限后才出现滚动条 -->
                 <TextBox Grid.Row="0"
                          x:Name="InputTextBox"
                          AcceptsReturn="True"

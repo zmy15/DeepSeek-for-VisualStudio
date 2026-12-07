@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -20,7 +21,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
     /// </summary>
     public abstract class AbstractEditTool
     {
-        protected readonly DeepSeekApiService ApiService;
+        protected readonly DeepSeekProvider ApiService;
         protected readonly string WorkspaceRoot;
 
         /// <summary>
@@ -30,7 +31,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
         /// </summary>
         public Editing.StagedEditWorkspace? Workspace { get; set; }
 
-        protected AbstractEditTool(DeepSeekApiService apiService, string workspaceRoot)
+        protected AbstractEditTool(DeepSeekProvider apiService, string workspaceRoot)
         {
             ApiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
             WorkspaceRoot = workspaceRoot ?? string.Empty;

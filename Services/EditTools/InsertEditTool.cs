@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -30,7 +31,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
             @"```(?:insert_edit_into_file|edit)\s*:\s*(?<path>[^\r\n]+)[\r\n]+(?<content>.*?)```",
             RegexOptions.Singleline | RegexOptions.IgnoreCase);
 
-        public InsertEditTool(DeepSeekApiService apiService, string workspaceRoot)
+        public InsertEditTool(DeepSeekProvider apiService, string workspaceRoot)
             : base(apiService, workspaceRoot)
         {
             _healing = new EditFileHealing(apiService);

@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -51,7 +52,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             SubscribeApiRequestCompletion(null);
             _apiService?.Dispose();
-            _apiService = new DeepSeekApiService(config.ApiKey, config.Model,
+            _apiService = new DeepSeekProvider(config.ApiKey, config.Model,
                 requestTimeoutSeconds: _options.LlmTimeoutSeconds,
                 baseUrl: config.BaseUrl,
                 isVision: config.IsVision, isCustom: config.IsCustom);
@@ -483,8 +484,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
             InputAreaBorder.LayoutTransform = transform;
             ApprovalAreaBorder.LayoutTransform = transform;
 
-            // Height is divided by scale so the setting remains the on-screen height.
-            InputTextBox.Height = boxHeight / scale;
+            // 输入框高度改为「内容自适应 + 上下限约束」：
+            // 内容少时保持下限高度，内容增多时自动长高，达到上限后才出现滚动条。
+            // 若继续用固定 Height，输入框会恒占满该高度，无法随内容变化。
+            // 除以 scale 是为了抵消 LayoutTransform 的缩放，使设置值代表屏幕上的实际高度。
+            double settingHeight = boxHeight / scale;
+            double minHeight = Math.Max(56.0, settingHeight);
+            InputTextBox.MinHeight = minHeight;
+            InputTextBox.MaxHeight = Math.Max(minHeight, settingHeight);
+            // Height 回到 Auto：WPF 才会按内容测量高度，配合 MaxHeight 实现「长高到上限后滚动」
+            InputTextBox.Height = double.NaN;
         }
 
         /// <summary>
@@ -1308,22 +1317,27 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _contextManager.Clear();
             ClearEditTransientState();
 
-            bool hasData = _activeSession.ApiHistory.Count > 0
-                        || !string.IsNullOrWhiteSpace(_activeSession.TreeDataJson);
+            // 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）
+            var activeSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+
+            // 新快照有条目，或存在有效树数据，都算「有数据」。
+            // 注意不能再直接读旧字段：改造后保存只写 History，旧字段恒为空。
+            bool hasData = (activeSnapshot is { Entries.Count: > 0 })
+                        || !string.IsNullOrWhiteSpace(_activeSession.EffectiveTreeDataJson);
 
             if (hasData)
             {
                 Logger.Info($"[Render] LoadConversation: 从会话 '{_activeSession.Title}' 加载数据 "
-                    + $"(apiHistory={_activeSession.ApiHistory.Count}, "
-                    + $"hasTree={!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson)})");
+                    + $"(entries={activeSnapshot?.Entries.Count ?? 0}, "
+                    + $"hasTree={!string.IsNullOrWhiteSpace(_activeSession.EffectiveTreeDataJson)})");
 
-                // ── 从 TreeData 恢复树状结构（UI 展示用）──
-                if (!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson))
+                // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                if (!string.IsNullOrWhiteSpace(activeSnapshot?.TreeDataJson))
                 {
                     try
                     {
                         var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            _activeSession.TreeDataJson,
+                            activeSnapshot!.TreeDataJson,
                             new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                         if (treeData != null)
                         {
@@ -1338,23 +1352,22 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                 }
 
-                // ── 从 ApiHistory 恢复完整上下文（权威数据源，含 tool_calls/reasoning/system）──
-                if (_activeSession.ApiHistory.Count > 0)
+                // ── 从同一快照恢复完整上下文（含 tool_calls/reasoning/system）──
+                if (activeSnapshot is { Entries.Count: > 0 })
                 {
                     try
                     {
-                        _contextManager.RestoreFullContext(_activeSession.ApiHistory);
-                        _contextManager.RestoreCompressedSummaries(_activeSession.CompressedSummaries);
-                        Logger.Info($"[Context] 从 ApiHistory 恢复上下文成功 ({_activeSession.ApiHistory.Count} 条消息, "
+                        _contextManager.Restore(activeSnapshot);
+                        Logger.Info($"[Context] 从快照恢复上下文成功 ({activeSnapshot.Entries.Count} 条条目, "
                             + $"turnCount={_contextManager.TurnCount}, estimatedTokens={_contextManager.EstimatedTokens})");
 
-                        // 修复旧版会话：ApiHistory 可能不含视觉 user 轮次，导致恢复后没有 user 上下文。
+                        // 修复旧版会话：条目可能不含视觉 user 轮次，导致恢复后没有 user 上下文。
                         if (_contextManager.TurnCount == 0 && _tree != null)
                             RebuildContextFromTree();
                     }
                     catch (Exception ex)
                     {
-                        Logger.Error($"[Context] 从 ApiHistory 恢复上下文失败，回退到树重建: {ex.Message}", ex);
+                        Logger.Error($"[Context] 从快照恢复上下文失败，回退到树重建: {ex.Message}", ex);
                         // 回退：从树节点重建上下文（不含 tool_calls，但 user/assistant 可用）
                         RebuildContextFromTree();
                         StatusLabel.Text = LocalizationService.Instance["status.contextRestoreFailed"];
@@ -1362,9 +1375,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
                 else
                 {
-                    // ApiHistory 为空时，从树节点重建上下文（简易对话无 tool_calls 场景）
+                    // 快照为空时，从树节点重建上下文（简易对话无 tool_calls 场景）
                     RebuildContextFromTree();
-                    Logger.Info("[Context] ApiHistory 为空，从树节点重建上下文");
+                    Logger.Info("[Context] 快照为空，从树节点重建上下文");
                 }
             }
 

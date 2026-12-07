@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -18,10 +19,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
     /// </summary>
     public class EditFileHealing
     {
-        private readonly DeepSeekApiService _apiService;
+        private readonly DeepSeekProvider _apiService;
         private readonly HealingConfig _config;
 
-        public EditFileHealing(DeepSeekApiService apiService, HealingConfig? config = null)
+        public EditFileHealing(DeepSeekProvider apiService, HealingConfig? config = null)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
             _config = config ?? new HealingConfig();

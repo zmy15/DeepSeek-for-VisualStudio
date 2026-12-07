@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Net;
 using System.Net.Http;
@@ -137,7 +138,7 @@ public class BaseAgentWhitelistRecoveryTests
                     .Concat(new[] { ContentSse("done exploring") })
                     .ToArray());
             var agent = CreateAgent(handler);
-            agent.ExploreAgent = new ExploreAgent(new DeepSeekApiService(
+            agent.ExploreAgent = new ExploreAgent(new DeepSeekProvider(
                 new HttpClient(new SequenceHttpMessageHandler(Array.Empty<string>()))));
 
             var result = await agent.RunLoopAsync(
@@ -199,7 +200,7 @@ public class BaseAgentWhitelistRecoveryTests
                     .Concat(new[] { ContentSse("done exploring") })
                     .ToArray());
             var agent = CreateAgent(handler);
-            agent.ExploreAgent = new ExploreAgent(new DeepSeekApiService(
+            agent.ExploreAgent = new ExploreAgent(new DeepSeekProvider(
                 new HttpClient(new SequenceHttpMessageHandler(Array.Empty<string>()))));
 
             var result = await agent.RunLoopAsync(
@@ -260,7 +261,7 @@ public class BaseAgentWhitelistRecoveryTests
 
     private static RecoveryTestAgent CreateAgent(SequenceHttpMessageHandler handler)
     {
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         return new RecoveryTestAgent(apiService)
         {
             BuiltInTools = new BuiltInToolService(),
@@ -292,7 +293,7 @@ public class BaseAgentWhitelistRecoveryTests
 
     private sealed class RecoveryTestAgent : BaseAgent
     {
-        public RecoveryTestAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Ask)
+        public RecoveryTestAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Ask)
         {
         }
 

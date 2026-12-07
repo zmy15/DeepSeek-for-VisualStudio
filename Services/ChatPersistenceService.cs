@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace DeepSeek_v4_for_VisualStudio.Services
 {
@@ -19,11 +20,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     {
         private static readonly string BaseDir = StoragePaths.ConversationsDirectory;
 
+        /// <summary>
+        /// 会话文件的序列化选项（读写共用）。
+        /// <para>
+        /// 刻意不启用 <c>WriteIndented</c>：会话文件是纯存储用途，不需要人工阅读；
+        /// 缩进会让每行多出大量空格，明显增大文件体积并拖慢序列化。
+        /// 而保存动作发生在会话切换/新建等 UI 线程路径上，这部分开销会直接表现为界面卡顿。
+        /// JSON 的空白对反序列化没有影响，因此该选项同时用于读写是安全的。
+        /// </para>
+        /// </summary>
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
-            WriteIndented = true,
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         };
+
+        #region 后台写盘通道
+
+        /// <summary>保护待写队列的同步锁。</summary>
+        private static readonly object _pendingWriteLock = new();
+
+        /// <summary>
+        /// 待写队列：存储文件路径 → 已序列化的 JSON 内容。
+        /// 同一文件只保留最新一份，用覆盖代替排队从而实现连续提交的合并。
+        /// </summary>
+        private static readonly Dictionary<string, string> _pendingWrites = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>后台写盘循环是否在运行，防止并发拉起多个循环。</summary>
+        private static bool _writeLoopRunning;
+
+        #endregion
 
         /// <summary>
         /// 根据解决方案路径计算持久化文件路径。
@@ -106,7 +131,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 保存所有会话到文件。
+        /// 保存所有会话到文件（同步）。
+        /// <para>
+        /// 保留同步语义：退出兜底与单元测试都依赖「方法返回后立刻能从磁盘读到最新内容」。
+        /// 界面交互路径请改用 <see cref="SaveSessionsInBackground"/>，避免磁盘 IO 占用 UI 线程。
+        /// </para>
         /// </summary>
         public static void SaveSessions(string? solutionPath, SessionsContainer container)
         {
@@ -116,23 +145,190 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             container.LastSaved = DateTime.Now;
             container.SolutionPath = solutionPath ?? "(unsaved)";
 
-            // 空容器通常是“加载失败后沿用了旧活跃会话”等状态错误。
+            if (!TrySerializeContainer(container, filePath, out string json))
+                return;
+
+            WriteJsonAtomically(filePath, json);
+        }
+
+        /// <summary>
+        /// 保存所有会话到文件（后台写盘）。
+        /// <para>
+        /// 与 <see cref="SaveSessions"/> 的唯一区别是文件 IO 不在调用线程执行：
+        /// 会话新建/切换等交互路径都在 UI 线程同步运行，直接写盘会让界面随历史规模变长而卡顿。
+        /// </para>
+        /// <para>
+        /// 序列化仍留在调用线程完成，这是刻意的取舍：<c>SessionsContainer</c> 没有锁，
+        /// 放到后台序列化会与 UI 线程的增删会话产生竞态；而序列化是纯内存操作，
+        /// 真正昂贵的是文件写入与 <c>File.Replace</c>。
+        /// </para>
+        /// <para>
+        /// 合并策略：同一存储文件只保留最新一份待写内容。连续提交时旧内容被覆盖丢弃 ——
+        /// 后一次提交已包含前一次的全部状态，因此不会丢数据。
+        /// </para>
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径，决定存储文件位置。</param>
+        /// <param name="container">待保存的会话容器；为 null 时直接返回。</param>
+        public static void SaveSessionsInBackground(string? solutionPath, SessionsContainer container)
+        {
+            if (container == null) return;
+
+            var filePath = GetStoragePath(solutionPath);
+            container.LastSaved = DateTime.Now;
+            container.SolutionPath = solutionPath ?? "(unsaved)";
+
+            if (!TrySerializeContainer(container, filePath, out string json))
+                return;
+
+            bool needStartLoop;
+            lock (_pendingWriteLock)
+            {
+                // 覆盖旧值即为合并：同一文件只有最后一个状态有意义
+                _pendingWrites[filePath] = json;
+                needStartLoop = !_writeLoopRunning;
+                if (needStartLoop)
+                    _writeLoopRunning = true;
+            }
+
+            if (needStartLoop)
+            {
+                // 循环在队列排空后自行退出，下一次提交再重新拉起
+                _ = Task.Run(ProcessPendingWritesAsync);
+            }
+        }
+
+        /// <summary>
+        /// 同步冲刷所有挂起的后台写盘请求（释放/退出路径兜底）。
+        /// <para>
+        /// 后台通道是「提交即返回」，若进程此时退出就会丢掉最后一次保存，
+        /// 因此释放路径必须调用本方法并等待写盘完成。
+        /// </para>
+        /// </summary>
+        public static void FlushBackgroundWrites()
+        {
+            while (true)
+            {
+                KeyValuePair<string, string> next;
+                lock (_pendingWriteLock)
+                {
+                    if (_pendingWrites.Count == 0)
+                        return;
+
+                    next = _pendingWrites.First();
+                    _pendingWrites.Remove(next.Key);
+                }
+
+                WriteJsonAtomically(next.Key, next.Value);
+            }
+        }
+
+        /// <summary>
+        /// 后台写盘循环：逐条取出待写内容落盘，队列排空后退出。
+        /// </summary>
+        private static async Task ProcessPendingWritesAsync()
+        {
+            // 先让出一次，确保调用方的 UI 线程能立刻返回，
+            // 不被本循环的启动与首次写盘抢占。
+            await Task.Yield();
+
+            while (true)
+            {
+                KeyValuePair<string, string> next;
+                lock (_pendingWriteLock)
+                {
+                    if (_pendingWrites.Count == 0)
+                    {
+                        _writeLoopRunning = false;
+                        return;
+                    }
+
+                    next = _pendingWrites.First();
+                    _pendingWrites.Remove(next.Key);
+                }
+
+                // WriteJsonAtomically 自行兜住异常，这里无需再包 try：
+                // 后台循环里逃逸的异常会终结进程。
+                WriteJsonAtomically(next.Key, next.Value);
+            }
+        }
+
+        /// <summary>
+        /// 校验容器并序列化为 JSON。
+        /// </summary>
+        /// <param name="container">待保存的会话容器。</param>
+        /// <param name="filePath">存储文件路径，仅用于日志与错误提示。</param>
+        /// <param name="json">序列化结果；返回 false 时为空字符串。</param>
+        /// <returns>序列化是否成功。</returns>
+        private static bool TrySerializeContainer(SessionsContainer container, string filePath, out string json)
+        {
+            json = string.Empty;
+
+            // 空容器通常是「加载失败后沿用了旧活跃会话」等状态错误。
             // 绝不能用它覆盖已有历史文件；正常保存前必须先把活跃会话登记进容器。
             if (container.Sessions == null || container.Sessions.Count == 0)
             {
                 Logger.Warn($"[会话] 拒绝保存空会话容器，避免覆盖历史: {Path.GetFileName(filePath)}");
-                return;
+                return false;
             }
 
             try
             {
-                var json = JsonSerializer.Serialize(container, JsonOptions);
-                File.WriteAllText(filePath, json, Encoding.UTF8);
-                Logger.Info($"会话已保存 ({container.Sessions.Count} 个会话) → {Path.GetFileName(filePath)}");
+                json = JsonSerializer.Serialize(container, JsonOptions);
+                Logger.Debug($"[会话] 已序列化 {container.Sessions.Count} 个会话，{json.Length:N0} 字符");
+                return true;
             }
             catch (Exception ex)
             {
+                Logger.Error($"[会话] 序列化失败: {Path.GetFileName(filePath)}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 原子写：先写同目录临时文件，再替换正式文件。
+        /// <para>
+        /// 直接在目标文件上覆盖写，一旦进程在写盘途中被强杀就会留下半截 JSON，
+        /// 下次加载会整体失败，用户视角是「历史全丢」。
+        /// </para>
+        /// </summary>
+        /// <param name="filePath">正式存储文件路径。</param>
+        /// <param name="json">已序列化的完整内容。</param>
+        /// <returns>写盘是否成功。异常在本方法内兜住，不向调用方抛出。</returns>
+        private static bool WriteJsonAtomically(string filePath, string json)
+        {
+            try
+            {
+                string tempPath = filePath + ".tmp";
+                File.WriteAllText(tempPath, json, Encoding.UTF8);
+
+                if (File.Exists(filePath))
+                {
+                    File.Replace(tempPath, filePath, null);
+                }
+                else
+                {
+                    File.Move(tempPath, filePath);
+                }
+
+                Logger.Info($"会话已保存 → {Path.GetFileName(filePath)} ({json.Length:N0} 字符)");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // 失败时清理残留临时文件，避免下次误判为有效数据
+                try
+                {
+                    string tempPath = filePath + ".tmp";
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch (Exception)
+                {
+                    // 清理失败不影响主流程的错误上报
+                }
+
                 Logger.Error(LocalizationService.Instance["session.saveFailed"], ex);
+                return false;
             }
         }
 
@@ -329,11 +525,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (session == null) return true;
 
-            // 有 TreeData → 使用过
+            // 新格式：快照中已有条目或树 → 使用过
+            var history = session.History;
+            if (history != null)
+            {
+                if (history.Entries is { Count: > 0 }) return false;
+                if (!string.IsNullOrWhiteSpace(history.TreeDataJson)) return false;
+            }
+
+            // 兼容旧格式：有 TreeData → 使用过
             if (!string.IsNullOrWhiteSpace(session.TreeDataJson)) return false;
 
-            // 有 API 历史记录 → 使用过
-            if (session.ApiHistory.Count > 0) return false;
+            // 兼容旧格式：有 API 历史记录 → 使用过。
+            // 用模式匹配而非直接取 Count，避免旧文件显式写入 "apiHistory": null 时的空引用
+            // （该异常会被加载入口吞掉，最终表现为「历史全空」）。
+            if (session.ApiHistory is { Count: > 0 }) return false;
 
             // 已有标题（AI 生成或回退标题）→ 使用过。
             // 注意：这里**不能**拿标题与当前语言的「新对话」文案比较 ——

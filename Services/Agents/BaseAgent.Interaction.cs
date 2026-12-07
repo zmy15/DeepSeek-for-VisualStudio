@@ -1,5 +1,6 @@
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Services.Agents.ToolDispatch;
 using DeepSeek_v4_for_VisualStudio.Services.BuiltInTools;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -153,7 +154,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     return rawResult ?? string.Empty;
 
                 string model = Context?.ContextManager?.CurrentModel ?? "deepseek-v4";
-                return compactor.CompactToolResultForContext(toolName, rawResult, model);
+                // 统一走 ToolResultShaper：与原直连调等价，但把「裁剪入口」收敛为单一类型，
+                // 后续调整拦截/统计只需改一处，不会遗漏其它调用点。
+                return new ToolResultShaper(compactor).Shape(toolName, rawResult, model);
             }
             catch
             {

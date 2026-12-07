@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services;
 using System;
 using System.ComponentModel;
@@ -62,7 +63,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             };
             _endpointValueLabel = new Label
             {
-                Text = config.BaseUrl ?? DeepSeekApiService.DefaultBaseUrl,
+                Text = config.BaseUrl ?? DeepSeekProvider.DefaultBaseUrl,
                 Location = new Point(150, 16),
                 AutoSize = true,
             };
@@ -132,7 +133,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
 
             try
             {
-                using var apiService = new DeepSeekApiService(
+                using var apiService = new DeepSeekProvider(
                     _config.ApiKey,
                     _config.Model,
                     baseUrl: _config.BaseUrl,

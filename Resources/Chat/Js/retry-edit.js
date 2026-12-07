@@ -502,22 +502,30 @@ window._showCopyFeedback=function(msgIndex){
                     var cursorEl = document.getElementById('cursor-' + msg.i);
                     if (cursorEl) cursorEl.style.display = 'none';
                     var containerEl = document.getElementById('msg-body-' + msg.i);
+                    // 覆盖前先停表并暂存计时起点：innerHTML 会重建 DOM，但定时器对象挂在元素上，
+                    // 不清理会让纯正文消息（不含过程块）留下无人回收的 setInterval。
+                    var turnStartAt = containerEl ? containerEl._turnStart : null;
+                    if (containerEl && containerEl._turnTimer) {
+                        clearInterval(containerEl._turnTimer);
+                        containerEl._turnTimer = null;
+                    }
                     if (containerEl) {
                         containerEl._textNode = null;
                         containerEl.style.whiteSpace = '';
                     }
-                    var finalizedReasoningBody = document.getElementById('reasoning-body-' + msg.i);
-                    if (finalizedReasoningBody) {
-                        finalizedReasoningBody._streamComplete = true;
-                        finalizedReasoningBody._textNode = null;
-                    }
-
                     // 渲染 Markdown（独立于 _flushStreamBuf，不受其异常影响）
                     if (msg.html) {
                         try {
                             var container = containerEl;
                             if (container) {
                                 container.innerHTML = msg.html;
+                                // 落定过程折叠块摘要：覆盖前已停表，这里把计时起点写回，
+                                // 由 _finishTurnTimer 重新查询新的 summary 并写「已完成，用时 xxx」。
+                                // 纯正文消息不含 .turn-process，函数内部查不到节点会安全返回。
+                                if (turnStartAt != null) {
+                                    container._turnStart = turnStartAt;
+                                    _finishTurnTimer(container);
+                                }
                                 // 存储原始 Markdown 内容，供复制按钮使用
                                 if (msg.rawContent) {
                                     container.setAttribute('data-raw-content', msg.rawContent);
@@ -531,17 +539,7 @@ window._showCopyFeedback=function(msgIndex){
                                     footerDiv.innerHTML=msg.footerHtml;
                                     container.appendChild(footerDiv);
                                 }
-                                // 推理面板
-                                if(msg.reasoningHtml){
-                                    var rp=document.getElementById('reasoning-'+msg.i);
-                                    var rb=document.getElementById('reasoning-body-'+msg.i);
-                                    if(rp&&rb){
-                                        rp.style.display='block';
-                                        var reasoningAtBottom=window.__isReasoningAtBottom(rb);
-                                        rb.innerHTML=msg.reasoningHtml;
-                                        if(reasoningAtBottom)window.__scrollReasoningToBottom(rb);
-                                    }
-                                }
+                                // 思考内容已并入时间线，随 msg.html 一并渲染，不再单独覆盖
                                 // 高亮代码块
                                 var msgDiv=document.getElementById('msg-'+msg.i);
                                 if(msgDiv&&window.hljs)decorateCodeBlocks(msgDiv);
@@ -628,6 +626,290 @@ window._showCopyFeedback=function(msgIndex){
         });
     }
 
+    // ── 思考片段标记（与 C# ChatHtmlService.ThinkSegmentOpen/Close 保持一致）──
+    var THINK_OPEN='\u27E6think\u27E7';
+    var THINK_CLOSE='\u27E6/think\u27E7';
+
+    // 剥离文本中的思考片段标记段，只留下正文。
+    function _stripThinkSegments(text){
+        if(!text||text.indexOf(THINK_OPEN)<0)return text||'';
+        var out=text;
+        for(;;){
+            var s=out.indexOf(THINK_OPEN);
+            if(s<0)break;
+            var e=out.indexOf(THINK_CLOSE,s+THINK_OPEN.length);
+            if(e<0){out=out.substring(0,s);break;}
+            out=out.substring(0,s)+out.substring(e+THINK_CLOSE.length);
+        }
+        return out;
+    }
+
+    // 取文本最后一个非空行。
+    function _lastNonEmptyLine(text){
+        if(!text)return '';
+        var lines=String(text).split('\n');
+        for(var i=lines.length-1;i>=0;i--){var l=lines[i].trim();if(l)return l;}
+        return '';
+    }
+
+    // 取时间线里最后一个思考片段的正文（片段可能尚未闭合，此时取到文本末尾）。
+    function _lastThinkText(text){
+        if(!text)return '';
+        var open=text.lastIndexOf(THINK_OPEN);
+        if(open<0)return '';
+        var body=String(text).substring(open+THINK_OPEN.length);
+        var end=body.indexOf(THINK_CLOSE);
+        return end<0?body:body.substring(0,end);
+    }
+
+    // 折叠块摘要行：显示「最新发生的活动」一行。
+    // 思考增量与工具行谁后到就显示谁——只从过程时间线取最后一行的旧实现
+    // 在纯思考阶段恒为空，折叠块收起时看不到任何滚动内容，只能等工具行出现。
+    function _updateProcessSummary(container){
+        if(!container)return;
+        var latestEl=container.querySelector(':scope > .turn-process > summary .turn-process-latest');
+        if(!latestEl)return;
+
+        var raw=container._rawStream||'';
+        var thinkLine=_lastNonEmptyLine(container._thinkLive||'')
+            ||_lastNonEmptyLine(_lastThinkText(raw));
+        var processLine=_lastNonEmptyLine(_stripThinkSegments(raw));
+        var line=container._summarySource==='think'&&thinkLine?thinkLine:processLine;
+        if(!line)line=thinkLine;
+        if(latestEl.textContent!==line)latestEl.textContent=line;
+    }
+
+    // 更新（必要时创建）本轮「正在思考」的尾部折叠行：摘要行随 chunk 滚动显示最新一行，
+    // 全文写进折叠体。折叠由 details 原生维护，展开与否完全由用户点击决定。
+    // 思考一旦被并入时间线（c 里出现闭合片段），这一行会由 _renderProcessTimeline
+    // 就地替换成正式思考行，避免出现两份。
+    window.__updateThink=function(bodyEl,text){
+        try{
+            if(!bodyEl||!text)return;
+            var el=bodyEl.querySelector(':scope > .think-line.think-live');
+            if(!el)_createThinkLine(bodyEl,text,true);
+            else _applyThinkContent(el,text);
+        }catch(e){}
+    };
+
+    // 确保消息气泡内的过程折叠外壳存在，返回可插入内容的 .turn-process-body。
+    // 外壳由前端懒创建：流式首帧时气泡里还没有任何过程结构；历史消息则自带 details。
+    function _ensureTurnProcess(container){
+        if(!container)return null;
+        var body=container.querySelector(':scope > .turn-process > .turn-process-body');
+        if(body)return body;
+        var details=document.createElement('details');
+        details.className='turn-process';
+        var summary=document.createElement('summary');
+        var state=document.createElement('span');
+        state.className='turn-process-state';
+        var latest=document.createElement('span');
+        latest.className='turn-process-latest';
+        summary.appendChild(state);
+        summary.appendChild(latest);
+        details.appendChild(summary);
+        var bodyEl=document.createElement('div');
+        bodyEl.className='turn-process-body';
+        details.appendChild(bodyEl);
+        // 插到气泡首位：过程内容先于最终答复出现，与静态渲染的顺序保持一致
+        container.insertBefore(details,container.firstChild);
+        _startTurnTimer(container);
+        return bodyEl;
+    }
+
+    // 确保气泡内存在承载最终答复的容器，返回该元素。
+    // 答复必须落在过程折叠块之外：过程内容可折叠，但答复是结论，不应被折起来。
+    function _ensureFinalBody(container){
+        if(!container)return null;
+        var existing=container.querySelector(':scope > .turn-final-body');
+        if(existing)return existing;
+        var div=document.createElement('div');
+        div.className='turn-final-body';
+        div.style.whiteSpace='pre-line';  // 流式内容保留换行
+        // 插到过程折叠块之后：保持「先过程、后结论」的阅读顺序
+        var details=container.querySelector(':scope > .turn-process');
+        if(details&&details.nextSibling)container.insertBefore(div,details.nextSibling);
+        else container.appendChild(div);
+        return div;
+    }
+
+    // ── 过程区时间线渲染 ──
+    // c 承载「时间线 + 正文」，其中思考片段用 ⟦think⟧…⟦/think⟧ 包裹。
+    // 静态渲染（C# RenderTimelineHtml）本来就把思考片段就地渲染成 .think-line；
+    // 流式路径此前用 _stripThinkSegments 整段切掉，标记位只剩换行，于是过程区
+    // 中间出现与思考片段等量的空行、思考内容整段消失。这里改为同等结构就地落位：
+    // 过程行落 .turn-process-text，思考段落 .think-line，顺序与静态渲染一致。
+
+    // 追加一段过程行；紧跟在思考行后面的换行没有意义（行间已有 gap），顺手去掉。
+    function _appendProcessText(bodyEl,text){
+        if(!bodyEl||!text)return;
+        var last=bodyEl.lastElementChild;
+        var afterThink=!!(last&&last.classList&&last.classList.contains('think-line'));
+        if(afterThink)text=text.replace(/^\r?\n+/,'');
+        if(!text)return;
+        if(!afterThink&&last&&last.classList&&last.classList.contains('turn-process-text')){
+            last.textContent+=text;
+            return;
+        }
+        var div=document.createElement('div');
+        div.className='turn-process-text';
+        div.style.whiteSpace='pre-line';  // 流式内容保留换行
+        div.textContent=text;
+        bodyEl.appendChild(div);
+    }
+
+    // 思考行之前的尾部换行会多渲染一行空白，落位前先清掉。
+    function _trimTextBeforeThink(bodyEl){
+        var last=bodyEl.lastElementChild;
+        if(!last||!last.classList||!last.classList.contains('turn-process-text'))return;
+        var trimmed=last.textContent.replace(/[\r\n]+$/,'');
+        if(trimmed===last.textContent)return;
+        if(trimmed)last.textContent=trimmed;
+        else last.remove();
+    }
+
+    // 写入思考正文：全文进折叠体，摘要行只保留最新一行（CSS 单行省略，表现为滚动一行）。
+    function _applyThinkContent(el,text){
+        if(!el)return;
+        var full=el.querySelector('.think-full');
+        if(full&&full.textContent!==text)full.textContent=text;
+        var latest=el.querySelector('.think-latest');
+        if(latest){
+            var line=_lastNonEmptyLine(text);
+            if(latest.textContent!==line)latest.textContent=line;
+        }
+    }
+
+    // 创建一个思考折叠行。isLive 标记「尚未并入时间线」的尾部行。
+    function _createThinkLine(bodyEl,text,isLive){
+        _trimTextBeforeThink(bodyEl);
+        var el=document.createElement('details');
+        el.className='think-line'+(isLive?' think-live':'');
+        var summary=document.createElement('summary');
+        var latest=document.createElement('span');
+        latest.className='think-latest';
+        summary.appendChild(latest);
+        el.appendChild(summary);
+        var full=document.createElement('div');
+        full.className='think-full';
+        el.appendChild(full);
+        bodyEl.appendChild(el);
+        _applyThinkContent(el,text);
+        return el;
+    }
+
+    // 思考片段闭合后，临时行必须让位给就地渲染的正式行。
+    function _removeLiveThink(bodyEl){
+        var live=bodyEl.querySelector(':scope > .think-line.think-live');
+        if(live)live.remove();
+    }
+
+    // 解析 timeline 的尾部增量，返回已消费的字符数。
+    // 未闭合的思考片段整段留给下一帧，避免半截内容被重复追加。
+    function _appendProcessTail(container,bodyEl,tail){
+        var pos=0;
+        while(pos<tail.length){
+            var open=tail.indexOf(THINK_OPEN,pos);
+            if(open<0){
+                _appendProcessText(bodyEl,tail.substring(pos));
+                pos=tail.length;
+                break;
+            }
+            _appendProcessText(bodyEl,tail.substring(pos,open));
+            var bodyStart=open+THINK_OPEN.length;
+            var close=tail.indexOf(THINK_CLOSE,bodyStart);
+            if(close<0)return open;
+            _removeLiveThink(bodyEl);
+            _createThinkLine(bodyEl,tail.substring(bodyStart,close),false);
+            container._thinkLive='';
+            pos=close+THINK_CLOSE.length;
+        }
+        return pos;
+    }
+
+    // 增量渲染过程区：c 在工具轮内只追加，按「已消费前缀」续写；
+    // 前缀不匹配（整段替换、正文被并入时间线）时退回整块重建。
+    function _renderProcessTimeline(container,raw){
+        if(!container)return;
+        raw=String(raw);
+        // 纯问答轮次没有过程时间线：不要为一条空 c 凭空造出空的折叠块。
+        if(raw.length===0&&!container.querySelector(':scope > .turn-process'))return;
+        var bodyEl=_ensureTurnProcess(container);
+        if(!bodyEl)return;
+
+        var consumed=container._procConsumed||'';
+        if(consumed.length>raw.length||raw.substring(0,consumed.length)!==consumed){
+            _rebuildProcessTimeline(container,bodyEl,raw);
+            return;
+        }
+        if(raw.length===consumed.length)return;
+        var tail=raw.substring(consumed.length);
+        var used=_appendProcessTail(container,bodyEl,tail);
+        container._procConsumed=consumed+tail.substring(0,used);
+    }
+
+    // 整块重建过程区（整段替换 / 首次渲染）。折叠态按「第几个思考行」迁移，
+    // 避免工具边界重建把用户展开的思考行全部收起。
+    function _rebuildProcessTimeline(container,bodyEl,raw){
+        var openFlags=[];
+        var oldRows=bodyEl.querySelectorAll(':scope > .think-line');
+        for(var i=0;i<oldRows.length;i++)openFlags.push(!!oldRows[i].open);
+
+        while(bodyEl.firstChild)bodyEl.removeChild(bodyEl.firstChild);
+
+        var pos=0,thinkIndex=0,hasThink=false,liveStart=-1;
+        while(pos<raw.length){
+            var open=raw.indexOf(THINK_OPEN,pos);
+            if(open<0){
+                _appendProcessText(bodyEl,raw.substring(pos));
+                break;
+            }
+            _appendProcessText(bodyEl,raw.substring(pos,open));
+            var bodyStart=open+THINK_OPEN.length;
+            var close=raw.indexOf(THINK_CLOSE,bodyStart);
+            if(close<0){
+                _createThinkLine(bodyEl,raw.substring(bodyStart),true);
+                hasThink=true;
+                liveStart=open;
+                break;
+            }
+            var row=_createThinkLine(bodyEl,raw.substring(bodyStart,close),false);
+            if(openFlags[thinkIndex])row.open=true;
+            thinkIndex++;
+            hasThink=true;
+            pos=close+THINK_CLOSE.length;
+        }
+
+        // 未闭合的思考片段不进入已消费前缀：等它闭合后再由增量路径合成正式行
+        container._procConsumed=liveStart>=0?raw.substring(0,liveStart):raw;
+        if(hasThink&&liveStart<0)container._thinkLive='';
+    }
+
+    // 启动过程折叠块的计时：摘要行每秒刷新一次耗时。
+    // 计时起点取前端首次收到该消息流式帧的时刻，前后端不共享时间基准，避免时钟漂移。
+    function _startTurnTimer(container){
+        if(!container||container._turnTimer)return;
+        if(container._turnStart==null)container._turnStart=performance.now();
+        container._turnTimer=setInterval(function(){
+            var state=container.querySelector(':scope > .turn-process > summary .turn-process-state');
+            if(!state||!window.__turnProcessLabels)return;
+            var secs=Math.max(0,Math.round((performance.now()-container._turnStart)/1000));
+            state.textContent=String(window.__turnProcessLabels.running).replace('{0}',secs+'s');
+        },1000);
+    }
+
+    // 停止计时并落定「已完成，用时 xxx」；无计时数据（如重载后收到迟到终态）时去掉占位符。
+    function _finishTurnTimer(container){
+        if(!container)return;
+        if(container._turnTimer){clearInterval(container._turnTimer);container._turnTimer=null;}
+        var state=container.querySelector(':scope > .turn-process > summary .turn-process-state');
+        if(!state||!window.__turnProcessLabels)return;
+        var template=String(window.__turnProcessLabels.completed);
+        state.textContent=container._turnStart!=null
+            ? template.replace('{0}',Math.max(0,Math.round((performance.now()-container._turnStart)/1000))+'s')
+            : template.replace(/\s*·?\s*\{0\}/,'');
+    }
+
     function _flushStreamBuf(ts){
         var keys=Object.keys(_streamBuf);
         if(keys.length===0){_rafPending=false;return;}
@@ -638,51 +920,71 @@ window._showCopyFeedback=function(msgIndex){
             if(!msg)continue;
 
             var container=document.getElementById('msg-body-'+msg.i);
-            var reasoningPanel=document.getElementById('reasoning-'+msg.i);
-            var reasoningBody=document.getElementById('reasoning-body-'+msg.i);
             var cursor=document.getElementById('cursor-'+msg.i);
 
-            // 更新正文内容
+            // 累积未经剥离的原始流文本：思考片段就藏在这里，正文剥离后无法反推。
             if(container&&(msg.c!==undefined||msg.cd!==undefined)){
+                if(msg.c!==undefined)container._rawStream=msg.c;
+                else container._rawStream=(container._rawStream||'')+msg.cd;
+            }
+
+            // 更新正文内容：答复文本节点挂在 .turn-final-body（折叠块之外）内
+            if(container&&(msg.c!==undefined||msg.cd!==undefined||msg.fc!==undefined)){
                 // 防护：若 streamEnd 已将 _textNode 显式置为 null，说明已渲染完成，
                 //    此时不应再创建 textNode 覆盖 innerHTML（防止 late chunk 竞态）
                 if(container._textNode===null)continue;
                 var textNode=container._textNode;
                 if(!textNode){
+                    var finalBody=_ensureFinalBody(container);
+                    if(!finalBody)continue;
                     textNode=document.createTextNode('');
                     container._textNode=textNode;
-                    container.textContent='';
-                    container.appendChild(textNode);
-                    container.style.whiteSpace='pre-line';  // 流式内容保留换行
+                    // 正文挂在折叠块之外：折叠块只装过程内容，答复直接显示在气泡里。
+                    finalBody.appendChild(textNode);
                 }
+                // 过程区落在折叠块内部：c 只承载过程时间线（工具调用 / 思考片段 / 中间步骤）。
+                // 思考片段不再整段剥离（那样标记位只剩空行，思考内容整段看不到），
+                // 而是按原文顺序就地渲染成 .think-line，与静态渲染结构一致。
                 if(msg.c!==undefined){
-                    // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
-                    // C# 侧已按「仅正文变化才带 c」裁剪，这里再兜一层幂等保护。
-                    if(textNode.data!==msg.c)textNode.textContent=msg.c;
+                    _renderProcessTimeline(container,msg.c);
+                }
+
+                if(msg.fc!==undefined){
+                    // 最终答复：只落到折叠块之外。答复与过程分通道下发，
+                    // c 里不会再混入正文，因此这里也不需要剥离任何过程行。
+                    if(textNode.data!==msg.fc){
+                        // 纯追加时走 appendData：避免每帧整块改写文本、触发整段重排版
+                        if(textNode.data&&msg.fc.indexOf(textNode.data)===0){
+                            textNode.appendData(msg.fc.substring(textNode.data.length));
+                        }else{
+                            textNode.textContent=msg.fc;
+                        }
+                    }
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 
-            // 更新推理面板。rd 是增量追加路径，避免长 thinking 反复替换整段 DOM。
-            if(reasoningPanel&&reasoningBody&&(msg.r!==undefined||msg.rd!==undefined)){
-                if(msg.r!==undefined&&msg.r.length>0){
-                    reasoningPanel.style.display='block';
-                    var reasoningAtBottom=window.__isReasoningAtBottom(reasoningBody);
-                    reasoningBody._textNode=null;
-                    reasoningBody.textContent=msg.r;
-                    if(reasoningAtBottom)window.__scrollReasoningToBottom(reasoningBody);
-                }else if(msg.rd!==undefined&&msg.rd.length>0&&!reasoningBody._streamComplete){
-                    reasoningPanel.style.display='block';
-                    var deltaAtBottom=window.__isReasoningAtBottom(reasoningBody);
-                    var reasoningTextNode=reasoningBody._textNode;
-                    if(!reasoningTextNode){
-                        reasoningTextNode=document.createTextNode('');
-                        reasoningBody._textNode=reasoningTextNode;
-                        reasoningBody.textContent='';
-                        reasoningBody.appendChild(reasoningTextNode);
-                    }
-                    reasoningTextNode.appendData(msg.rd);
-                    if(deltaAtBottom)window.__scrollReasoningToBottom(reasoningBody);
+            // 思考增量：rd 是纯增量帧，r 是全量快照。累积成尾部「正在思考」行，
+            // 摘要行随每个 chunk 滚动一行；思考被并入时间线后由 _renderProcessTimeline
+            // 收编成正式行（位置也随之落到真实发生处）。
+            if(container){
+                if(msg.r!==undefined)container._thinkLive=msg.r;
+                else if(msg.rd!==undefined)container._thinkLive=(container._thinkLive||'')+msg.rd;
+                // c 里已经带思考片段时，时间线会就地渲染它们；再叠加尾部行会显示两份。
+                if(msg.c!==undefined&&msg.c.indexOf(THINK_OPEN)>=0){
+                    container._thinkLive='';
+                }else{
+                    var thinkText=container._thinkLive||'';
+                    if(thinkText)window.__updateThink(_ensureTurnProcess(container),thinkText);
                 }
+            }
+
+            // 摘要行滚动显示折叠内「最新发生的活动」：思考与工具行按到达顺序抢占。
+            // 只从 _rawStream（过程时间线）取最后一行的旧实现，在纯思考阶段永远是空，
+            // 于是折叠块收起时看不到任何滚动内容，只能等工具行出现。
+            if(container){
+                if(msg.r!==undefined||msg.rd!==undefined)container._summarySource='think';
+                if(msg.c!==undefined)container._summarySource='process';
+                _updateProcessSummary(container);
             }
 
             // 更新光标

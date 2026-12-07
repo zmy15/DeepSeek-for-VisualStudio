@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -5,7 +6,7 @@ using System.Text.Json;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Integration;
 
-public class DeepSeekApiServiceTests
+public class DeepSeekProviderTests
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -25,7 +26,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -56,7 +57,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -80,7 +81,7 @@ public class DeepSeekApiServiceTests
             new[] { "data: [DONE]\n" },
             HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
         service.ConfigureThinking(true, "high");
 
         var messages = new List<ChatApiMessage>
@@ -104,7 +105,7 @@ public class DeepSeekApiServiceTests
             new[] { "data: [DONE]\n" },
             HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
         service.ConfigureThinking(false, "low");
 
         var messages = new List<ChatApiMessage>
@@ -132,7 +133,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -159,7 +160,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -185,7 +186,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
         int completedCount = 0;
         service.RequestCompleted += () => completedCount++;
 
@@ -208,7 +209,7 @@ public class DeepSeekApiServiceTests
             "{\"error\":\"Invalid API Key\"}");
 
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -233,7 +234,7 @@ public class DeepSeekApiServiceTests
             response => response.Headers.TryAddWithoutValidation("x-request-id", "req-400-detail"));
 
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient, "deepseek-v4-flash-vision-exp");
+        var service = new DeepSeekProvider(httpClient, "deepseek-v4-flash-vision-exp");
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "Hi" }
@@ -262,7 +263,7 @@ public class DeepSeekApiServiceTests
             errorBody);
 
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient, "deepseek-v4-flash");
+        var service = new DeepSeekProvider(httpClient, "deepseek-v4-flash");
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "Hi" }
@@ -292,7 +293,7 @@ public class DeepSeekApiServiceTests
             HttpStatusCode.ServiceUnavailable,
             errorBody);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient, "deepseek-v4-flash");
+        var service = new DeepSeekProvider(httpClient, "deepseek-v4-flash");
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "Hi" }
@@ -327,7 +328,7 @@ public class DeepSeekApiServiceTests
             HttpStatusCode.ServiceUnavailable,
             errorBody);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient, "deepseek-v4-flash");
+        var service = new DeepSeekProvider(httpClient, "deepseek-v4-flash");
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "Hi" }
@@ -362,7 +363,7 @@ public class DeepSeekApiServiceTests
             response => response.Headers.TryAddWithoutValidation("x-request-id", "req-complete-400"));
 
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient, "deepseek-v4-pro");
+        var service = new DeepSeekProvider(httpClient, "deepseek-v4-pro");
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "Hi" }
@@ -384,7 +385,7 @@ public class DeepSeekApiServiceTests
             HttpStatusCode.OK);
 
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
         var messages = new List<ChatApiMessage>
         {
             new() { Role = "user", Content = "start" },
@@ -431,7 +432,7 @@ public class DeepSeekApiServiceTests
 
         var handler = new TestHttpMessageHandler(sseLines, HttpStatusCode.OK);
         var httpClient = new HttpClient(handler);
-        var service = new DeepSeekApiService(httpClient);
+        var service = new DeepSeekProvider(httpClient);
 
         var messages = new List<ChatApiMessage>
         {
@@ -450,7 +451,7 @@ public class DeepSeekApiServiceTests
     [Fact]
     public void ConfigureThinking_UpdatesSettings()
     {
-        var service = new DeepSeekApiService("test-key");
+        var service = new DeepSeekProvider("test-key");
 
         service.ConfigureThinking(false, "low");
 
@@ -461,7 +462,7 @@ public class DeepSeekApiServiceTests
     [Fact]
     public void UpdateModel_ChangesModelName()
     {
-        var service = new DeepSeekApiService("test-key");
+        var service = new DeepSeekProvider("test-key");
 
         service.UpdateModel("deepseek-chat");
 

@@ -86,19 +86,27 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// TreeDataJson 为唯一权威数据源（含所有 user/assistant 消息）。
         /// ApiHistory 保留（含 tool/system 消息，树结构不包含这些角色）。
         /// </summary>
-        private void SaveCurrentSession()
+        /// <param name="persist">
+        /// 是否立即提交落盘。调用方若紧接着还会再保存一次（例如新建对话会登记新会话并统一提交），
+        /// 传 false 可省掉一次对整个容器的完整序列化与写盘请求。
+        /// </param>
+        private void SaveCurrentSession(bool persist = true)
         {
             if (_activeSession == null || _sessionsContainer == null) return;
 
             // ── 树状结构序列化 ──
+            //     树仍由 _tree 独立持有与序列化，这里只把结果作为快照的一部分，
+            //     避免「树写入成功、历史写入失败」造成双源不一致。
+            string? treeJson = null;
             if (_tree != null)
             {
                 try
                 {
                     var treeData = _tree.Serialize();
-                    string treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
-                        new System.Text.Json.JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
-                    _activeSession.TreeDataJson = treeJson;
+                    // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
+                    // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
+                    treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
+                        new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
 
                     // ── 诊断日志：记录树状态 ──
                     var activePath = _tree.GetActivePath();
@@ -108,17 +116,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
                 catch (Exception ex)
                 {
+                    // 序列化失败时快照仍提交历史部分，只是本轮不携带树数据
                     Logger.Error($"[Tree] 序列化失败: {ex.Message}", ex);
                 }
             }
             else
             {
-                Logger.Warn("[Tree] 保存时 _tree 为 null，仅保存 ApiHistory");
+                Logger.Warn("[Tree] 保存时 _tree 为 null，快照将不包含树数据");
             }
 
-            // ── ApiHistory 始终保存（含 tool/system 消息，树结构不包含）──
-            _activeSession.ApiHistory = _contextManager.GetFullContext();
-            _activeSession.CompressedSummaries = _contextManager.GetCompressedSummariesSnapshot();
+            // ── 历史、摘要、游标与用量：一次导出、一次赋值 ──
+            _activeSession.History = _contextManager.ExportSnapshot(treeDataJson: treeJson);
 
             // ── 持久化累计 Cache 统计（重启后恢复显示）──
             if (_apiService != null)
@@ -145,7 +153,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 历史上解决方案切换时可残留上一个容器的会话，导致 SaveSessions 写出 0 个会话。
             EnsureSessionTracked(_sessionsContainer, _activeSession);
             _sessionsContainer.ActiveSessionId = _activeSession.Id;
-            ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+
+            // persist:false 用于「紧接着还会再保存一次」的路径（如新建对话）：
+            // 树/历史/统计已经写回会话对象，落盘延后由调用方合并成一次，
+            // 避免同一份容器状态被完整序列化并写盘两遍。
+            if (persist)
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
         }
 
         /// <summary>
@@ -593,7 +606,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 不调用 SaveCurrentSession，避免用半完成的树/上下文覆盖权威会话文件。
                 if (_sessionsContainer != null)
                 {
-                    ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
                 }
             }
             catch (Exception ex)
@@ -688,13 +701,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _apiService?.ResetAccumulatedStats();
                 RestoreCacheStatsFromSession();
 
-                // ── 从 TreeData 恢复树状结构（UI 展示用）──
-                if (!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson))
+                // ── 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）──
+                var sessionSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+
+                // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                if (!string.IsNullOrWhiteSpace(sessionSnapshot?.TreeDataJson))
                 {
                     try
                     {
                         var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            _activeSession.TreeDataJson,
+                            sessionSnapshot!.TreeDataJson,
                             new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                         if (treeData != null)
                         {
@@ -714,21 +730,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _tree = null;
                 }
 
-                // ── 从 ApiHistory 恢复完整上下文（权威数据源，含 tool_calls/reasoning/system）──
-                if (_activeSession.ApiHistory.Count > 0)
+                // ── 从同一快照恢复完整上下文（含 tool_calls/reasoning/system）──
+                if (sessionSnapshot is { Entries.Count: > 0 })
                 {
                     try
                     {
-                        _contextManager.RestoreFullContext(_activeSession.ApiHistory);
-                        _contextManager.RestoreCompressedSummaries(_activeSession.CompressedSummaries);
-                        Logger.Info($"[Context] SwitchToSession 从 ApiHistory 恢复上下文成功 ({_activeSession.ApiHistory.Count} 条消息)");
+                        _contextManager.Restore(sessionSnapshot);
+                        Logger.Info($"[Context] SwitchToSession 从快照恢复上下文成功 ({sessionSnapshot.Entries.Count} 条条目)");
 
                         if (_contextManager.TurnCount == 0 && _tree != null)
                             RebuildContextFromTree();
                     }
                     catch (Exception ex)
                     {
-                        Logger.Error($"[Context] SwitchToSession 从 ApiHistory 恢复上下文失败，回退到树重建: {ex.Message}", ex);
+                        Logger.Error($"[Context] SwitchToSession 从快照恢复上下文失败，回退到树重建: {ex.Message}", ex);
                         RebuildContextFromTree();
                     }
                 }
@@ -776,7 +791,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // ── 持久化 ActiveSessionId：异常退出后重启仍恢复到刚切换的会话 ──
                 if (_sessionsContainer != null)
-                    ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 Logger.Info($"切换到会话: {_activeSession.Title}");
             }
@@ -976,7 +991,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _sessionsContainer.Sessions.Remove(target);
                     TryDeleteSessionMemory(target.Id);   // 新增：清理会话记忆
                 }
-                ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             }
             RefreshHistoryUI();
         }
@@ -1004,8 +1019,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
 
-                // 保存当前会话
-                SaveCurrentSession();
+                // 把树/历史/累计统计写回旧会话，但先不落盘：
+                // 下面登记新会话后会统一提交一次，避免整个容器被完整序列化并写盘两遍。
+                SaveCurrentSession(persist: false);
 
                 // 创建新会话
                 _activeSession = CreateNewSessionInternal();
@@ -1025,7 +1041,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _contextManager.Clear();
                     _messagesHtml.Clear();
                     _lastRenderedMessagesLength = 0;
-                    ClearEditTransientState();
+                    // 上面 ResetFileChangeTrackingForConversationSwitch 已清过待处理追踪，
+                    // 这里不再重复关闭 Diff 宿主/重建待处理工作区（那是有读盘开销的真实操作）。
+                    ClearEditTransientState(clearPendingTracking: false);
                 }
 
                 var welcomeMsg = new ChatMessage
@@ -1048,7 +1066,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             PopulateSessionComboBox();
 
             // 持久化
-            ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
             // 重置搜索额度状态（新会话可能额度已恢复）
             _webSearchService?.ResetQuotaState();
@@ -1191,13 +1209,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (_activeSession != null)
                 {
-                    // ── 从 TreeData 恢复树状结构（UI 展示用）──
-                    if (!string.IsNullOrWhiteSpace(_activeSession.TreeDataJson))
+                    // ── 统一快照：新格式优先，旧格式惰性迁移 ──
+                    var fallbackSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+
+                    // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                    if (!string.IsNullOrWhiteSpace(fallbackSnapshot?.TreeDataJson))
                     {
                         try
                         {
                             var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                                _activeSession.TreeDataJson,
+                                fallbackSnapshot!.TreeDataJson,
                                 new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                             if (treeData != null)
                             {
@@ -1211,22 +1232,26 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             Logger.Warn($"[Tree] DeleteCurrentSession TreeData 反序列化失败: {ex.Message}");
                         }
                     }
+                    else
+                    {
+                        // 接替会话没有树数据时必须显式置空，否则会残留已删除会话的树
+                        _tree = null;
+                    }
 
-                    // ── 从 ApiHistory 恢复完整上下文（权威数据源）──
-                    if (_activeSession.ApiHistory.Count > 0)
+                    // ── 从同一快照恢复完整上下文 ──
+                    if (fallbackSnapshot is { Entries.Count: > 0 })
                     {
                         try
                         {
-                            _contextManager.RestoreFullContext(_activeSession.ApiHistory);
-                            _contextManager.RestoreCompressedSummaries(_activeSession.CompressedSummaries);
-                            Logger.Info($"[Context] DeleteCurrentSession 从 ApiHistory 恢复上下文成功 ({_activeSession.ApiHistory.Count} 条消息)");
+                            _contextManager.Restore(fallbackSnapshot);
+                            Logger.Info($"[Context] DeleteCurrentSession 从快照恢复上下文成功 ({fallbackSnapshot.Entries.Count} 条条目)");
 
                             if (_contextManager.TurnCount == 0 && _tree != null)
                                 RebuildContextFromTree();
                         }
                         catch (Exception ex)
                         {
-                            Logger.Error($"[Context] DeleteCurrentSession 从 ApiHistory 恢复上下文失败，回退到树重建: {ex.Message}", ex);
+                            Logger.Error($"[Context] DeleteCurrentSession 从快照恢复上下文失败，回退到树重建: {ex.Message}", ex);
                             RebuildContextFromTree();
                         }
                     }
@@ -1251,7 +1276,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框并持久化
                 PopulateSessionComboBox();
-                ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 // 刷新浏览器
                 RebuildMessagesHtml();

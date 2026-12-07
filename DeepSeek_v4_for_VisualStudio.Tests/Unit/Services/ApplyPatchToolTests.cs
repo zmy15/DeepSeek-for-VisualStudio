@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.EditTools;
 using DeepSeek_v4_for_VisualStudio.Services.Editing;
 using DeepSeek_v4_for_VisualStudio.Services;
@@ -396,7 +397,7 @@ public class ApplyPatchToolTests
         {
             var workspace = new StagedEditWorkspace();
             var tool = new ApplyPatchTool(
-                new DeepSeekApiService(new System.Net.Http.HttpClient()),
+                new DeepSeekProvider(new System.Net.Http.HttpClient()),
                 string.Empty)
             {
                 Workspace = workspace,

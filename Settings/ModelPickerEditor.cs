@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -302,7 +303,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             };
             _baseUrlBox = new TextBox { Location = new Point(12, 32), Width = 436 };
             _baseUrlBox.Text = string.IsNullOrWhiteSpace(baseUrl)
-                ? DeepSeekApiService.DefaultBaseUrl
+                ? DeepSeekProvider.DefaultBaseUrl
                 : baseUrl;
 
             var keyLabel = new Label

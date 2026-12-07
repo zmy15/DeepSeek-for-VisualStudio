@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using System;
@@ -68,13 +69,13 @@ namespace BenchmarkRunner
 
     internal sealed class UserSimulator : IDisposable
     {
-        private readonly DeepSeekApiService _apiService;
+        private readonly DeepSeekProvider _apiService;
         private readonly string _model;
 
         public UserSimulator(string apiKey, string model, string baseUrl)
         {
             _model = model;
-            _apiService = new DeepSeekApiService(
+            _apiService = new DeepSeekProvider(
                 apiKey,
                 model,
                 requestTimeoutSeconds: 120,

@@ -56,6 +56,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 构建过程折叠块摘要行的本地化文案常量，供前端流式期间拼接实时用时与结束状态。
+        /// <para>
+        /// 两个文案都含 <c>{0}</c> 占位符，由前端替换为形如 <c>8s</c> 的时长文本；
+        /// 这里只负责取出本地化字符串并做 JS 字面量转义，不参与任何计时计算。
+        /// </para>
+        /// </summary>
+        private static string BuildTurnProcessLabelsJs()
+        {
+            return "window.__turnProcessLabels={running:" + EscapeJsString(L["chat.html.turnProcessRunning"]) +
+                   ",completed:" + EscapeJsString(L["chat.html.turnProcessCompleted"]) + "};";
+        }
+
+        /// <summary>
         /// 声明 decorateCodeBlocks 函数（语言标签 + highlight.js 语法高亮 + 复制/应用按钮）。
         /// </summary>
         /// <summary>

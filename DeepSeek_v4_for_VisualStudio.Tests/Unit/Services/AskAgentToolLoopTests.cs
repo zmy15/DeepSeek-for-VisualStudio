@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Net;
 using System.Net.Http;
@@ -21,7 +22,7 @@ public class AskAgentToolLoopTests
         };
 
         var handler = new CapturingHttpMessageHandler(sseLines);
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         var agent = new EmptyWhitelistToolLoopAgent(apiService)
         {
             BuiltInTools = new BuiltInToolService(),
@@ -41,7 +42,7 @@ public class AskAgentToolLoopTests
     /// </summary>
     private sealed class EmptyWhitelistToolLoopAgent : BaseAgent
     {
-        public EmptyWhitelistToolLoopAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Ask)
+        public EmptyWhitelistToolLoopAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Ask)
         {
         }
 

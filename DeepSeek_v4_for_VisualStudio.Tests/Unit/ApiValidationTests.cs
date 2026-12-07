@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using FluentAssertions;
@@ -51,17 +52,18 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit
             msgs.Should().ContainSingle(m => m.Role == "assistant");
             var assistant = msgs.Find(m => m.Role == "assistant");
             assistant.Should().NotBeNull();
-            // 当存在 tool_calls 时，ReasoningContent 原样保留（null 保持 null，不强制兜底 ""）
-            // v1.1.11：?? string.Empty 会将 null 转为 "" → JSON 多出字段 → 前缀缓存断裂
-            assistant!.ReasoningContent.Should().BeNull();
+            // 写入侧不变量：assistant 的 reasoning_content 永不写 null，一律归一化为空串。
+            // 带 tools 的请求要求历史 assistant 全量回传该字段，缺字段即 HTTP 400；
+            // 归一化后该字段「恒存在且取值稳定」，前缀缓存仍可持续命中（稳定性取决于一致性，而非字段数量）。
+            assistant!.ReasoningContent.Should().BeEmpty();
         }
 
         [Fact]
-        public async Task DeepSeekApiService_CompleteAsync_Includes_ReasoningContent_When_ToolCalls()
+        public async Task DeepSeekProvider_CompleteAsync_Includes_ReasoningContent_When_ToolCalls()
         {
             var handler = new CaptureHandler();
             var http = new HttpClient(handler) { BaseAddress = new System.Uri("https://api.deepseek.com") };
-            var svc = new DeepSeekApiService(http, model: "test-model");
+            var svc = new DeepSeekProvider(http, model: "test-model");
 
             var assistantMsg = new ChatApiMessage
             {
@@ -79,11 +81,11 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit
         }
 
         [Fact]
-        public async Task DeepSeekApiService_ValidateApiKeyAsync_GlmFlash_SendsLowEffortInsteadOfDisabled()
+        public async Task DeepSeekProvider_ValidateApiKeyAsync_GlmFlash_SendsLowEffortInsteadOfDisabled()
         {
             var handler = new CaptureHandler();
             var http = new HttpClient(handler) { BaseAddress = new System.Uri("https://relay.example.com/v1/") };
-            var svc = new DeepSeekApiService(
+            var svc = new DeepSeekProvider(
                 http,
                 model: "glm-5.3-flash-kingsoft",
                 baseUrl: "https://relay.example.com/v1");

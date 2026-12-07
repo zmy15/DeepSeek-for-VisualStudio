@@ -1,4 +1,4 @@
-version=1
+version=2.3
 
 # This file caches language service data to improve the performance of C# Dev Kit.
 # It is not intended for manual editing. It can safely be deleted and will be
@@ -8,30 +8,35 @@ version=1
 #   "dotnet.projectsystem.cacheInProjectFolder": true
 
 [project]
+project=DeepSeek_v4_for_VisualStudio.csproj
 language=C#
 primary
 lastDtbSucceeded
 
 [properties]
 AssemblyName=DeepSeek_v4_for_VisualStudio
-CommandLineArgsForDesignTimeEvaluation=-langversion:14 -define:TRACE
-CompilerGeneratedFilesOutputPath=
+BaseIntermediateOutputPath=obj/
+BaseOutputPath=bin/
+DebugSymbols=true
+EnableHotReloadInRuntimeConfigDevFile=true
+HotReloadBrowserToolsEnabled=false
+IntermediateOutputPath=obj/Debug/net472/
 MaxSupportedLangVersion=7.3
+Optimize=false
+OutputType=Library
 ProjectAssetsFile=<PATH>obj/project.assets.json
 RootNamespace=DeepSeek_v4_for_VisualStudio
-RunAnalyzers=
-RunAnalyzersDuringLiveAnalysis=
-SolutionPath=<PATH>DeepSeek_v4_for_VisualStudio.slnx
+TargetFramework=net472
 TargetFrameworkIdentifier=.NETFramework
+TargetFrameworkVersion=v4.7.2
 TargetPath=<PATH>bin/Debug/net472/DeepSeek_v4_for_VisualStudio.dll
-TargetRefPath=
 TemporaryDependencyNodeTargetIdentifier=net472
 
 [commandLineArguments]
 /noconfig
 /unsafe-
 /checked-
-/nowarn:1701,1702,1701,1702
+/nowarn:1701,1702,VSEXTPREVIEW_SETTINGS,1701,1702
 /fullpaths
 /nostdlib+
 /errorreport:prompt
@@ -44,7 +49,7 @@ TemporaryDependencyNodeTargetIdentifier=net472
 /debug:portable
 /filealign:512
 /optimize-
-/out:obj\Debug\net472\DeepSeek_v4_for_VisualStudio.dll
+/out:obj/Debug/net472/DeepSeek_v4_for_VisualStudio.dll
 /subsystemversion:6.00
 /target:library
 /warnaserror-
@@ -56,45 +61,207 @@ TemporaryDependencyNodeTargetIdentifier=net472
 [sourceFiles]
 CodeCompletion/
  CommandFilter.cs
+ CompletionSettingsMonitor.cs
+ CppBlockContextScanner.cs
+ DeepSeekCompletionContentTypes.cs
  DiffPreviewAdornmentFactory.cs
  GhostTextTagger.cs
  GhostTextTaggerProvider.cs
  InlinePredictionManager.cs
  TextViewCreationListener.cs
-Commands/ShowChatWindowCommand.cs
-DeepSeek_v4_for_VisualStudioPackage.cs
+Commands/
+ InlineAiEditCommand.cs
+ ShowChatWindowCommand.cs
 Models/
+ ActiveFileEntry.cs
  AgentModels.cs
  AgentSuggestionItem.cs
  AgentTypes.cs
+ AppendMessageModels.cs
  ContextModels.cs
  ConversationTree.cs
+ CustomEndpointModels.cs
  DeepSeekModels.cs
+ DiffHunkInfo.cs
  EditPatchModels.cs
+ EditToolModels.cs
+ EvaluationModels.cs
+ HealingModels.cs
+ IdeContextModels.cs
  McpTypes.cs
- RagModels.cs
+ MemoryModels.cs
+ ModelMetadata.cs
+ PreparedChangeBatch.cs
+ PreparedChangeSet.cs
+ SessionHistorySnapshot.cs
  SkillDefinition.cs
  SkillSuggestionItem.cs
+ TelemetryModels.cs
+ ThemeModels.cs
  ToolCallAccumulator.cs
+ ToolResultModels.cs
  TreeModels.cs
 obj/Debug/net472/
- .NETFramework,Version=v4.7.2.AssemblyAttributes.cs
- DeepSeek_v4_for_VisualStudio.AssemblyInfo.cs
  View/
   DeepSeekChatControl.g.cs
-  DiffViewerWindow.g.cs
+  InlineDiffHostControl.g.cs
   McpConfigDialog.g.cs
+  QuickSettingsDialog.g.cs
+ .NETFramework,Version=v4.7.2.AssemblyAttributes.cs
+ DeepSeek_v4_for_VisualStudio.AssemblyInfo.cs
+ GeneratedInternalTypeHelper.g.cs
 Services/
- AgentDispatcher.cs
  Agents/
+  Diagnostics/AgentDiagnosticsSink.cs
+  ToolDispatch/ToolResultShaper.cs
+  ToolLoop/
+   Policies/ToolLoopPolicies.cs
+   IToolLoopTerminationPolicy.cs
+   ToolLoopState.cs
+  AgentExecutionGuard.cs
+  AgentFactory.cs
+  AgentJsonHelper.cs
+  AgentPathResolver.cs
   AskAgent.cs
   BaseAgent.cs
+  BaseAgent.Diagnostics.cs
+  BaseAgent.Explore.cs
+  BaseAgent.Handoff.cs
+  BaseAgent.HandoffCache.cs
+  BaseAgent.Interaction.cs
+  BaseAgent.Messages.cs
+  BaseAgent.Prompt.cs
+  BaseAgent.ToolDispatch.cs
+  BaseAgent.ToolLoop.cs
+  BaseAgent.ToolSet.cs
+  BuildAgent.cs
+  EditAgent.AutoSplit.cs
   EditAgent.cs
+  ExecutionLimits.cs
   ExploreAgent.cs
   PlanAgent.cs
+  PlanBuildOutcomeReconciler.cs
+  ToolCallDeduplicator.cs
+  ToolClassifier.cs
+  VerificationLoopDecider.cs
+ Benchmark/BenchmarkReportGenerator.cs
+ BuiltInTools/
+  ApplyPatchTool.cs
+  AskQuestionsTool.cs
+  BuildSolutionTool.cs
+  BuiltInToolBase.cs
+  CaptureWebpageTool.cs
+  CaptureWindowTool.cs
+  CreateDirectoryTool.cs
+  CreateFileTool.cs
+  DeleteFileTool.cs
+  ExpectedContentVerifier.cs
+  FetchWebpageTool.cs
+  FileReadCacheEntry.cs
+  FileSearchTool.cs
+  FileSymbolsTool.cs
+  GetCurrentTimeTool.cs
+  GetErrorsTool.cs
+  GetFileCommentsTool.cs
+  GetTerminalOutputTool.cs
+  GitTool.cs
+  GrepSearchTool.cs
+  ListDirTool.cs
+  MemoryTool.cs
+  MultiReplaceStringInFileTool.cs
+  ReadFileTool.cs
+  ReplaceStringInFileTool.cs
+  RequestHandoffTool.cs
+  RunInTerminalTool.cs
+  RunSubagentTool.cs
+  RunTestsTool.cs
+  SkillTools.cs
+  SymbolSearchTool.cs
+  UpdateTaskProgressTool.cs
+  WebSearchTool.cs
+ Context/
+  ContextPipelineFlags.cs
+  HistoryReconciler.cs
+  RequestScope.cs
+  SessionHistory.cs
+ Editing/
+  CommitResultTypes.cs
+  DeleteFileCommitTarget.cs
+  FileCommitTarget.cs
+  IProposalCommitTarget.cs
+  NewFileCommitTarget.cs
+  OpenBufferCommitTarget.cs
+  ProposalCommitCoordinator.cs
+  StagedEditWorkspace.cs
+ EditTools/
+  AbstractEditTool.cs
+  ApplyPatchTool.cs
+  EditBufferApplier.cs
+  EditFileHealing.cs
+  EditStringMatcher.cs
+  InsertEditTool.cs
+  LevenshteinDistanceExtensions.cs
+  MultiReplaceStringTool.cs
+  ReplaceStringTool.cs
+ Evaluation/
+  SessionEvaluationExporter.cs
+  TurnEvaluationExporter.cs
+ IdeContext/
+  GitContextProvider.cs
+  IdeContextTracker.cs
+ InlineEdit/InlineEditService.cs
+ Interfaces/
+  IAnthropicProvider.cs
+  IBuildService.cs
+  IBuiltInToolService.cs
+  IChatCompletionProvider.cs
+  IChatPersistenceService.cs
+  IContextCompressorService.cs
+  IConversationContextManager.cs
+  IDeepSeekApiService.cs
+  IEditorDiffHost.cs
+  IEditPatchService.cs
+  IFileParserService.cs
+  IMcpClient.cs
+  IMcpManagerService.cs
+  IMemoryService.cs
+  IPrefixCacheManager.cs
+  IResponsesApiProvider.cs
+  ISkillService.cs
+  ITestService.cs
+  IWebSearchService.cs
+ Providers/
+  Normalization/
+   Rules/
+    ConsecutiveSameRoleMergeRule.cs
+    EmptyAssistantRemovalRule.cs
+    OrphanToolRemovalRule.cs
+    ReasoningContentBackfillRule.cs
+    ToolCallIdRequiredRule.cs
+    ToolCallPairStripRule.cs
+   IMessageNormalizationRule.cs
+   MessageNormalizer.cs
+  Request/ChatRequestMode.cs
+  Streaming/
+   ChatStreamEvent.cs
+   IChatStreamSink.cs
+  DeepSeekProvider.cs
+  OpenAiCompatibleProvider.cs
+ Telemetry/
+  AgentMetricsCollector.cs
+  CacheHitTelemetrySink.cs
+ Tools/ToolTimeoutPolicy.cs
+ WebAssets/WebAssetLoader.cs
+ ActiveFileTracker.cs
  AiPrompts.cs
+ ApiDebugDumpService.cs
+ ApiRetryPolicy.cs
+ ApprovalRequestQueue.cs
+ AttachmentCollector.cs
+ BackupService.cs
  BuildService.cs
  BuiltInToolService.cs
+ CacheUsageLogger.cs
  ChatHtmlService.cs
  ChatHtmlService.Css.cs
  ChatHtmlService.Js.cs
@@ -104,168 +271,231 @@ Services/
  CompositionRoot.cs
  ContextCompressorService.cs
  ConversationContextManager.cs
- DeepSeekApiService.cs
+ DeepSeekEndpointResolver.cs
+ DeepSeekOcrClient.cs
+ DiffViewerHandle.cs
  DiffViewerService.cs
  EditorDiffMarkerService.cs
  EditPatchService.cs
  FileParserService.cs
  FileParserServiceAdapter.cs
- Interfaces/
-  IAgentDispatcher.cs
-  IBuildService.cs
-  IBuiltInToolService.cs
-  IChatPersistenceService.cs
-  IContextCompressorService.cs
-  IConversationContextManager.cs
-  IDeepSeekApiService.cs
-  IEditPatchService.cs
-  IFileParserService.cs
-  IMcpManagerService.cs
-  IRagService.cs
-  ISkillService.cs
-  IWebSearchService.cs
+ GraphicsCaptureService.cs
+ InflightTurnSnapshotService.cs
+ InlineDiffSession.cs
+ InlineDiffSessionManager.cs
+ LocalizationService.cs
  McpConfigStore.cs
+ McpHttpClient.cs
  McpManagerService.cs
  McpStdioClient.cs
+ MemoryService.cs
+ ModelFetchService.cs
+ ModelTokenLimitService.cs
  OcrService.cs
- RagService.cs
+ OcrToolSupport.cs
+ OfficialModelCatalogService.cs
+ PdfRenderService.cs
+ PrefixCacheManager.cs
+ PresentationRenderService.cs
+ ProcessTreeKiller.cs
+ ReasoningCapabilityConfig.cs
+ ReasoningGuard.cs
  ServiceCollectionExtensions.cs
+ SharedConstants.cs
  SkillService.cs
+ SolutionIdentity.cs
+ StoragePaths.cs
+ StreamBatchContentRules.cs
+ StreamFlushPolicy.cs
+ TestService.CMake.cs
+ TestService.cs
+ TestService.JUnit.cs
+ TestService.Trx.cs
+ ThemeService.cs
+ ToastNotificationService.cs
+ ToolResultCompactor.cs
+ VisionImageFetchService.cs
+ WebPageCaptureService.cs
  WebSearchService.cs
 Settings/
+ AboutEditor.cs
+ AboutInfo.cs
+ ApiKeyProtection.cs
  DeepSeekOptionsPage.cs
+ DeepSeekUnifiedSettings.cs
  DownloadLinkEditor.cs
+ LocalizedAttributes.cs
+ ModelCatalogEditor.cs
+ ModelMaxTokenEditor.cs
+ ModelPickerEditor.cs
+ QuickSettingsValues.cs
+ RestoreDefaultSettingsEditor.cs
+ RuntimeSettingsSnapshot.cs
+ SettingsMigration.cs
+ TestConnectionEditor.cs
+ UnifiedSettingsSync.cs
+ VisualStudioApiKeyStore.cs
 ToolWindows/TerminalWindowHelper.cs
 Utils/
+ ChatMessageCloner.cs
+ ChineseHolidayCalendar.cs
+ CodeContentValidator.cs
+ DiagnosticLog.cs
+ EditorViewHelper.cs
+ ExperimentalAttributeShim.cs
+ FileEncodingHelper.cs
+ FileSizeFormatter.cs
+ I18nMarkupExtension.cs
+ IsExternalInitShim.cs
+ LineEndingHelper.cs
  Logger.cs
+ MentionTokenizer.cs
+ StringContainsComparisonShim.cs
  StringExtensions.cs
 View/
+ Hosts/
+  EditorDiffHost.cs
+  EditorDiffHostFactory.cs
+  IDiffHost.cs
+ InlineEdit/
+  InlineEditBarWindow.cs
+  InlineEditCommandFilter.cs
  DeepSeekChatControl.Agent.cs
+ DeepSeekChatControl.ChangeSummary.cs
  DeepSeekChatControl.Clipboard.cs
- DeepSeekChatControl.CodeActions.cs
+ DeepSeekChatControl.Evaluation.cs
  DeepSeekChatControl.Events.cs
+ DeepSeekChatControl.Highlight.cs
+ DeepSeekChatControl.Initialization.cs
  DeepSeekChatControl.Messaging.cs
+ DeepSeekChatControl.PlanIntent.cs
  DeepSeekChatControl.Rendering.cs
- DeepSeekChatControl.Search.cs
+ DeepSeekChatControl.RetryEdit.cs
  DeepSeekChatControl.Sessions.cs
  DeepSeekChatControl.Skills.cs
+ DeepSeekChatControl.Theme.cs
  DeepSeekChatControl.xaml.cs
  DeepSeekChatWindowPane.cs
- DiffPreviewAdornment.cs
- DiffViewerWindow.xaml.cs
+ InlineDiffHostControl.xaml.cs
+ LocalizedMessageBox.cs
  McpConfigDialog.xaml.cs
+ QuickSettingsDialog.xaml.cs
+DeepSeekExtension.cs
+DeepSeek_v4_for_VisualStudioPackage.cs
 
 [metadataReferences]
-<NETFXREF>/v4.7.2/Facades/
- Microsoft.Win32.Primitives.dll
- netstandard.dll
- System.AppContext.dll
- System.Collections.Concurrent.dll
- System.Collections.dll
- System.Collections.NonGeneric.dll
- System.Collections.Specialized.dll
- System.ComponentModel.Annotations.dll
- System.ComponentModel.dll
- System.ComponentModel.EventBasedAsync.dll
- System.ComponentModel.Primitives.dll
- System.ComponentModel.TypeConverter.dll
- System.Console.dll
- System.Data.Common.dll
- System.Diagnostics.Contracts.dll
- System.Diagnostics.Debug.dll
- System.Diagnostics.FileVersionInfo.dll
- System.Diagnostics.Process.dll
- System.Diagnostics.StackTrace.dll
- System.Diagnostics.TextWriterTraceListener.dll
- System.Diagnostics.Tools.dll
- System.Diagnostics.TraceSource.dll
- System.Drawing.Primitives.dll
- System.Dynamic.Runtime.dll
- System.Globalization.Calendars.dll
- System.Globalization.dll
- System.Globalization.Extensions.dll
- System.IO.Compression.ZipFile.dll
- System.IO.dll
- System.IO.FileSystem.dll
- System.IO.FileSystem.DriveInfo.dll
- System.IO.FileSystem.Primitives.dll
- System.IO.FileSystem.Watcher.dll
- System.IO.IsolatedStorage.dll
- System.IO.MemoryMappedFiles.dll
- System.IO.Pipes.dll
- System.IO.UnmanagedMemoryStream.dll
- System.Linq.dll
- System.Linq.Expressions.dll
- System.Linq.Parallel.dll
- System.Linq.Queryable.dll
- System.Net.Http.Rtc.dll
- System.Net.NameResolution.dll
- System.Net.NetworkInformation.dll
- System.Net.Ping.dll
- System.Net.Primitives.dll
- System.Net.Requests.dll
- System.Net.Security.dll
- System.Net.Sockets.dll
- System.Net.WebHeaderCollection.dll
- System.Net.WebSockets.Client.dll
- System.Net.WebSockets.dll
- System.ObjectModel.dll
- System.Reflection.dll
- System.Reflection.Emit.dll
- System.Reflection.Emit.ILGeneration.dll
- System.Reflection.Emit.Lightweight.dll
- System.Reflection.Extensions.dll
- System.Reflection.Primitives.dll
- System.Resources.Reader.dll
- System.Resources.ResourceManager.dll
- System.Resources.Writer.dll
- System.Runtime.CompilerServices.VisualC.dll
- System.Runtime.dll
- System.Runtime.Extensions.dll
- System.Runtime.Handles.dll
- System.Runtime.InteropServices.dll
- System.Runtime.InteropServices.RuntimeInformation.dll
- System.Runtime.InteropServices.WindowsRuntime.dll
- System.Runtime.Numerics.dll
- System.Runtime.Serialization.Formatters.dll
- System.Runtime.Serialization.Json.dll
- System.Runtime.Serialization.Primitives.dll
- System.Runtime.Serialization.Xml.dll
- System.Security.Claims.dll
- System.Security.Cryptography.Algorithms.dll
- System.Security.Cryptography.Csp.dll
- System.Security.Cryptography.Encoding.dll
- System.Security.Cryptography.Primitives.dll
- System.Security.Cryptography.X509Certificates.dll
- System.Security.Principal.dll
- System.Security.SecureString.dll
- System.ServiceModel.Duplex.dll
- System.ServiceModel.Http.dll
- System.ServiceModel.NetTcp.dll
- System.ServiceModel.Primitives.dll
- System.ServiceModel.Security.dll
- System.Text.Encoding.dll
- System.Text.Encoding.Extensions.dll
- System.Text.RegularExpressions.dll
- System.Threading.dll
- System.Threading.Overlapped.dll
- System.Threading.Tasks.dll
- System.Threading.Tasks.Parallel.dll
- System.Threading.Thread.dll
- System.Threading.ThreadPool.dll
- System.Threading.Timer.dll
- System.Xml.ReaderWriter.dll
- System.Xml.XDocument.dll
- System.Xml.XmlDocument.dll
- System.Xml.XmlSerializer.dll
- System.Xml.XPath.dll
- System.Xml.XPath.XDocument.dll
 <NETFXREF>/v4.7.2/
+ Facades/
+  Microsoft.Win32.Primitives.dll
+  netstandard.dll
+  System.AppContext.dll
+  System.Collections.Concurrent.dll
+  System.Collections.dll
+  System.Collections.NonGeneric.dll
+  System.Collections.Specialized.dll
+  System.ComponentModel.Annotations.dll
+  System.ComponentModel.dll
+  System.ComponentModel.EventBasedAsync.dll
+  System.ComponentModel.Primitives.dll
+  System.ComponentModel.TypeConverter.dll
+  System.Console.dll
+  System.Data.Common.dll
+  System.Diagnostics.Contracts.dll
+  System.Diagnostics.Debug.dll
+  System.Diagnostics.FileVersionInfo.dll
+  System.Diagnostics.Process.dll
+  System.Diagnostics.StackTrace.dll
+  System.Diagnostics.TextWriterTraceListener.dll
+  System.Diagnostics.Tools.dll
+  System.Diagnostics.TraceSource.dll
+  System.Drawing.Primitives.dll
+  System.Dynamic.Runtime.dll
+  System.Globalization.Calendars.dll
+  System.Globalization.dll
+  System.Globalization.Extensions.dll
+  System.IO.Compression.ZipFile.dll
+  System.IO.dll
+  System.IO.FileSystem.dll
+  System.IO.FileSystem.DriveInfo.dll
+  System.IO.FileSystem.Primitives.dll
+  System.IO.FileSystem.Watcher.dll
+  System.IO.IsolatedStorage.dll
+  System.IO.MemoryMappedFiles.dll
+  System.IO.Pipes.dll
+  System.IO.UnmanagedMemoryStream.dll
+  System.Linq.dll
+  System.Linq.Expressions.dll
+  System.Linq.Parallel.dll
+  System.Linq.Queryable.dll
+  System.Net.Http.Rtc.dll
+  System.Net.NameResolution.dll
+  System.Net.NetworkInformation.dll
+  System.Net.Ping.dll
+  System.Net.Primitives.dll
+  System.Net.Requests.dll
+  System.Net.Security.dll
+  System.Net.Sockets.dll
+  System.Net.WebHeaderCollection.dll
+  System.Net.WebSockets.Client.dll
+  System.Net.WebSockets.dll
+  System.ObjectModel.dll
+  System.Reflection.dll
+  System.Reflection.Emit.dll
+  System.Reflection.Emit.ILGeneration.dll
+  System.Reflection.Emit.Lightweight.dll
+  System.Reflection.Extensions.dll
+  System.Reflection.Primitives.dll
+  System.Resources.Reader.dll
+  System.Resources.ResourceManager.dll
+  System.Resources.Writer.dll
+  System.Runtime.CompilerServices.VisualC.dll
+  System.Runtime.dll
+  System.Runtime.Extensions.dll
+  System.Runtime.Handles.dll
+  System.Runtime.InteropServices.dll
+  System.Runtime.InteropServices.RuntimeInformation.dll
+  System.Runtime.InteropServices.WindowsRuntime.dll
+  System.Runtime.Numerics.dll
+  System.Runtime.Serialization.Formatters.dll
+  System.Runtime.Serialization.Json.dll
+  System.Runtime.Serialization.Primitives.dll
+  System.Runtime.Serialization.Xml.dll
+  System.Security.Claims.dll
+  System.Security.Cryptography.Algorithms.dll
+  System.Security.Cryptography.Csp.dll
+  System.Security.Cryptography.Encoding.dll
+  System.Security.Cryptography.Primitives.dll
+  System.Security.Cryptography.X509Certificates.dll
+  System.Security.Principal.dll
+  System.Security.SecureString.dll
+  System.ServiceModel.Duplex.dll
+  System.ServiceModel.Http.dll
+  System.ServiceModel.NetTcp.dll
+  System.ServiceModel.Primitives.dll
+  System.ServiceModel.Security.dll
+  System.Text.Encoding.dll
+  System.Text.Encoding.Extensions.dll
+  System.Text.RegularExpressions.dll
+  System.Threading.dll
+  System.Threading.Overlapped.dll
+  System.Threading.Tasks.dll
+  System.Threading.Tasks.Parallel.dll
+  System.Threading.Thread.dll
+  System.Threading.ThreadPool.dll
+  System.Threading.Timer.dll
+  System.Xml.ReaderWriter.dll
+  System.Xml.XDocument.dll
+  System.Xml.XmlDocument.dll
+  System.Xml.XmlSerializer.dll
+  System.Xml.XPath.dll
+  System.Xml.XPath.XDocument.dll
+ Microsoft.CSharp.dll
  mscorlib.dll
  PresentationCore.dll
  PresentationFramework.dll
  System.ComponentModel.Composition.dll
  System.ComponentModel.DataAnnotations.dll
+ System.Configuration.dll
  System.Core.dll
  System.Data.dll
  System.Design.dll
@@ -273,12 +503,14 @@ View/
  System.Drawing.dll
  System.IO.Compression.dll
  System.IO.Compression.FileSystem.dll
+ System.Management.dll
  System.Net.Http.dll
  System.Numerics.dll
  System.Runtime.Serialization.dll
  System.Security.dll
  System.Web.dll
  System.Windows.Controls.Ribbon.dll
+ System.Windows.Forms.dll
  System.Xaml.dll
  System.Xml.dll
  System.Xml.Linq.dll
@@ -298,13 +530,13 @@ View/
  extendednumerics.bigdecimal/2025.1001.2.129/lib/net472/ExtendedNumerics.BigDecimal.dll
  markdig/1.1.3/lib/net462/Markdig.dll
  mathnet.numerics.signed/5.0.0/lib/net461/MathNet.Numerics.dll
- messagepack.annotations/2.5.192/lib/netstandard2.0/MessagePack.Annotations.dll
- messagepack/2.5.192/lib/net472/MessagePack.dll
+ messagepack.annotations/2.5.198/lib/netstandard2.0/MessagePack.Annotations.dll
+ messagepack/2.5.198/lib/net472/MessagePack.dll
  microsoft.bcl.asyncinterfaces/9.0.0/lib/net462/Microsoft.Bcl.AsyncInterfaces.dll
  microsoft.bcl.hashcode/6.0.0/lib/net462/Microsoft.Bcl.HashCode.dll
  microsoft.build.framework/17.14.7/ref/net472/Microsoft.Build.Framework.dll
- microsoft.extensions.dependencyinjection.abstractions/8.0.2/lib/net462/Microsoft.Extensions.DependencyInjection.Abstractions.dll
- microsoft.extensions.dependencyinjection/8.0.1/lib/net462/Microsoft.Extensions.DependencyInjection.dll
+ microsoft.extensions.dependencyinjection.abstractions/9.0.0/lib/net462/Microsoft.Extensions.DependencyInjection.Abstractions.dll
+ microsoft.extensions.dependencyinjection/9.0.0/lib/net462/Microsoft.Extensions.DependencyInjection.dll
  microsoft.io.recyclablememorystream/3.0.1/lib/netstandard2.0/Microsoft.IO.RecyclableMemoryStream.dll
  microsoft.io.redist/6.1.0/lib/net472/Microsoft.IO.Redist.dll
  microsoft.servicehub.framework/4.8.55/lib/net472/Microsoft.ServiceHub.Framework.dll
@@ -312,7 +544,7 @@ View/
  microsoft.visualstudio.commandbars/17.14.40260/lib/net472/Microsoft.VisualStudio.CommandBars.dll
  microsoft.visualstudio.componentmodelhost/17.14.106/lib/net472/Microsoft.VisualStudio.ComponentModelHost.dll
  microsoft.visualstudio.composition/17.13.41/lib/net472/Microsoft.VisualStudio.Composition.dll
- microsoft.visualstudio.coreutility/17.14.249/lib/net472/Microsoft.VisualStudio.CoreUtility.dll
+ microsoft.visualstudio.coreutility/17.14.275/lib/net472/Microsoft.VisualStudio.CoreUtility.dll
  microsoft.visualstudio.debugger.interop.10.0/17.14.40260/lib/net472/Microsoft.VisualStudio.Debugger.Interop.10.0.dll
  microsoft.visualstudio.debugger.interop.12.0/17.14.40260/lib/net472/Microsoft.VisualStudio.Debugger.Interop.12.0.dll
  microsoft.visualstudio.debugger.interop.14.0/17.14.40260/lib/net472/Microsoft.VisualStudio.Debugger.Interop.14.0.dll
@@ -321,7 +553,10 @@ View/
  microsoft.visualstudio.debugger.interopa/17.14.40260/lib/net472/Microsoft.VisualStudio.Debugger.InteropA.dll
  microsoft.visualstudio.designer.interfaces/17.14.40260/lib/net472/Microsoft.VisualStudio.Designer.Interfaces.dll
  microsoft.visualstudio.editor/17.14.249/lib/net472/Microsoft.VisualStudio.Editor.dll
- microsoft.visualstudio.extensibility.editor.contracts/17.14.249/lib/netstandard2.0/Microsoft.VisualStudio.Extensibility.Editor.Contracts.dll
+ microsoft.visualstudio.extensibility.contracts/17.14.2098/lib/netstandard2.0/Microsoft.VisualStudio.Extensibility.Contracts.dll
+ microsoft.visualstudio.extensibility.editor.contracts/17.14.275/lib/netstandard2.0/Microsoft.VisualStudio.Extensibility.Editor.Contracts.dll
+ microsoft.visualstudio.extensibility.framework/17.14.2098/lib/net472/Microsoft.VisualStudio.Extensibility.Framework.dll
+ microsoft.visualstudio.extensibility/17.14.2098/lib/net472/Microsoft.VisualStudio.Extensibility.dll
  microsoft.visualstudio.graphmodel/17.14.40260/lib/net472/Microsoft.VisualStudio.GraphModel.dll
  microsoft.visualstudio.imagecatalog/17.14.40260/lib/net472/Microsoft.VisualStudio.ImageCatalog.dll
  microsoft.visualstudio.imaging.interop.14.0.designtime/17.14.40254/lib/net472/Microsoft.VisualStudio.Imaging.Interop.14.0.DesignTime.dll
@@ -336,6 +571,7 @@ View/
  microsoft.visualstudio.ole.interop/17.14.40260/lib/net472/Microsoft.VisualStudio.OLE.Interop.dll
  microsoft.visualstudio.package.languageservice.15.0/17.14.40264/lib/net472/Microsoft.VisualStudio.Package.LanguageService.15.0.dll
  microsoft.visualstudio.projectaggregator/17.14.40254/lib/net472/Microsoft.VisualStudio.ProjectAggregator.dll
+ microsoft.visualstudio.projectsystem.query/17.14.145/lib/netstandard2.0/Microsoft.VisualStudio.ProjectSystem.Query.dll
  microsoft.visualstudio.remotecontrol/16.3.52/lib/net45/Microsoft.VisualStudio.RemoteControl.dll
  microsoft.visualstudio.rpccontracts/17.14.20/lib/netstandard2.0/Microsoft.VisualStudio.RpcContracts.dll
  microsoft.visualstudio.setup.configuration.interop/3.14.2075/lib/net35/Microsoft.VisualStudio.Setup.Configuration.Interop.dll
@@ -370,7 +606,6 @@ View/
  microsoft.visualstudio.vshelp80/17.14.40260/lib/net472/Microsoft.VisualStudio.VSHelp80.dll
  microsoft.visualstudio.wcfreference.interop/17.14.40260/lib/net472/Microsoft.VisualStudio.WCFReference.Interop.dll
  microsoft.visualstudio.web.browserlink.12.0/12.0.0/lib/net40/Microsoft.VisualStudio.Web.BrowserLink.12.0.dll
- microsoft.visualstudio.workspace/17.12.19/lib/net472/Microsoft.VisualStudio.Workspace.dll
  microsoft.web.webview2/1.0.3912.50/lib/net462/
   Microsoft.Web.WebView2.Core.dll
   Microsoft.Web.WebView2.WinForms.dll
@@ -498,7 +733,7 @@ View/
  sharpziplib/1.4.2/lib/netstandard2.0/ICSharpCode.SharpZipLib.dll
  skiasharp/3.119.2/ref/net462/SkiaSharp.dll
  stdole/17.14.40260/lib/net472/stdole.dll
- streamjsonrpc/2.22.11/lib/netstandard2.0/StreamJsonRpc.dll
+ streamjsonrpc/2.22.23/lib/netstandard2.0/StreamJsonRpc.dll
  system.buffers/4.6.1/lib/net462/System.Buffers.dll
  system.collections.immutable/9.0.0/lib/net462/System.Collections.Immutable.dll
  system.composition.attributedmodel/9.0.0/lib/net462/System.Composition.AttributedModel.dll
@@ -508,6 +743,7 @@ View/
  system.composition.typedparts/9.0.0/lib/net462/System.Composition.TypedParts.dll
  system.diagnostics.diagnosticsource/9.0.0/lib/net462/System.Diagnostics.DiagnosticSource.dll
  system.drawing.common/10.0.7/lib/net462/System.Drawing.Common.dll
+ system.io.filesystem.accesscontrol/5.0.0/ref/net461/System.IO.FileSystem.AccessControl.dll
  system.io.pipelines/9.0.0/lib/net462/System.IO.Pipelines.dll
  system.memory/4.6.3/lib/net462/System.Memory.dll
  system.net.http.json/8.0.0/lib/net462/System.Net.Http.Json.dll
@@ -517,6 +753,7 @@ View/
  system.runtime.windowsruntime.ui.xaml/4.6.0/ref/netstandard2.0/System.Runtime.WindowsRuntime.UI.Xaml.dll
  system.runtime.windowsruntime/4.6.0/ref/netstandard2.0/System.Runtime.WindowsRuntime.dll
  system.security.accesscontrol/6.0.0/lib/net461/System.Security.AccessControl.dll
+ system.security.cryptography.protecteddata/9.0.0/lib/net462/System.Security.Cryptography.ProtectedData.dll
  system.security.cryptography.xml/8.0.2/lib/net462/System.Security.Cryptography.Xml.dll
  system.security.principal.windows/5.0.0/ref/net461/System.Security.Principal.Windows.dll
  system.text.encoding.codepages/8.0.0/lib/net462/System.Text.Encoding.CodePages.dll
@@ -541,35 +778,70 @@ View/
  zstring/2.6.0/lib/netstandard2.0/ZString.dll
 
 [analyzerReferences]
-<NUGET>/microsoft.servicehub.analyzers/4.8.55/analyzers/cs/
- Microsoft.ServiceHub.Analyzers.CodeFixes.dll
- Microsoft.ServiceHub.Analyzers.CSharp.dll
- Microsoft.ServiceHub.Analyzers.dll
-<NUGET>/microsoft.visualstudio.composition.analyzers/17.13.41/analyzers/cs/
- Microsoft.VisualStudio.Composition.Analyzers.CodeFixes.dll
- Microsoft.VisualStudio.Composition.Analyzers.CSharp.dll
- Microsoft.VisualStudio.Composition.Analyzers.dll
-<NUGET>/microsoft.visualstudio.sdk.analyzers/17.7.105/analyzers/cs/
- Microsoft.VisualStudio.SDK.Analyzers.CodeFixes.dll
- Microsoft.VisualStudio.SDK.Analyzers.dll
-<NUGET>/microsoft.visualstudio.threading.analyzers/17.14.15/analyzers/cs/
- Microsoft.VisualStudio.Threading.Analyzers.CodeFixes.dll
- Microsoft.VisualStudio.Threading.Analyzers.CSharp.dll
- Microsoft.VisualStudio.Threading.Analyzers.dll
-<NUGET>/system.text.json/9.0.0/analyzers/dotnet/roslyn4.4/cs/System.Text.Json.SourceGeneration.dll
+<NUGET>/
+ microsoft.servicehub.analyzers/4.8.55/analyzers/cs/
+  Microsoft.ServiceHub.Analyzers.CodeFixes.dll
+  Microsoft.ServiceHub.Analyzers.CSharp.dll
+  Microsoft.ServiceHub.Analyzers.dll
+ microsoft.visualstudio.composition.analyzers/17.13.41/analyzers/cs/
+  Microsoft.VisualStudio.Composition.Analyzers.CodeFixes.dll
+  Microsoft.VisualStudio.Composition.Analyzers.CSharp.dll
+  Microsoft.VisualStudio.Composition.Analyzers.dll
+ microsoft.visualstudio.extensibility.jsongenerators.sdk/17.14.2098/analyzers/dotnet/cs/
+  Microsoft.VisualStudio.Extensibility.JsonGenerators.Sdk.dll
+  Microsoft.VisualStudio.Validation.dll
+  Newtonsoft.Json.dll
+ microsoft.visualstudio.sdk.analyzers/17.7.105/analyzers/cs/
+  Microsoft.VisualStudio.SDK.Analyzers.CodeFixes.dll
+  Microsoft.VisualStudio.SDK.Analyzers.dll
+ microsoft.visualstudio.threading.analyzers/17.14.15/analyzers/cs/
+  Microsoft.VisualStudio.Threading.Analyzers.CodeFixes.dll
+  Microsoft.VisualStudio.Threading.Analyzers.CSharp.dll
+  Microsoft.VisualStudio.Threading.Analyzers.dll
+ system.text.json/9.0.0/analyzers/dotnet/roslyn4.4/cs/System.Text.Json.SourceGeneration.dll
 
 [analyzerConfigFiles]
 obj/Debug/net472/DeepSeek_v4_for_VisualStudio.GeneratedMSBuildEditorConfig.editorconfig
 
 [additionalFiles]
-<NUGET>/microsoft.visualstudio.sdk.analyzers/17.7.105/build/AdditionalFiles/
- BannedSymbols.txt
- vs-threading.LegacyThreadSwitchingMembers.txt
- vs-threading.MainThreadAssertingMethods.txt
- vs-threading.MainThreadSwitchingMethods.txt
- vs-threading.MembersRequiringMainThread.txt
-<NUGET>/microsoft.visualstudio.threading.analyzers/17.14.15/buildTransitive/AdditionalFiles/
- vs-threading.LegacyThreadSwitchingMembers.txt
- vs-threading.MainThreadAssertingMethods.txt
- vs-threading.MainThreadSwitchingMethods.txt
- vs-threading.MembersRequiringMainThread.txt
+<NUGET>/
+ microsoft.visualstudio.sdk.analyzers/17.7.105/build/AdditionalFiles/
+  BannedSymbols.txt
+  vs-threading.LegacyThreadSwitchingMembers.txt
+  vs-threading.MainThreadAssertingMethods.txt
+  vs-threading.MainThreadSwitchingMethods.txt
+  vs-threading.MembersRequiringMainThread.txt
+ microsoft.visualstudio.threading.analyzers/17.14.15/buildTransitive/AdditionalFiles/
+  vs-threading.LegacyThreadSwitchingMembers.txt
+  vs-threading.MainThreadAssertingMethods.txt
+  vs-threading.MainThreadSwitchingMethods.txt
+  vs-threading.MembersRequiringMainThread.txt
+
+[embeddedResources]
+Resources/Chat/
+ Css/
+  dark.css
+  light.css
+ Js/
+  append-message.js
+  auto-scroll.js
+  debug-labels.js
+  decorate-code-blocks.js
+  detox-emojis.js
+  render-math.js
+  render-mermaid.js
+  retry-edit.js
+  shift-scroll.js
+  vs-shortcut-forwarding.js
+VSPackage.resx
+VSPackage.zh-Hans.resx
+
+[projectReferences]
+
+[capabilities]
+CompileVsct
+CreateVsixContainer
+ExtensibilityProjectExtension
+Pack
+VSIX
+VsixSdkStyle

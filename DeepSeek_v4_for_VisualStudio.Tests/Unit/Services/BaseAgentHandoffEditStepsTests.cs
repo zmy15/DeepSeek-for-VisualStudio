@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -19,9 +20,9 @@ public class BaseAgentHandoffEditStepsTests
 {
     #region Helpers
 
-    /// <summary>创建测试用 agent 实例（NoOp 目标路径下 DeepSeekApiService 不会发起真实请求）。</summary>
+    /// <summary>创建测试用 agent 实例（NoOp 目标路径下 DeepSeekProvider 不会发起真实请求）。</summary>
     private static EditStepsTestAgent CreateAgent()
-        => new(new DeepSeekApiService("test-api-key"));
+        => new(new DeepSeekProvider("test-api-key"));
 
     /// <summary>
     /// 反射注入 AgentFactory 的懒加载缓存字段（如 "_editAgent"），
@@ -172,7 +173,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_EditTargetWithEditSteps_InjectsLightweightPlan()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var factory = new AgentFactory(apiService);
         InjectPrivateField(factory, "_editAgent", new NoOpEditAgent(apiService));
@@ -203,7 +204,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_Payload_ContainsHandoffPromptAndReuseHintOnly()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var factory = new AgentFactory(apiService);
         var target = new NoOpEditAgent(apiService);
@@ -230,7 +231,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_NonEditTarget_DoesNotInjectPlan()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var factory = new AgentFactory(apiService);
         InjectPrivateField(factory, "_askAgent", new NoOpAskAgent(apiService));
@@ -251,7 +252,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_PrefersHandoffForwardedMessagesOverStaleContextSnapshot()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var target = new NoOpAskAgent(apiService);
         var factory = new AgentFactory(apiService);
@@ -285,7 +286,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_ExistingIncompletePlan_TakesPrecedenceOverEditSteps()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var factory = new AgentFactory(apiService);
         InjectPrivateField(factory, "_editAgent", new NoOpEditAgent(apiService));
@@ -308,7 +309,7 @@ public class BaseAgentHandoffEditStepsTests
     [Fact]
     public async Task ExecuteHandoffAsync_CompletedPlan_ReplacedByLightweightPlan()
     {
-        var apiService = new DeepSeekApiService("test-api-key");
+        var apiService = new DeepSeekProvider("test-api-key");
         var agent = new EditStepsTestAgent(apiService);
         var factory = new AgentFactory(apiService);
         InjectPrivateField(factory, "_editAgent", new NoOpEditAgent(apiService));
@@ -340,7 +341,7 @@ public class BaseAgentHandoffEditStepsTests
     /// <summary>暴露 BaseAgent 受保护转换方法的测试 Agent（用于透传用例）。</summary>
     private sealed class EditStepsTestAgent : BaseAgent
     {
-        public EditStepsTestAgent(DeepSeekApiService apiService)
+        public EditStepsTestAgent(DeepSeekProvider apiService)
             : base(apiService, AgentType.Ask)
         {
         }
@@ -367,7 +368,7 @@ public class BaseAgentHandoffEditStepsTests
     /// <summary>Ask 目标 NoOp：直接返回结果，避免测试触发真实 AI 调用链。</summary>
     private sealed class NoOpAskAgent : AskAgent
     {
-        public NoOpAskAgent(DeepSeekApiService apiService) : base(apiService)
+        public NoOpAskAgent(DeepSeekProvider apiService) : base(apiService)
         {
         }
 
@@ -384,7 +385,7 @@ public class BaseAgentHandoffEditStepsTests
     /// <summary>Edit 目标 NoOp：直接返回结果，避免测试触发真实 AI 调用链。</summary>
     private sealed class NoOpEditAgent : EditAgent
     {
-        public NoOpEditAgent(DeepSeekApiService apiService) : base(apiService)
+        public NoOpEditAgent(DeepSeekProvider apiService) : base(apiService)
         {
         }
 

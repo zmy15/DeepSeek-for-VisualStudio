@@ -147,7 +147,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private DeepSeek_v4_for_VisualStudioPackage? _package;
         private DeepSeekOptionsPage? _options;
         private RuntimeSettingsSnapshot? _lastAppliedSettings;
-        private DeepSeekApiService? _apiService;
+        private DeepSeekProvider? _apiService;
         private WebSearchService? _webSearchService;
         private McpManagerService? _mcpManager;
         private BuiltInToolService? _builtInToolService;
@@ -681,10 +681,29 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private bool _currentAgentTurnProducedProcess;
         private readonly StringBuilder _streamingContent = new();
         private readonly StringBuilder _streamingReasoning = new();
+
+        /// <summary>
+        /// 流式增量节流缓冲：正文 60ms / 思考 30ms 窗口内先攒在这里，窗口到期再批量推送。
+        /// <para>
+        /// 必须与 <see cref="_streamingContent"/> 分开管理，并在「正文并入时间线」时一起丢弃：
+        /// 工具调用到达时正文已搬进折叠块，这里若还留着未推送的尾巴，那几个字符会在
+        /// 答复区重置之后重新落回来，表现为答复区开头冒出半截过程文本（如「落地。」），
+        /// 与后续答复拼成看似断裂的句子。
+        /// </para>
+        /// </summary>
+        private readonly StringBuilder _pendingContentDelta = new();
+        private readonly StringBuilder _pendingReasoningDelta = new();
+
+        /// <summary>
+        /// 已并入执行时间线的思考内容字符数（按 <see cref="_streamingReasoning"/> 计）。
+        /// 思考片段要按发生时刻插进时间线，又不能清空原文（它还要作为
+        /// <c>ChatMessage.ReasoningContent</c> 持久化并回传到磁盘），故用游标只追加增量。
+        /// </summary>
+        private int _reasoningFlushedLength;
         private int _lastReportedStepIndex;
         private string _lastReportedStepStatus = string.Empty;
 
-        private DeepSeekApiService? _requestCompletedSubscribedService;
+        private DeepSeekProvider? _requestCompletedSubscribedService;
 
         // ── 主题服务 ──
         private ThemeService _themeService = ThemeService.Instance;
@@ -1642,7 +1661,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 订阅底层 API 服务的单次请求完成事件。ApiService 重建时先解绑旧实例。
         /// </summary>
-        private void SubscribeApiRequestCompletion(DeepSeekApiService? service)
+        private void SubscribeApiRequestCompletion(DeepSeekProvider? service)
         {
             if (ReferenceEquals(_requestCompletedSubscribedService, service))
                 return;
@@ -1842,19 +1861,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _suppressWebViewUpdate = true;
             DetachChatWebViewEvents(ChatWebView);
 
-            // ── 取消尚未完成的过程折叠块回执等待 ──
-            // 页面随控件一起销毁后回执不可能再到达，必须主动结束在途等待，
-            // 否则 Dispatcher 队列中的折叠逻辑会一直挂到超时。
-            try
-            {
-                _turnProcessWaiter.CancelAll();
-                _turnProcessWaiter.Dispose();
-            }
-            catch (Exception ex)
-            {
-                Logger.Debug($"[Dispose] 释放过程折叠块回执等待器失败: {ex.GetType().Name}");
-            }
-
             if (_agentFactory != null)
             {
                 if (_activeAgent != null)
@@ -1867,6 +1873,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             SaveCurrentSession();
+
+            // 后台写盘通道是「提交即返回」，必须在此同步冲刷：
+            // 否则关闭面板/退出 VS 时，最后一次会话保存还没落到磁盘就随进程消失。
+            ChatPersistenceService.FlushBackgroundWrites();
 
             // ── 清理临时上下文文件 ──
             CleanupTempContextFiles();
@@ -2639,20 +2649,30 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private class StreamBatchState
         {
             public int MessageIndex;
+            /// <summary>
+            /// 过程时间线快照（工具调用、思考片段、中间步骤），随 <c>c</c> 下发，
+            /// 只渲染在过程折叠块内部。<b>不包含最终答复</b>。
+            /// </summary>
             public StringBuilder Content = new(256);
+            /// <summary>待推送的最终答复增量，仅用于刷新策略的窗口计算与 <c>cd</c> 兼容通道。</summary>
             public StringBuilder ContentDelta = new(256);
             public StringBuilder Reasoning = new(64);
             public StringBuilder ReasoningDelta = new(256);
+            /// <summary>
+            /// 最终答复全文（不含过程行），随 <c>fc</c> 下发，渲染在过程折叠块之外的答复区。
+            /// 与 <see cref="Content"/> 严格分离：后者只装过程时间线，答复绝不进入折叠块。
+            /// </summary>
+            public StringBuilder FinalContent = new(256);
             public bool IsComplete;
             public long LastFlushTicks;
+            /// <summary>第一条真正推送出去的流式帧时刻（Stopwatch 时间戳），用于落定本轮耗时。</summary>
+            public long FirstFrameTicks;
             /// <summary>上次刷新时的完整 Reason 长度，用于兼容全量更新调用点</summary>
             public int LastFlushedReasoningLength;
-            /// <summary>上次刷新时的整段正文长度，用于按"增长量"而非"绝对长度"节流。</summary>
+            /// <summary>上次刷新时的过程时间线长度，用于按"增长量"而非"绝对长度"节流。</summary>
             public int LastFlushedContentLength;
-            /// <summary>整段正文自上次推送后是否变化过（含整体替换），决定本帧是否携带 <c>c</c>。</summary>
+            /// <summary>过程时间线自上次推送后是否变化过（含整体替换），决定本帧是否携带 <c>c</c>。</summary>
             public bool ContentDirty;
-            /// <summary>整段正文替换后是否已经收到过增量，用于补段落分隔符。</summary>
-            public bool ContentDeltaStarted;
         }
 
         private readonly Dictionary<int, StreamBatchState> _streamBatchStates = new();
@@ -2700,13 +2720,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 批处理流式更新：累积内容变化，仅在间隔达标或显著变化时推送。
         /// </summary>
+        /// <param name="content">过程时间线快照（不含最终答复），随 <c>c</c> 渲染在折叠块内。</param>
+        /// <param name="finalContent">最终答复全文，随 <c>fc</c> 渲染在折叠块外。</param>
+        /// <param name="contentDelta">最终答复增量，并入 <paramref name="finalContent"/> 缓冲。</param>
         private void BatchStreamingUpdate(
             int messageIndex,
             string? content = null,
             string? reasoning = null,
             bool isComplete = false,
             string? reasoningDelta = null,
-            string? contentDelta = null)
+            string? contentDelta = null,
+            string? finalContent = null)
         {
             lock (_streamBatchLock)
             {
@@ -2718,31 +2742,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (content != null)
                 {
+                    // content 只承载过程时间线：工具调用、思考片段、中间步骤。
+                    // 最终答复走 finalContent / contentDelta，绝不能混进折叠块。
                     state.Content.Clear();
                     state.Content.Append(content);
-                    // 整段替换（工具时间线 / 最终定稿）之后，后续增量属于"新段落"。
-                    StreamBatchContentRules.ResetAfterFullContent(
-                        ref state.ContentDeltaStarted, ref state.LastFlushedContentLength);
+                    // 整段替换后按新快照重新计算增长量，避免时间线变短时永不刷新。
+                    state.LastFlushedContentLength = 0;
                     // 整段被替换：本帧必须携带 c（即使长度变短，例如时间线被重排）。
                     state.ContentDirty = true;
                 }
+                if (finalContent != null)
+                {
+                    // 最终答复独立缓存：与过程时间线完全分离，
+                    // 避免工具调用等过程行通过 c 漏到折叠块之外的答复区。
+                    state.FinalContent.Clear();
+                    state.FinalContent.Append(finalContent);
+                }
                 if (contentDelta != null)
                 {
-                    // 关键：整段正文非空（工具轮次已把时间线作为整段正文推过）时，
-                    // 增量必须同时并入整段正文。否则推送时会被整段快照挤掉、
-                    // 并随 ContentDelta 一起清空，最终回答只能等收尾定稿一次性出现——
-                    // 表现为「有工具调用时最终回答不流式、直接弹出来」。
-                    // 整段正文为空（纯问答流式）时保持原样，继续走高效的 cd 增量路径。
-                    if (!StreamBatchContentRules.TryMergeDelta(
-                            state.Content, contentDelta, ref state.ContentDeltaStarted))
-                    {
-                        state.ContentDelta.Append(contentDelta);
-                    }
-                    else
-                    {
-                        // 增量已并入整段正文：本帧需要带 c，否则这段文本要等到下次阈值才出现。
-                        state.ContentDirty = true;
-                    }
+                    // 内容增量就是最终答复增量：并入答复缓冲，随 fc 流式显示在折叠块外。
+                    // 同时保留一份到 ContentDelta，供刷新策略按窗口计算增长量（cd 通道兼容）。
+                    state.ContentDelta.Append(contentDelta);
+                    state.FinalContent.Append(contentDelta);
                 }
                 if (reasoning != null)
                 {
@@ -2780,6 +2801,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (plan.Flush && canPostNow)
                 {
+                    // 首帧时刻 = 前端计时器的起点：两边都从「第一条到达浏览器的帧」起算，
+                    // 重启后静态渲染的秒数才会和流式期间看到的一致。
+                    if (state.FirstFrameTicks == 0)
+                        state.FirstFrameTicks = now;
                     state.LastFlushTicks = now;
                     state.LastFlushedReasoningLength = state.Reasoning.Length;
                     state.LastFlushedContentLength = state.Content.Length;
@@ -2803,12 +2828,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         reasoningSnapshot,
                         state.IsComplete,
                         reasoningDeltaSnapshot,
-                        contentDeltaSnapshot);
+                        contentDeltaSnapshot,
+                        state.FinalContent.ToString());
                     state.ContentDelta.Clear();
                     state.ReasoningDelta.Clear();
                     state.ContentDirty = false;
                     if (state.IsComplete)
+                    {
+                        PublishTurnDuration(state, now);
                         _streamBatchStates.Remove(messageIndex);
+                    }
                 }
 
                 // ── 仍有未推送的变化且未完成：重置空闲超时定时器（300ms 无新输入则强制刷新）──
@@ -2825,6 +2854,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _flushIdleTimer?.Stop();
                     _flushIdleTimer?.Start();
                 }
+            }
+        }
+
+        /// <summary>
+        /// 把本轮耗时写回消息对象，随会话持久化：重启后静态重渲染仍能显示
+        /// 「已完成，用时 xx s」，而不是退化成只有「已完成」。
+        /// 计时起点与前端计时器一致——第一条真正推送到浏览器的流式帧。
+        /// </summary>
+        private void PublishTurnDuration(StreamBatchState state, long nowTicks)
+        {
+            if (state.FirstFrameTicks <= 0 || state.MessageIndex < 0)
+                return;
+
+            double elapsedSeconds = (nowTicks - state.FirstFrameTicks) * 1.0 / Stopwatch.Frequency;
+            if (elapsedSeconds < 0)
+                return;
+
+            int rounded = (int)Math.Round(elapsedSeconds, MidpointRounding.AwayFromZero);
+            lock (_lock)
+            {
+                if (state.MessageIndex < _messages.Count)
+                    _messages[state.MessageIndex].TurnDurationSeconds = rounded;
             }
         }
 

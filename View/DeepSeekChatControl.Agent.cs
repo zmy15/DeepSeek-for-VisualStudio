@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -69,108 +70,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 流式锚点跟着消息一起补上轮次标识，便于诊断与兜底定位
             if (ReferenceEquals(message, _agentStreamingMessage))
                 _agentStreamingTurnId = message.TurnId;
-        }
-
-        /// <summary>过程折叠块渲染回执的最长等待时长。与原 20 次 × 50ms 的轮询上限保持一致。</summary>
-        private static readonly TimeSpan TurnProcessReceiptTimeout = TimeSpan.FromMilliseconds(1000);
-
-        /// <summary>
-        /// 过程折叠块渲染回执等待器：以 DOM 回执替代往返探测，
-        /// 命中即刻折叠，未命中才走超时兜底，避免每轮固定占用近 1 秒。
-        /// </summary>
-        private readonly Services.WebAssets.TurnProcessReceiptWaiter _turnProcessWaiter = new();
-
-        /// <summary>
-        /// 一轮 Agent 任务结束后，通知前端收起该轮的过程折叠块，仅保留最终总结。
-        /// 必须晚于 streamEnd 的 innerHTML 渲染下发，否则折叠目标节点尚不存在。
-        /// </summary>
-        /// <param name="msgIndex">本轮最终总结所在的消息下标。</param>
-        private void CollapseTurnProcessAfterFinalize(int msgIndex)
-        {
-            string? turnId;
-            lock (_lock)
-            {
-                turnId = msgIndex >= 0 && msgIndex < _messages.Count
-                    ? _messages[msgIndex].TurnId
-                    : null;
-            }
-
-            // 非 Agent 轮次（Ask 纯问答）没有轮次标识，无需折叠
-            if (string.IsNullOrEmpty(turnId)) return;
-
-            // 提升为非空局部变量：后续 lambda 闭包与回执等待都需要非空标识。
-            string targetTurnId = turnId;
-            string receiptJs = ChatHtmlService.BuildTurnProcessReceiptJs(targetTurnId);
-            string collapseJs = ChatHtmlService.BuildCollapseTurnProcessJs(targetTurnId);
-
-            _ = Dispatcher.InvokeAsync(async () =>
-            {
-                try
-                {
-                    if (ChatWebView?.CoreWebView2 == null) return;
-
-                    // ── 先登记再下发握手脚本 ──
-                    // 回执可能在脚本执行后极短时间内到达，登记晚于下发会永久错过该轮回执，
-                    // 使随后的等待只能走满超时。
-                    _turnProcessWaiter.Register(targetTurnId);
-                    await ChatWebView.CoreWebView2.ExecuteScriptAsync(receiptJs);
-
-                    bool ready = await _turnProcessWaiter.WaitAsync(
-                        targetTurnId, TurnProcessReceiptTimeout, CancellationToken.None);
-
-                    if (!ready)
-                    {
-                        // 节点未出现属正常：默认收起渲染下命中即跳过，页面已导航/切走时更是如此。
-                        // 此处不改模型，留待下次全量重绘按已持久化的折叠态还原。
-                        Logger.Info($"[Render] 过程折叠块未就绪，跳过兜底收起 ({targetTurnId})");
-                        return;
-                    }
-
-                    string result = await ChatWebView.CoreWebView2.ExecuteScriptAsync(collapseJs);
-                    bool collapsed = result?.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) == true;
-
-                    // ── 仅在确认收起后才写回模型 ──
-                    // 返回 false 表示用户已手动展开（受 data-user-toggled 保护），
-                    // 此时必须尊重其意图，不得覆盖为已折叠。
-                    if (collapsed)
-                        MarkTurnProcessCollapsed(targetTurnId, collapsed: true);
-                    else
-                        Logger.Info($"[Render] 过程折叠块保持展开（用户已手动展开）: turn={targetTurnId}");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"[Render] 收起过程折叠块失败 ({targetTurnId}): {ex.Message}");
-                }
-            }, System.Windows.Threading.DispatcherPriority.Background);
-        }
-
-        /// <summary>
-        /// 把指定轮次的折叠态写回消息模型，供全量重绘与会话切换时还原。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识。</param>
-        /// <param name="collapsed">true 表示收起，false 表示展开。</param>
-        private void MarkTurnProcessCollapsed(string turnId, bool collapsed)
-        {
-            lock (_lock)
-            {
-                foreach (var msg in _messages)
-                {
-                    if (string.Equals(msg.TurnId, turnId, StringComparison.Ordinal))
-                        msg.IsTurnProcessCollapsed = collapsed;
-                }
-            }
-        }
-
-        /// <summary>
-        /// 处理前端上报的过程折叠块开合：写回模型，使「用户手动展开过」的轮次
-        /// 在切走会话或重开面板后仍保持展开，而不被自动折叠重置。
-        /// </summary>
-        /// <param name="turnId">发生开合变化的轮次标识。</param>
-        /// <param name="collapsed">true 表示已收起，false 表示用户手动展开。</param>
-        private void HandleTurnProcessToggled(string turnId, bool collapsed)
-        {
-            MarkTurnProcessCollapsed(turnId, collapsed);
-            Logger.Info($"[Render] 过程折叠块状态已记录: turn={turnId}, collapsed={collapsed}");
         }
 
         /// <summary>
@@ -828,6 +727,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Clear();
                     _streamingContent.Clear();
                     _streamingReasoning.Clear();
+                    _pendingContentDelta.Clear();
+                    _pendingReasoningDelta.Clear();
+                    _reasoningFlushedLength = 0;
                     _agentTurnToolCallCount = 0;
                 }
                 ClearAgentStreamingTarget();
@@ -845,7 +747,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     FileContext = fileContext,
                     VisionContent = visionContent,
                     CurrentUserContent = currentUserContent,
-                    ConversationHistory = _contextManager.GetConversationHistory(),
                     ContextManager = _contextManager,
                     PendingAppendMessages = _pendingAppendMessages,
                     IsPlanningMode = routing?.NeedsPlanning == true || routing?.TargetAgent == AgentType.Plan,
@@ -890,6 +791,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 _agentTimelineContent.Clear();
                 _streamingContent.Clear();
+                _pendingContentDelta.Clear();
+                _pendingReasoningDelta.Clear();
                 _agentTurnToolCallCount = 0;
 
                 // ── 检查是否已有 retry fork 占位，有则复用，避免产生多余气泡 ──
@@ -960,8 +863,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     (long)(System.Diagnostics.Stopwatch.Frequency * 0.030);
                 long lastContentFlushTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                 long lastThinkingFlushTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-                var streamingReasoningDeltaSb = new StringBuilder();
-                var streamingContentDeltaSb = new StringBuilder();
+                // 节流缓冲用字段而非局部变量：工具调用把正文并入时间线时，
+                // 必须在同一把锁里丢弃这段尚未推送的尾巴（见 FlushStreamingContentToTimeline）。
+                lock (_lock)
+                {
+                    _pendingReasoningDelta.Clear();
+                    _pendingContentDelta.Clear();
+                }
 
                 context.OnThinkingChunk = (chunk) =>
                 {
@@ -974,13 +882,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     {
                         messageIndex = streamingTarget.MessageIndex;
                         _streamingReasoning.Append(chunk);
-                        streamingReasoningDeltaSb.Append(chunk);
+                        _pendingReasoningDelta.Append(chunk);
                         long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                         syncDue = nowTicks - lastThinkingFlushTicks >= reasoningFlushIntervalTicks;
                         if (!syncDue) return;
                         lastThinkingFlushTicks = nowTicks;
-                        delta = streamingReasoningDeltaSb.ToString();
-                        streamingReasoningDeltaSb.Clear();
+                        delta = _pendingReasoningDelta.ToString();
+                        _pendingReasoningDelta.Clear();
                     }
                     _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
                     {
@@ -1010,15 +918,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         messageIndex = streamingTarget.MessageIndex;
                         if (messageIndex < 0 || messageIndex >= _messages.Count) return;
                         _streamingContent.Append(chunk);
-                        streamingContentDeltaSb.Append(chunk);
+                        _pendingContentDelta.Append(chunk);
 
                         long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                         syncDue = nowTicks - lastContentFlushTicks >= StreamFlushSyncIntervalTicks;
                         if (!syncDue) return;
 
                         lastContentFlushTicks = nowTicks;
-                        contentDelta = streamingContentDeltaSb.ToString();
-                        streamingContentDeltaSb.Clear();
+                        contentDelta = _pendingContentDelta.ToString();
+                        _pendingContentDelta.Clear();
                     }
                     _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
                     {
@@ -1600,7 +1508,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 更新消息状态为最终完成态（下标无效时跳过更新，与旧分支行为一致）──
             string timelineContent;
-            string displayContent;
+            // 收尾前补一次思考入线：本轮若没有工具调用，思考此前从未被 flush 过，
+            // 不补这一次它就只能躺在 ReasoningContent 里，界面上完全不显示
+            FlushStreamingReasoningToTimeline(msgIndex);
             lock (_lock)
             {
                 timelineContent = _agentTimelineContent.ToString().Trim();
@@ -1625,18 +1535,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         && _currentAgentTurnProducedProcess;
                     TagMessageForWebView(msg, isProcess: hasAgentProcess);
                 }
-                displayContent = ChatHtmlService.BuildAssistantDisplayContent(timelineContent, content);
             }
 
             // ── 同步批处理缓冲并强制刷新，确保增量内容已推送 ──
             string combinedFooter = (extraFooterHtml ?? string.Empty) + footerHtml;
-            BatchStreamingUpdate(msgIndex, displayContent, reasoning, isComplete: true);
+            // 收尾帧分通道：c 只带过程时间线（折叠块内），fc 带最终答复（折叠块外）
+            BatchStreamingUpdate(msgIndex, timelineContent, reasoning, isComplete: true, finalContent: content);
 
             // ── 使用非阻塞 PostWebMessageAsString 发送最终渲染 ──
             PostStreamEnd(msgIndex, content, reasoning, combinedFooter);
-
-            // ── 任务结束：待最终总结渲染完成后收起本轮过程块，仅保留结论 ──
-            CollapseTurnProcessAfterFinalize(msgIndex);
         }
 
         /// <summary>
@@ -2014,7 +1921,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 为并行记忆提取创建独立 API 客户端，避免与总结请求竞争 LastUsage / LastSentMessages。
         /// </summary>
-        private DeepSeekApiService? CreateIsolatedMemoryApiService()
+        private DeepSeekProvider? CreateIsolatedMemoryApiService()
         {
             if (_options == null)
                 return null;
@@ -2023,7 +1930,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (string.IsNullOrWhiteSpace(config.ApiKey))
                 return null;
 
-            var api = new DeepSeekApiService(
+            var api = new DeepSeekProvider(
                 config.ApiKey,
                 config.Model,
                 baseUrl: config.BaseUrl,
@@ -2315,6 +2222,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _agentTimelineContent.Clear();
                 _streamingContent.Clear();
                 _streamingReasoning.Clear();
+                _pendingContentDelta.Clear();
+                _pendingReasoningDelta.Clear();
+                _reasoningFlushedLength = 0;
                 _agentTurnToolCallCount = 0;
             }
 
@@ -2657,7 +2567,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void AppendAgentThinking(string line)
         {
             int msgIndex;
-            string displayContent;
+            string timelineContent;
+            string finalContent;
             lock (_lock)
             {
                 msgIndex = ResolveAgentStreamingIndex();
@@ -2675,12 +2586,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 var msg = _messages[msgIndex];
                 msg.TimelineContent = _agentTimelineContent.ToString();
-                displayContent = ChatHtmlService.BuildAssistantDisplayContent(
-                    msg.TimelineContent,
-                    msg.Content);
+                // 过程与答复分通道下发：时间线只进折叠块，答复只进折叠块外的答复区。
+                // 二者合并（旧 displayContent）会让工具调用行随答复一起流出折叠块。
+                timelineContent = msg.TimelineContent;
+                // 占位文案（「Agent 正在分析任务…」）语义是「还没有答复」，
+                // 当作 fc 下发会把占位词粘在答复区开头，与后续正文拼成断裂的句子。
+                finalContent = IsAgentStatusPlaceholder(msg.Content)
+                    ? string.Empty
+                    : msg.Content;
             }
 
-            QueueAgentDisplayUpdate(msgIndex, displayContent);
+            QueueAgentDisplayUpdate(msgIndex, timelineContent, finalContent);
         }
 
         /// <summary>
@@ -2697,6 +2613,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 string segment = _streamingContent.ToString().Trim();
                 _streamingContent.Clear();
+                // 尚未推送的节流尾巴必须一起丢弃：这些字符已经随本次并入进了时间线，
+                // 若继续留在缓冲里，下一个窗口会把它们当成答复增量推到折叠块之外，
+                // 形成「答复区开头冒出半截过程文本」的错觉。
+                _pendingContentDelta.Clear();
 
                 var msg = _messages[index];
                 msg.Content = string.Empty;
@@ -2708,6 +2628,56 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Append(segment);
                     msg.TimelineContent = _agentTimelineContent.ToString();
                 }
+            }
+
+            // 中间文本入线后紧接着把当前思考片段也并入：工具调用即将发生，
+            // 思考必须排在它之前，才能还原「思考 → 工具调用」的真实顺序
+            FlushStreamingReasoningToTimeline();
+        }
+
+        /// <summary>
+        /// 把流式思考内容按发生时刻并入执行时间线：只追加尚未并入的增量，
+        /// 并用 think 片段标记包裹，渲染时成为默认折叠的单行思考块。
+        /// </summary>
+        /// <remarks>
+        /// 用游标而非清空 <see cref="_streamingReasoning"/>：该字段还要作为消息的
+        /// ReasoningContent 持久化并回传落盘，清空会让历史会话丢失思考原文。
+        /// </remarks>
+        /// <param name="targetMessageIndex">
+        /// 指定要写入的消息下标；为 null 时回退到当前流式锚点。
+        /// 收尾路径必须显式传入，避免锚点已失效时写错消息。
+        /// </param>
+        private void FlushStreamingReasoningToTimeline(int? targetMessageIndex = null)
+        {
+            lock (_lock)
+            {
+                int msgIndex = targetMessageIndex ?? ResolveAgentStreamingIndex();
+                if (msgIndex < 0 || msgIndex >= _messages.Count)
+                    return;
+
+                string all = _streamingReasoning.ToString();
+                if (all.Length <= _reasoningFlushedLength)
+                    return;
+
+                string segment = all.Substring(_reasoningFlushedLength).Trim();
+                // 游标按原文长度推进：Trim 只会去掉首尾空白，不能因此重发未变化的内容
+                _reasoningFlushedLength = all.Length;
+                // 已并入时间线的思考不能再以增量重发，否则思考行会出现重复片段
+                _pendingReasoningDelta.Clear();
+                if (segment.Length == 0)
+                    return;
+
+                if (_agentTimelineContent.Length > 0)
+                    _agentTimelineContent.Append('\n');
+                _agentTimelineContent
+                    .Append(ChatHtmlService.ThinkSegmentOpen)
+                    .Append(segment)
+                    .Append(ChatHtmlService.ThinkSegmentClose);
+
+                // 思考本身也是过程内容：置位后该轮才会被判定为可折叠
+                _currentAgentTurnProducedProcess = true;
+
+                _messages[msgIndex].TimelineContent = _agentTimelineContent.ToString();
             }
         }
 
@@ -2722,7 +2692,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 || string.Equals(normalized, "Thinking…", StringComparison.OrdinalIgnoreCase);
         }
 
-        private void QueueAgentDisplayUpdate(int messageIndex, string displayContent)
+        /// <summary>
+        /// 排队一次过程区刷新：<paramref name="timelineContent"/> 只进折叠块，
+        /// <paramref name="finalContent"/> 只进折叠块外的答复区。
+        /// </summary>
+        private void QueueAgentDisplayUpdate(int messageIndex, string timelineContent, string? finalContent = null)
         {
             _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
@@ -2730,7 +2704,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (ChatWebView.CoreWebView2 == null || messageIndex < 0) return;
                 try
                 {
-                    BatchStreamingUpdate(messageIndex, displayContent, string.Empty);
+                    BatchStreamingUpdate(messageIndex, timelineContent, string.Empty, finalContent: finalContent);
                 }
                 catch { }
             });

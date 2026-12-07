@@ -306,12 +306,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 构建流式增量更新的 JSON 消息（用于 PostWebMessageAsString）。
-        /// 短键名减少序列化开销：i=msgIndex, c=content, cd=content delta,
-        /// r=reasoning, rd=reasoning delta, f=isFinished
+        /// 短键名减少序列化开销：i=msgIndex,
+        /// c=过程时间线快照（工具调用 / 思考片段 / 中间步骤，<b>不含最终答复</b>）,
+        /// cd=content delta（答复增量，兼容通道），r=reasoning, rd=reasoning delta,
+        /// fc=final content（最终答复全文，渲染在过程折叠块之外）, f=isFinished。
         /// </summary>
         public static string BuildStreamUpdateJson(int messageIndex, string? streamingContent,
             string? reasoningContent, bool isComplete,
-            string? reasoningDelta = null, string? contentDelta = null)
+            string? reasoningDelta = null, string? contentDelta = null,
+            string? finalContent = null)
         {
             // 使用手动拼接 JSON 避免 System.Text.Json 的分配开销（高频调用场景）
             var sb = new StringBuilder(256);
@@ -326,6 +329,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 sb.Append(",\"cd\":");
                 AppendJsonString(sb, contentDelta);
+            }
+            // fc = 最终答复：折叠块之外只渲染它；
+            // c 只承载过程时间线，二者互不混入，答复不会漏进过程区、过程行也不会漏到答复区
+            if (finalContent != null)
+            {
+                sb.Append(",\"fc\":");
+                AppendJsonString(sb, finalContent);
             }
             if (!string.IsNullOrEmpty(reasoningContent))
             {
@@ -351,47 +361,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string reasoningContent, string? extraFooterHtml = null,
             string? timelineContent = null,
             string? turnId = null, bool isProcessMessage = false,
-            int toolCallCount = 0)
+            int toolCallCount = 0, int turnDurationSeconds = 0)
         {
             string displayContent = BuildAssistantDisplayContent(timelineContent, fullContent);
 
             // ── 过程内容与最终总结分开渲染：与静态渲染路径（AppendAssistantMessageHtml）保持一致，
-            //    否则流式结束的 innerHTML 覆盖会丢掉折叠块结构，导致过程无法收起 ──
+            //    否则流式结束的 innerHTML 覆盖会丢掉过程容器结构 ──
             string bodyHtml;
             string processTimeline = (timelineContent ?? string.Empty).Trim();
             if (isProcessMessage && processTimeline.Length > 0)
             {
-                string processHtml = RenderMarkdownToHtml(processTimeline);
+                string processHtml = RenderTimelineHtml(processTimeline);
                 string finalHtml = string.IsNullOrWhiteSpace(fullContent)
                     ? string.Empty
                     : RenderMarkdownToHtml(fullContent);
 
-                // ── 默认收起渲染 ──
-                // streamEnd 是本气泡内容的最终覆盖，直接以收起态渲染即可：
-                // 过程块从出现的那一刻就是收起的，不再依赖宿主随后下发收起指令。
-                // 这样既消除了「innerHTML 覆盖 vs 收起指令」的竞态（此前会出现
-                // 找不到节点、或用户看到展开态一闪），也避免了程序化收起触发的
-                // toggle 事件被误记为用户操作。最终总结始终留在折叠块之外。
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, toolCallCount, turnId, collapsed: true) + finalHtml;
+                // 过程内容平铺常显：不再包 details/summary，用户无需点击即可看到工具调用过程。
+                // 最终答复紧跟其后，保持「先过程、后结论」的阅读顺序。
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, turnDurationSeconds) + finalHtml;
             }
             else
             {
                 bodyHtml = RenderMarkdownToHtml(displayContent);
             }
-            string reasoningHtml = string.IsNullOrWhiteSpace(reasoningContent)
-                ? string.Empty
-                : RenderReasoningContentHtml(reasoningContent);
-
+            // 思考内容不再单独输出：已由时间线的 think 片段承载，随 bodyHtml 一并渲染
             var sb = new StringBuilder(512);
             sb.Append("{\"type\":\"streamEnd\",\"i\":");
             sb.Append(messageIndex);
             sb.Append(",\"html\":");
             AppendJsonString(sb, bodyHtml);
-            if (!string.IsNullOrEmpty(reasoningHtml))
-            {
-                sb.Append(",\"reasoningHtml\":");
-                AppendJsonString(sb, reasoningHtml);
-            }
             if (!string.IsNullOrEmpty(extraFooterHtml))
             {
                 sb.Append(",\"footerHtml\":");
@@ -1050,7 +1048,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             StringBuilder sb, ChatMessage msg, int idx, string branchNavHtml = "")
         {
             // ── 过程内容（Agent 时间线）与最终总结分开渲染：
-            //    时间线包进可折叠块，最终总结留在折叠块之外，实现「归档过程、只留结论」──
+            //    时间线平铺常显，最终总结排在其后 ──
             string timelineContent = (msg.TimelineContent ?? string.Empty).Trim();
             bool hasProcessPanel = msg.IsProcessMessage && timelineContent.Length > 0;
 
@@ -1062,17 +1060,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             if (hasProcessPanel)
             {
-                string processHtml = RenderMarkdownToHtml(timelineContent);
+                string processHtml = RenderTimelineHtml(timelineContent);
                 string finalHtml = string.IsNullOrWhiteSpace(msg.Content)
                     ? string.Empty
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
 
-                // 持久化的折叠态优先；旧会话没有该字段（false）时按「该轮已结束」推断为折叠，
-                // 未结束/中断的轮次保持过程可见，避免恢复历史时信息被藏起来
-                bool turnCollapsed = msg.IsTurnProcessCollapsed
-                    || (!msg.IsStreaming && !string.IsNullOrWhiteSpace(msg.Content));
-
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.ToolCallCount, msg.TurnId, turnCollapsed) + finalHtml;
+                // 过程内容平铺常显，与流式终态路径（BuildStreamEndJson）保持同一结构
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds) + finalHtml;
             }
             else
             {
@@ -1093,8 +1087,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            string reasoningHtml = RenderReasoningPanelHtml(msg.ReasoningContent, idx);
-
             string streamingCursor = isStreaming
                 ? "<span class='streaming-cursor' id='cursor-" + idx + "'></span>"
                 : "";
@@ -1114,7 +1106,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             sb.Append("<div class='msg-avatar ai'>D</div>");
             sb.Append("<div class='msg-bubble ai'>");
             sb.Append("<div class='msg-role-label ai'>DeepSeek</div>");
-            sb.Append(reasoningHtml);
             // ── 内嵌原始 Markdown 内容（`data-raw-content`），供复制按钮读取 ──
             string encodedRawContent = System.Net.WebUtility.HtmlEncode(displayContent);
             // footer 拼在 .msg-content 内部，容器结构由 BuildFooterContainerHtml 统一提供。
@@ -1134,138 +1125,166 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建一轮 Agent 任务的「过程折叠块」HTML。
-        /// 复用页面已有的 details/summary 折叠机制（与思考面板同构），
-        /// 折叠态由浏览器原生维护，无需额外脚本；data-turn-id 供宿主按轮次定位元素。
+        /// 构建一轮 Agent 任务的「过程折叠块」HTML：默认收起，
+        /// 摘要行由前端填充实时用时与最新一行内容，对话结束后改写为「已完成，用时 xxx」。
+        /// 内层思考片段各自保留折叠，形成「外层过程折叠 + 内层思考折叠」两层结构。
         /// </summary>
         /// <param name="processHtml">已完成 Markdown 渲染的过程内容 HTML（工具调用、中间文本、工具返回）。</param>
-        /// <param name="toolCallCount">本轮实际发生的工具调用次数，用于生成摘要文案。</param>
-        /// <param name="turnId">所属轮次标识；为空时不输出 data-turn-id 属性。</param>
-        /// <param name="collapsed">是否以折叠态渲染（已结束的轮次默认收起，仅保留摘要行）。</param>
-        /// <returns>折叠块 HTML 片段。</returns>
-        private static string RenderTurnProcessPanelHtml(string processHtml, int toolCallCount, string? turnId, bool collapsed)
+        /// <param name="turnDurationSeconds">
+        /// 本轮耗时（秒）。大于 0 时摘要行输出「已完成，用时 xx s」；为 0 时退化为
+        /// 只有「已完成」——历史会话没有该字段，属于正常降级。
+        /// </param>
+        /// <returns>过程折叠块的 HTML 片段。</returns>
+        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0)
         {
-            // 摘要计数：使用 Agent 侧按 Level == "TOOL" 累加的真实工具调用次数。
-            // 此前按时间线非空行数统计，会把步骤预告、工具返回和模型中间文本一并计入，
-            // 得到的数字与「工具调用」并非同一口径，且随界面语言与日志格式漂移。
-            string summaryText = L.Format("chat.html.turnToolCallSummary", toolCallCount);
-            string turnIdAttr = string.IsNullOrEmpty(turnId)
-                ? string.Empty
-                : " data-turn-id='" + EscapeHtmlAttribute(turnId) + "'";
-
-            // 折叠态不输出 open 属性，由浏览器按 details 语义默认收起
-            string openAttr = collapsed ? string.Empty : " open='true'";
-            return "<details class='turn-process'" + turnIdAttr + openAttr + ">" +
-                   "<summary>" + EscapeHtml(summaryText) + "</summary>" +
+            // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
+            // 摘要行预填完成态：耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
+            // 旧会话没有耗时字段时只显示「已完成」，避免出现「用时 0s」。
+            // .turn-process-latest 仍留空，由前端按需填充滚动的最新一行内容。
+            string completedText = turnDurationSeconds > 0
+                ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
+                : L["chat.html.turnProcessCompletedShort"];
+            completedText = EscapeHtml(completedText);
+            return "<details class='turn-process'>" +
+                   "<summary><span class='turn-process-state'>" + completedText + "</span>" +
+                   "<span class='turn-process-latest'></span></summary>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
                    "</details>";
         }
 
         /// <summary>
-        /// 构建「过程折叠块」的前端脚本：提供收起指定轮次的入口，并记录用户手动展开意图。
-        /// 折叠态由 details 原生维护；用户手动展开过的块不会被后续自动收起重置。
-        /// </summary>
-        /// <returns>可直接内联进页面的 JS 片段。</returns>
-        private static string BuildTurnProcessJsFunction()
-        {
-            // ── 程序化收起与用户手动开合的区分 ──
-            // details 的 toggle 事件对「任何」open 变化都会触发（含 JS 赋值与 innerHTML 注入），
-            // 且是异步排队派发。若不设标记，程序化收起会把自己伪装成用户操作，
-            // 既把状态错误写回宿主，又给元素打上 data-user-toggled 使其此后再也不接受自动收起。
-            //
-            // 抑制标记用「计数器 + 定时清除」而非布尔量：一次程序化收起只会触发一次 toggle，
-            // 但在重绘等场景下可能连续多次收起，布尔量会被后一次覆盖导致前一次的回调漏判。
-            return
-                "window.__suppressTurnToggle=0;" +
-                // 建立抑制窗口：置位后于下一轮事件循环清除，确保被排队的那次 toggle 仍能看到标记
-                "window.__beginTurnToggleSuppress=function(){" +
-                "window.__suppressTurnToggle++;" +
-                "setTimeout(function(){if(window.__suppressTurnToggle>0)window.__suppressTurnToggle--;},0);};" +
-                "window.__collapseTurnProcess=function(turnId){try{" +
-                "var el=document.querySelector(\"details.turn-process[data-turn-id='\"+turnId+\"']\");" +
-                "if(!el)return false;" +
-                // 用户手动开合过的块尊重其意图，不再自动收起
-                "if(el.getAttribute('data-user-toggled')==='1')return false;" +
-                // 已收起视为成功（幂等）：默认收起渲染后这里通常直接命中，
-                // 不会产生多余的 DOM 变更，也就不会再触发 toggle
-                "if(el.open===false)return true;" +
-                "window.__beginTurnToggleSuppress();" +
-                "el.open=false;el.setAttribute('data-collapsed','1');" +
-                "return true;" +
-                "}catch(e){return false;}};" +
-                // toggle 事件不冒泡，必须在捕获阶段监听才能记录用户的手动展开/收起
-                "document.addEventListener('toggle',function(e){var el=e.target;" +
-                "if(!el||!el.classList||!el.classList.contains('turn-process'))return;" +
-                // 程序化变更（宿主收起、或流式渲染注入 content）不计入用户意图
-                "if(window.__suppressTurnToggle>0){el.setAttribute('data-collapsed','1');return;}" +
-                "el.setAttribute('data-user-toggled','1');" +
-                // 回写宿主：用户意图需随会话持久化，才能做到切走/重开面板后仍保持
-                "if(window.__sendToHost)window.__sendToHost({type:'turnProcessToggled',turnId:el.getAttribute('data-turn-id'),collapsed:(el.open?false:true)});" +
-                "},true);";
-        }
-
-        /// <summary>
-        /// 构建「过程折叠块已渲染」的握手脚本：先扫描 DOM，未命中则用 MutationObserver 等待插入，
-        /// 命中后经统一上行通道回发 turnProcessRendered 回执并立即断开观察。
-        /// 一次脚本同时覆盖首屏全量渲染与后续增量插入两条路径，
-        /// 替代原先 20 次 × 50ms 的往返探测（轮询在繁忙或大 DOM 下既不可靠又固定耗时）。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识，与过程折叠块的 data-turn-id 一致。</param>
-        /// <returns>可直接交给 ExecuteScriptAsync 执行的自执行 JS 片段。</returns>
-        public static string BuildTurnProcessReceiptJs(string turnId)
-        {
-            // 轮次标识经 EscapeJsString 转义后作为 JS 字符串字面量嵌入，避免引号截断选择器、
-            // 也避免轮次标识中的特殊字符破坏后续拼接。
-            string idLiteral = EscapeJsString(turnId ?? string.Empty);
-
-            return "(function(){try{"
-                + "var id=" + idLiteral + ";"
-                + "var sel=\"details.turn-process[data-turn-id='\"+id+\"']\";"
-                + "var send=function(){try{if(window.__sendToHost)window.__sendToHost({type:'turnProcessRendered',turnId:id});}catch(e){}};"
-                // 首屏全量渲染路径：节点可能已随初始 HTML 就位，直接回执
-                + "if(document.querySelector(sel)){send();return;}"
-                // 增量插入路径：监听后续插入，命中即回执并立刻断开观察
-                + "var obs=new MutationObserver(function(){if(document.querySelector(sel)){obs.disconnect();send();}});"
-                + "obs.observe(document.documentElement,{childList:true,subtree:true});"
-                // 自断开兜底：本脚本只关心当前回合，页面长期存活时不得残留观察器
-                + "setTimeout(function(){try{obs.disconnect();}catch(e){}},2000);"
-                + "}catch(e){}})()";
-        }
-
-        /// <summary>
-        /// 构建「收起指定轮次过程折叠块」的可执行 JS 片段。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识。</param>
-        /// <returns>供 ExecuteScriptAsync 直接执行的 JS。</returns>
-        public static string BuildCollapseTurnProcessJs(string turnId)
-        {
-            return "(function(){try{return window.__collapseTurnProcess('" + EscapeJsString(turnId) + "');}catch(e){return false;}})();";
-        }
-
-        /// <summary>
-        /// 构建思考面板 HTML（含 details/summary 包装，带 ID）。
-        /// </summary>
-        private static string RenderReasoningPanelHtml(string reasoningContent, int idx)
-        {
-            bool hasContent = !string.IsNullOrWhiteSpace(reasoningContent);
-            string displayStyle = hasContent ? "block" : "none";
-            string body = hasContent ? RenderReasoningContentHtml(reasoningContent) : string.Empty;
-
-            return
-                "<details class='reasoning-panel' id='reasoning-" + idx + "' open='true' style='display:" + displayStyle + "'>" +
-                "<summary>" + L["chat.html.thinkingTitle"] + "</summary>" +
-                "<div class='reasoning-content' id='reasoning-body-" + idx + "'>" + body + "</div>" +
-                "</details>";
-        }
-
-        /// <summary>
-        /// 仅构建思考内容的 HTML（无面板包装），用于流式结束后的最终渲染 JS。
+        /// 构建思考正文的 HTML（纯文本转义 + 换行转 &lt;br&gt;），供 think-line 折叠块使用。
         /// </summary>
         private static string RenderReasoningContentHtml(string reasoningContent)
         {
             if (string.IsNullOrWhiteSpace(reasoningContent)) return string.Empty;
             string escaped = System.Net.WebUtility.HtmlEncode(reasoningContent);
             return escaped.Replace("\n", "<br>");
+        }
+
+        /// <summary>思考片段起始标记。</summary>
+        /// <remarks>
+        /// 时间线以纯 Markdown 承载，而管道已调用 Markdig 的 DisableHtml()，
+        /// 原始 &lt;details&gt; 会被转义成文本，因此思考片段改用不可能自然出现在正文里的
+        /// 包裹符，由 <see cref="RenderTimelineHtml"/> 在渲染前切分。
+        /// </remarks>
+        internal const string ThinkSegmentOpen = "⟦think⟧";
+
+        /// <summary>思考片段结束标记。</summary>
+        internal const string ThinkSegmentClose = "⟦/think⟧";
+
+        /// <summary>
+        /// 渲染 Agent 执行时间线的 HTML：把思考片段转成默认折叠的单行折叠块，
+        /// 其余内容照常走 Markdown 渲染，最终按原文出现顺序拼接。
+        /// </summary>
+        /// <param name="timelineMarkdown">
+        /// 时间线文本；思考片段由 <see cref="ThinkSegmentOpen"/> 与 <see cref="ThinkSegmentClose"/> 包裹。
+        /// </param>
+        /// <returns>按发生顺序拼接的 HTML 片段；输入为空时返回空字符串。</returns>
+        internal static string RenderTimelineHtml(string? timelineMarkdown)
+        {
+            if (string.IsNullOrWhiteSpace(timelineMarkdown)) return string.Empty;
+
+            // 入口统一剥离零宽字符：不含思考标记的时间线会整段交给 Markdown 渲染，
+            // 段内判断拦不住它，必须在源头清理，否则零宽字符会混进输出形成空块。
+            string timeline = StripInvisibleChars(timelineMarkdown);
+            var sb = new StringBuilder(timeline.Length + 128);
+            int cursor = 0;
+
+            while (cursor < timeline.Length)
+            {
+                int openIdx = timeline.IndexOf(ThinkSegmentOpen, cursor, StringComparison.Ordinal);
+                if (openIdx < 0)
+                {
+                    // 剩余部分没有思考片段，整段按 Markdown 收尾
+                    AppendRenderedHtml(sb, RenderMarkdownToHtml(timeline.Substring(cursor)));
+                    break;
+                }
+
+                // 标记之前的普通内容照常渲染；标记本身不属于正文，必须切掉不能漏进输出
+                string plain = timeline.Substring(cursor, openIdx - cursor);
+                // 先剥离零宽字符再判空：否则不可见片段会被当成有内容，渲染成空块占位
+                if (!string.IsNullOrWhiteSpace(StripInvisibleChars(plain))) AppendRenderedHtml(sb, RenderMarkdownToHtml(plain));
+
+                int bodyStart = openIdx + ThinkSegmentOpen.Length;
+                int closeIdx = timeline.IndexOf(ThinkSegmentClose, bodyStart, StringComparison.Ordinal);
+                if (closeIdx < 0)
+                {
+                    // 结束标记缺失（流式中途截断）：余下内容整体当思考正文，
+                    // 否则标记文本会原样显示在界面上
+                    AppendRenderedHtml(sb, RenderThinkLineHtml(timeline.Substring(bodyStart)));
+                    cursor = timeline.Length;
+                    break;
+                }
+
+                AppendRenderedHtml(sb, RenderThinkLineHtml(timeline.Substring(bodyStart, closeIdx - bodyStart)));
+                cursor = closeIdx + ThinkSegmentClose.Length;
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 构建单条思考片段的 HTML：折叠态由 details 原生维护，摘要行只显示最新一行内容，
+        /// 不输出「思考」等任何标签文字，不用框线，仅靠灰色斜体与正文区分。
+        /// </summary>
+        /// <param name="thinkContent">思考片段正文，可为多行。</param>
+        /// <returns>折叠块 HTML；内容为空白时返回空字符串。</returns>
+        private static string RenderThinkLineHtml(string? thinkContent)
+        {
+            string text = StripInvisibleChars(thinkContent).Trim();
+            if (text.Length == 0) return string.Empty;
+
+            // 不输出 open 属性即默认折叠；摘要行放最新一行，超长由 CSS 单行省略
+            return "<details class='think-line'>" +
+                   "<summary><span class='think-latest'>" + EscapeHtml(GetLatestNonEmptyLine(text)) + "</span></summary>" +
+                   "<div class='think-full'>" + RenderReasoningContentHtml(text) + "</div>" +
+                   "</details>";
+        }
+
+        /// <summary>
+        /// 取出文本中最后一个非空行，供折叠态摘要行显示「最新思考内容」。
+        /// </summary>
+        /// <param name="text">思考正文。</param>
+        /// <returns>最后一个非空行（已去除首尾空白）；全为空白行时返回空字符串。</returns>
+        private static string GetLatestNonEmptyLine(string text)
+        {
+            string[] lines = text.Split('\n');
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length > 0) return line;
+            }
+            return string.Empty;
+        }
+
+        /// <summary>
+        /// 追加已渲染的 HTML 片段，跳过空串与纯空白结果。
+        /// </summary>
+        /// <param name="sb">目标缓冲区，不能为 null。</param>
+        /// <param name="html">已渲染的 HTML，可为 null。</param>
+        private static void AppendRenderedHtml(StringBuilder sb, string? html)
+        {
+            if (!string.IsNullOrWhiteSpace(html)) sb.Append(html);
+        }
+
+        /// <summary>
+        /// 剥离文本中的零宽与不可见格式字符。
+        /// <para>
+        /// <c>string.IsNullOrWhiteSpace</c> 不识别 U+200B / U+FEFF 这类 Cf 类字符，
+        /// 含它们的片段会被误判为「有内容」，最终渲染成无文字但占高度的空块。
+        /// </para>
+        /// </summary>
+        /// <param name="text">待清理的文本，可为 null。</param>
+        /// <returns>移除零宽字符后的文本；输入为 null 时返回空字符串。</returns>
+        private static string StripInvisibleChars(string? text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            return text
+                .Replace("\u200B", string.Empty)  // 零宽空格
+                .Replace("\u200C", string.Empty)  // 零宽非连接符
+                .Replace("\u200D", string.Empty)  // 零宽连接符
+                .Replace("\uFEFF", string.Empty); // BOM / 零宽非断行空格
         }
 
         /// <summary>
@@ -1416,9 +1435,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (!thinkMatch.Success)
                 return Markdown.ToHtml(markdown, pipeline);
 
-            string thinkBody = Markdown.ToHtml(thinkMatch.Groups["content"].Value, pipeline);
-            string thinkBlock =
-                $"<details class='reasoning-panel' open='true'><summary>{L["chat.html.thinkingTitle"]}</summary><div class='reasoning-content'>{thinkBody}</div></details>";
+            // 与时间线思考片段统一渲染为默认折叠的单行块，避免旧会话残留旧式敞开面板
+            string thinkBlock = RenderThinkLineHtml(thinkMatch.Groups["content"].Value);
             string answerHtml = Markdown.ToHtml(thinkMatch.Groups["answer"].Value, pipeline);
             return $"{thinkBlock}\n{answerHtml}";
         }
@@ -1882,6 +1900,7 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        "};" +
        "document.head.appendChild(mermaidScript);" +
        BuildContextDebugLabelsJs() +
+       BuildTurnProcessLabelsJs() +
        BuildDecorateCodeBlocksJsFunction() +
        BuildShiftScrollJs() +
        BuildVsShortcutForwardingJs() +
@@ -1890,7 +1909,6 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        BuildRetryEditJsFunctions() +
        BuildRenderMathJsFunction() +
        BuildRenderMermaidJsFunction() +
-       BuildTurnProcessJsFunction() +
        "window.__wireSvgDiagramPreviews(document.getElementById('chat-container'));" +
        // ── 页面就绪信号 ──
        BuildDetoxEmojisJs() +

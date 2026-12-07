@@ -151,9 +151,47 @@ public class ChatHtmlServiceTests
     {
         var result = ChatHtmlService.RenderMarkdownToHtml("<think>reason here</think>answer here");
 
-        result.Should().Contain("reasoning-panel");
+        // 独立思考面板已移除：<think> 兼容路径统一渲染为平铺常显的 think-line
+        result.Should().Contain("<details class='think-line'");
+        result.Should().Contain("think-full");
+        result.Should().NotContain("reasoning-panel");
+        result.Should().Contain("think-latest", "折叠摘要行应显示最新一行内容");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
+    }
+
+    [Fact]
+    public void RenderTimelineHtml_ThinkSegment_RendersCollapsedBlock()
+    {
+        // 时间线里的思考片段必须转成可折叠的块，且不能把标记文本漏到界面上
+        string timeline =
+            "**工具调用**：read_file\n"
+            + ChatHtmlService.ThinkSegmentOpen + "第一行思考\n第二行思考" + ChatHtmlService.ThinkSegmentClose
+            + "\n**工具调用**：build";
+
+        string html = ChatHtmlService.RenderTimelineHtml(timeline);
+
+        int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
+        start.Should().BeGreaterThanOrEqualTo(0, "思考块应为可折叠容器");
+
+        // 摘要行显示最新一行内容，但不输出「思考」等标签文字
+        html.Should().Contain("think-latest", "折叠摘要行应显示最新一行");
+        html.Should().NotContain("思考过程", "摘要行不得输出标签文案");
+
+        // 默认折叠：details 起始标签不输出 open 属性
+        int tagEnd = html.IndexOf('>', start);
+        html.Substring(start, tagEnd - start + 1).Should().NotContain("open", "思考块默认收起");
+
+        // 思考正文完整呈现（不再只留最后一行）
+        html.Should().Contain("第一行思考");
+        html.Should().Contain("第二行思考");
+
+        // 顺序保持：思考之前的工具调用在块前，之后的在块后
+        html.IndexOf("read_file", StringComparison.Ordinal).Should().BeLessThan(start);
+        html.IndexOf("build", StringComparison.Ordinal).Should().BeGreaterThan(start);
+
+        // 标记本身不得泄漏到渲染结果
+        html.Should().NotContain("⟦");
     }
 
     [Fact]
@@ -260,54 +298,11 @@ public class ChatHtmlServiceTests
         result.Should().Be("\"a\\\"b\\nc中文\"");
     }
 
-    // ── 过程折叠块：程序化收起不得被误判为用户手动开合 ──
-    // details 的 toggle 事件对 JS 赋值引发的 open 变化同样会触发，
-    // 若不加抑制标记，自动收回会把自己伪装成用户操作并永久锁定该块。
     [Fact]
-    public void BuildTurnProcessJsFunction_GuardsProgrammaticCollapseFromUserToggle()
+    public void BuildStreamEndJson_ProcessTurn_RendersCollapsedBlock()
     {
-        string js = InvokePrivateStaticString("BuildTurnProcessJsFunction");
-
-        // 必须存在抑制机制，且在收起前被置位
-        js.Should().Contain("__suppressTurnToggle");
-        js.Should().Contain("__beginTurnToggleSuppress");
-        int suppressIdx = js.IndexOf("__beginTurnToggleSuppress();", StringComparison.Ordinal);
-        int openIdx = js.IndexOf("el.open=false", StringComparison.Ordinal);
-        suppressIdx.Should().BeGreaterThanOrEqualTo(0);
-        openIdx.Should().BeGreaterThan(suppressIdx,
-            "抑制必须在 el.open=false 之前置位，否则排队的 toggle 回调会漏判");
-
-        // 抑制标记须为计数器：重绘等场景可能连续多次收起，
-        // 布尔量会被后一次覆盖，导致前一次排队的 toggle 回调漏判并被误报为用户操作
-        js.Should().Contain("window.__suppressTurnToggle++");
-        js.Should().Contain("window.__suppressTurnToggle--");
-
-        // 已收起视为成功（幂等）：默认收起渲染下应直接命中，不产生多余 DOM 变更
-        int idempotentIdx = js.IndexOf("if(el.open===false)return true;", StringComparison.Ordinal);
-        idempotentIdx.Should().BeGreaterThanOrEqualTo(0);
-        idempotentIdx.Should().BeLessThan(suppressIdx,
-            "幂等判断必须早于抑制置位，否则每次兜底收起都会触发一次无谓的 toggle");
-
-        // toggle 处理器必须检查抑制标记，且该分支不得上报用户意图
-        int handlerIdx = js.IndexOf("document.addEventListener('toggle'", StringComparison.Ordinal);
-        handlerIdx.Should().BeGreaterThan(openIdx);
-        // 注意：测试项目目标为 net472，不可使用 C# 范围语法（System.Range 不可用）
-        string handlerBody = js.Substring(handlerIdx);
-        handlerBody.Should().Contain("__suppressTurnToggle");
-        handlerBody.IndexOf("__suppressTurnToggle", StringComparison.Ordinal)
-            .Should().BeLessThan(
-                handlerBody.IndexOf("turnProcessToggled", StringComparison.Ordinal),
-                "抑制检查必须早于上报，否则程序化收起仍会被当成用户操作回写");
-    }
-
-    [Fact]
-    public void BuildStreamEndJson_ProcessTurn_RendersBlockCollapsedByDefault()
-    {
-        // 回归：streamEnd 是本气泡内容的最终覆盖，必须以「收起态」渲染过程块。
-        // 此前按展开渲染再依赖宿主随后下发收起指令，会与 innerHTML 覆盖竞态，
-        // 实测出现「找不到节点」以及界面停留在展开态（用户要求默认不展开）。
-        // 摘要文案取工具调用次数，与时间线行数无关：
-        // 这里 3 行时间线，但只声明了 2 次工具调用，摘要应显示 2
+        // 回归：过程块恢复为 details 折叠，默认收起，
+        // 摘要行留两个空 span，由前端填充实时用时与滚动的最新内容。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "最终总结",
@@ -318,53 +313,18 @@ public class ChatHtmlServiceTests
             isProcessMessage: true,
             toolCallCount: 2);
 
-        // 取出 html 字段后检查 details 开标签不含 open
-        json.Should().Contain("turn-process");
-        int detailsStart = json.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
-        detailsStart.Should().BeGreaterThanOrEqualTo(0);
-        int detailsTagEnd = json.IndexOf(">", detailsStart, StringComparison.Ordinal);
-        string openTag = json.Substring(detailsStart, detailsTagEnd - detailsStart + 1);
-        openTag.Should().NotContain("open", "过程块默认应为收起态");
-        openTag.Should().Contain("data-turn-id");
+        json.Should().Contain("<details class='turn-process'", "过程块应为可折叠容器");
+        json.Should().Contain("turn-process-state", "摘要行需要承载用时文案的 span");
+        json.Should().Contain("turn-process-latest", "摘要行需要承载滚动内容的 span");
+        json.Should().Contain("turn-process-body");
+        json.Should().NotContain("data-turn-id", "轮次定位属性已随自动收起链路移除");
         json.Should().Contain("最终总结");
-        // 摘要应使用工具调用口径（2），而非时间线非空行数（3）
-        json.Should().Contain("2", "摘要应展示工具调用次数 2");
-        json.Should().NotContain("3 步", "不得再按时间线行数统计步骤");
     }
 
     [Fact]
-    public void BuildStreamEndJson_SummaryCountsToolCalls_NotTimelineLines()
+    public void BuildStreamEndJson_ZeroToolCalls_RendersCollapsedBlock()
     {
-        // 回归：此前摘要按时间线非空行数统计，把步骤预告、工具返回和模型中间文本
-        // 一并计入，得到的数字与「工具调用」并非同一口径。现改为使用 ToolCallCount。
-        string manyLines = string.Join("\n", new[]
-        {
-            "移交 Edit",
-            "步骤 1: 读取文件",
-            "🔧 read_file (xxx)",
-            "读取完成 120 行",
-            "🔧 apply_patch (xxx)",
-            "补丁已应用",
-        });
-
-        string json = ChatHtmlService.BuildStreamEndJson(
-            1,
-            "总结",
-            string.Empty,
-            timelineContent: manyLines,
-            turnId: "aabbccdd",
-            isProcessMessage: true,
-            toolCallCount: 2);
-
-        // 6 个非空行，但只有 2 次工具调用
-        json.Should().Contain("2", "摘要必须反映真实工具调用次数");
-        json.Should().NotContain("6", "不得再统计时间线行数");
-    }
-
-    [Fact]
-    public void BuildStreamEndJson_ZeroToolCalls_RendersZeroCount()
-    {
-        // 边界：过程块存在（有中间文本）但一次工具都没调用时，应如实显示 0。
+        // 边界：过程块存在（有中间文本）但一次工具都没调用时，同样渲染为折叠块。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "总结",
@@ -374,43 +334,8 @@ public class ChatHtmlServiceTests
             isProcessMessage: true,
             toolCallCount: 0);
 
-        json.Should().Contain("turn-process");
-        json.Should().Contain("0", "未调用工具时应显示 0 次");
-    }
-
-    [Fact]
-    public void BuildTurnProcessReceiptJs_EmitsReceiptViaUnifiedChannel()
-    {
-        string js = ChatHtmlService.BuildTurnProcessReceiptJs("turn123");
-
-        js.Should().Contain("details.turn-process");
-        js.Should().Contain("turn123");
-        // 回执必须走统一上行通道，且消息类型与宿主分发分支保持一致
-        js.Should().Contain("__sendToHost");
-        js.Should().Contain("turnProcessRendered");
-        // 节点尚未插入时需挂观察器等待增量插入，并自断开避免观察器长期残留
-        js.Should().Contain("MutationObserver");
-        js.Should().Contain("setTimeout");
-    }
-
-    [Fact]
-    public void BuildTurnProcessReceiptJs_EscapesTurnId()
-    {
-        string js = ChatHtmlService.BuildTurnProcessReceiptJs("a'b");
-
-        js.Should().Contain("turnProcessRendered");
-        // 轮次标识中的引号必须转义，否则会截断选择器字符串
-        js.Should().NotContain("'a'b'");
-    }
-
-    [Fact]
-    public void BuildCollapseTurnProcessJs_EscapesTurnId()
-    {
-        string js = ChatHtmlService.BuildCollapseTurnProcessJs("a'b");
-
-        js.Should().Contain("__collapseTurnProcess");
-        // 轮次标识中的引号必须转义，否则会截断选择器字符串
-        js.Should().NotContain("'a'b'");
+        json.Should().Contain("<details class='turn-process'");
+        json.Should().Contain("turn-process-latest");
     }
 
     /// <summary>
@@ -541,6 +466,14 @@ public class ChatHtmlServiceTests
             "window.__copyMessage",
             "window.__applyCtxDebugTheme",
             "_flushStreamBuf",
+            // 双通道渲染的关键函数：过程行与答复分别落到折叠块内、外，
+            // 任一缺失都会导致二者互斥丢内容
+            "_ensureTurnProcess",
+            "_ensureFinalBody",
+            // 过程区时间线：思考片段必须就地渲染成滚动一行，而不是整段剥离留下空行
+            "_renderProcessTimeline",
+            "_rebuildProcessTimeline",
+            "_appendProcessText",
         })
         {
             js.Should().Contain(marker, $"外移后的脚本应包含 {marker}");
@@ -574,14 +507,15 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        html.Should().Contain("details class='turn-process'",
-            "Ask 收尾但有过程的轮次同样应渲染折叠块");
-        html.Should().Contain("data-turn-id='81361469'");
-        // 过程在折叠块内，最终总结必须留在折叠块之外
-        int detailsEnd = html.IndexOf("</details>", StringComparison.Ordinal);
-        int summaryIdx = html.IndexOf("已完成", StringComparison.Ordinal);
-        detailsEnd.Should().BeGreaterThanOrEqualTo(0);
-        summaryIdx.Should().BeGreaterThan(detailsEnd, "最终总结必须在折叠块之外，才是「只保留总结」");
+        html.Should().Contain("<details class='turn-process'",
+            "Ask 收尾但有过程的轮次同样应渲染过程折叠块");
+        // 过程折叠块在前、最终总结必须留在折叠块之外，收起时即只显示结论
+        int processIdx = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
+        processIdx.Should().BeGreaterThanOrEqualTo(0);
+        int detailsEndIdx = html.IndexOf("</details>", processIdx, StringComparison.Ordinal);
+        detailsEndIdx.Should().BeGreaterThan(processIdx, "过程折叠块必须有结束标签");
+        int summaryIdx = html.IndexOf("LeetCode 22", detailsEndIdx, StringComparison.Ordinal);
+        summaryIdx.Should().BeGreaterThan(detailsEndIdx, "最终总结必须排在折叠块之外");
     }
 
     [Fact]
@@ -599,12 +533,50 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        html.Should().NotContain("turn-process", "Ask 纯问答不应产生折叠块");
+        html.Should().NotContain("turn-process", "Ask 纯问答不应产生过程内容块");
         html.Should().Contain("这是纯问答回答");
     }
 
     [Fact]
-    public void AppendAssistantMessageHtml_CollapsibleBlock_CollapsesWhenTurnFinished()
+    public void RenderTimelineHtml_ZeroWidthOnlySegment_ProducesNoEmptyBlock()
+    {
+        // 回归：含零宽字符的片段曾被 IsNullOrWhiteSpace 判为「有内容」，
+        // 渲染成无文字但占高度的空块，视觉上是一条纯空白带。
+        string html = ChatHtmlService.RenderTimelineHtml(
+            "工具调用一\n\u200B\n工具调用二");
+
+        html.Should().Contain("工具调用一");
+        html.Should().Contain("工具调用二");
+        html.Should().NotContain("\u200B", "零宽字符不应进入输出");
+    }
+
+    [Fact]
+    public void RenderTimelineHtml_MultipleThinkSegments_AllRenderCollapsedDetails()
+    {
+        // 回归：多段思考必须各自渲染成独立的折叠块，不能只保留第一段。
+        string open = ChatHtmlService.ThinkSegmentOpen;
+        string close = ChatHtmlService.ThinkSegmentClose;
+        string html = ChatHtmlService.RenderTimelineHtml(
+            open + "第一段思考" + close + "\n工具调用\n"
+            + open + "第二段思考" + close + "\n工具调用二\n"
+            + open + "第三段思考" + close);
+
+        int count = 0;
+        int idx = 0;
+        while ((idx = html.IndexOf("<details class='think-line'", idx, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            idx++;
+        }
+
+        count.Should().Be(3, "三段思考应各自成为独立折叠块");
+        html.Should().Contain("第一段思考");
+        html.Should().Contain("第二段思考");
+        html.Should().Contain("第三段思考");
+    }
+
+    [Fact]
+    public void AppendAssistantMessageHtml_ProcessBlock_RendersCollapsedDetails()
     {
         var message = new ChatMessage
         {
@@ -619,12 +591,56 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        // 已结束的轮次默认收起：details 不输出 open 属性
+        // 过程块为 details 折叠：默认收起（不输出 open），内容位于 body 内
+        html.Should().Contain("<details class='turn-process'");
+        html.Should().Contain("步骤 1: 写入文件");
+        html.Should().Contain("turn-process-state");
+        html.Should().Contain("turn-process-latest");
+        html.Should().Contain("已完成", "静态渲染时摘要行应预填完成文案，历史会话重载后才不会只剩一个三角");
+        html.Should().NotContain("data-turn-id", "轮次定位属性已随自动收起链路移除");
+
         int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
-        detailsStart.Should().BeGreaterThanOrEqualTo(0);
         int detailsTagEnd = html.IndexOf('>', detailsStart);
         string openTag = html.Substring(detailsStart, detailsTagEnd - detailsStart + 1);
-        openTag.Should().NotContain("open", "已结束的轮次应以收起态渲染");
+        openTag.Should().NotContain("open", "过程块应以收起态渲染");
+    }
+
+    [Fact]
+    public void BuildAssistantMessageHtml_WithTurnDuration_ShowsElapsedSeconds()
+    {
+        // 回归：重启后静态重渲染曾把「已完成，用时 49s」退化成只剩「已完成」，
+        // 因为耗时只存在于前端计时器里，没有随消息持久化。
+        var message = new ChatMessage
+        {
+            Role = "assistant",
+            TurnId = "turn-49",
+            IsProcessMessage = true,
+            TimelineContent = "· 读取文件 A",
+            Content = "最终总结",
+            TurnDurationSeconds = 49,
+            IsStreaming = false,
+        };
+
+        string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
+
+        html.Should().Contain("已完成，用时 49s");
+    }
+
+    [Fact]
+    public void BuildStreamEndJson_WithTurnDuration_ShowsElapsedSeconds()
+    {
+        string json = ChatHtmlService.BuildStreamEndJson(
+            messageIndex: 1,
+            fullContent: "最终总结",
+            reasoningContent: string.Empty,
+            extraFooterHtml: null,
+            timelineContent: "· 读取文件 A",
+            turnId: "turn-49",
+            isProcessMessage: true,
+            toolCallCount: 1,
+            turnDurationSeconds: 49);
+
+        json.Should().Contain("已完成，用时 49s");
     }
 
     private static string InvokePrivateStaticString(string methodName)
@@ -713,9 +729,41 @@ public class ChatHtmlServiceTests
         string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
 
         // 内容未变化时不重写 textNode：避免整块文本重排版（C# 侧已按 dirty 裁剪，JS 再兜一层）。
-        html.Should().Contain("if(textNode.data!==msg.c)");
+        // 答复走 fc 通道，纯追加时用 appendData 增量续写而不是整块 textContent 覆盖。
+        html.Should().Contain("if(textNode.data!==msg.fc)");
+        html.Should().Contain("textNode.appendData(msg.fc.substring(textNode.data.length))");
         // 流式期间使用 auto 滚动：高频 smooth 会互相打断并在合成器里堆积动画。
         html.Should().Contain("window.__scrollToBottom('auto');");
+    }
+
+    [Fact]
+    public void BuildInitialPage_StreamFlush_RendersThinkSegmentsInPlace()
+    {
+        // 回归：过程区曾把 timeline 里的 ⟦think⟧ 片段整段剥离，标记位只剩换行，
+        // 于是过程区中间出现与思考片段等量的空行、思考内容整段看不到。
+        // 现在必须就地渲染成 .think-line（与静态渲染同构），并由消息容器记录已消费前缀。
+        string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
+
+        html.Should().Contain("_renderProcessTimeline(container,msg.c)");
+        html.Should().NotContain("processText.textContent=procShown");
+        // 思考增量帧（rd）此前被前端整体丢弃：纯思考阶段思考行不会滚动
+        html.Should().Contain("container._thinkLive=(container._thinkLive||'')+msg.rd");
+        // 尾部「正在思考」行与已并入时间线的正式行需要可区分的标记
+        html.Should().Contain("think-live");
+        // 已消费前缀用于增量续写，前缀不匹配时退回整块重建
+        html.Should().Contain("container._procConsumed");
+    }
+
+    [Fact]
+    public void BuildInitialPage_ProcessSummary_FollowsThinkingWhileThinking()
+    {
+        // 折叠块收起时的摘要行要跟着「最新活动」滚动：只从过程时间线取最后一行的
+        // 旧实现在纯思考阶段恒为空，用户只能等工具行出现才看到滚动内容。
+        string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
+
+        html.Should().Contain("_updateProcessSummary");
+        html.Should().Contain("container._summarySource='think'");
+        html.Should().Contain("_lastThinkText");
     }
 
     [Fact]
@@ -748,6 +796,36 @@ public class ChatHtmlServiceTests
         json.Should().Contain("\"c\":\"时间线\\n最终回答\"");
         json.Should().Contain("\"r\":\"完整思考\"");
         json.Should().Contain("\"f\":true");
+    }
+
+    [Fact]
+    public void BuildStreamUpdateJson_WithFinalContent_EmitsSeparateField()
+    {
+        // 纯答复必须与「时间线 + 正文」的 c 字段分离，
+        // 否则折叠块之外会混入工具调用等过程行。
+        string json = ChatHtmlService.BuildStreamUpdateJson(
+            messageIndex: 3,
+            streamingContent: "过程行\n最终答复",
+            reasoningContent: null,
+            isComplete: false,
+            finalContent: "最终答复");
+
+        json.Should().Contain("\"c\":\"过程行\\n最终答复\"");
+        json.Should().Contain("\"fc\":\"最终答复\"");
+    }
+
+    [Fact]
+    public void BuildStreamUpdateJson_WithoutFinalContent_OmitsField()
+    {
+        // 未传纯答复时不得输出 fc，前端据此回退到 c，保证纯问答模式不出现空白。
+        string json = ChatHtmlService.BuildStreamUpdateJson(
+            messageIndex: 3,
+            streamingContent: "只有正文",
+            reasoningContent: null,
+            isComplete: false);
+
+        json.Should().NotContain("\"fc\":");
+        json.Should().Contain("\"c\":\"只有正文\"");
     }
 
     [Fact]

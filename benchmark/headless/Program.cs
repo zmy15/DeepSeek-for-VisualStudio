@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
@@ -128,7 +129,7 @@ namespace BenchmarkRunner
                 options.MaxTurns);
             WorkspaceSnapshot initialSnapshot = WorkspaceSnapshot.Capture(caseDir);
 
-            using var apiService = new DeepSeekApiService(
+            using var apiService = new DeepSeekProvider(
                 apiKey,
                 options.Model,
                 requestTimeoutSeconds: 300,
@@ -249,7 +250,6 @@ namespace BenchmarkRunner
                     SolutionPath = solutionPath,
                     ContextManager = contextManager,
                     CurrentUserContent = turnPrompt,
-                    ConversationHistory = contextManager.GetConversationHistory(),
                     CancellationToken = CancellationToken.None,
                     PreClassifiedTaskSize = harnessProfile.PreClassifiedTaskSize,
                     ActivePlan = carriedPlan,
@@ -696,7 +696,7 @@ namespace BenchmarkRunner
         {
             return new Dictionary<string, object?>
             {
-                ["extension_version"] = typeof(DeepSeekApiService).Assembly.GetName().Version?.ToString(),
+                ["extension_version"] = typeof(DeepSeekProvider).Assembly.GetName().Version?.ToString(),
                 ["session_id"] = $"headless-{Path.GetFileName(caseDir)}",
                 ["session_title"] = Path.GetFileName(caseDir),
                 ["model"] = model,

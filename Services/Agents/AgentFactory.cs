@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Utils;
@@ -16,7 +17,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public class AgentFactory : IDisposable
     {
-        private readonly DeepSeekApiService _apiService;
+        private readonly DeepSeekProvider _apiService;
         private BuiltInToolService? _builtInToolService;
         private McpManagerService? _mcpManager;
         private readonly IMemoryService? _memoryService;
@@ -102,7 +103,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
         }
 
-        public AgentFactory(DeepSeekApiService apiService,
+        public AgentFactory(DeepSeekProvider apiService,
             BuiltInToolService? builtInToolService = null,
             McpManagerService? mcpManager = null,
             IMemoryService? memoryService = null)

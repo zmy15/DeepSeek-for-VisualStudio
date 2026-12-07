@@ -464,9 +464,10 @@ JS→C# 消息统一经 `__sendToHost` 进入 `CoreWebView2_WebMessageReceived`�
 正文累积到 100 字符才产出，以减少迭代开销；另有独立的 120 秒读超时防止流挂起
 （这是必要的，因为 .NET Framework 4.7.2 的 `ReadLineAsync` 不接受取消令牌）。
 
-发送前，消息会经过一道清洗流程，且**全程操作深克隆**，因此调用方的 `ConversationContextManager`
-状态 —— 也就是前缀缓存 —— 不会被扰动。清洗规则会移除孤立的 `tool` 消息、删除空 assistant、
-回填 `reasoning_content`、合并连续同角色消息，并剥离会导致 400 错误的未配对工具调用。
+发送前，消息会经过一道规范化流程，且**全程操作深克隆**，因此调用方的 `ConversationContextManager`
+状态 —— 也就是前缀缓存 —— 不会被扰动。当前管道保留三条规则：回填 `reasoning_content`、
+剥离会导致 400 错误的未配对工具调用、移除找不到声明的孤立 `tool` 消息。
+「tool 缺 id」「空 assistant」「连续同角色」三类问题已改在**产出侧**消除，不再依赖发送前清理。
 
 网络失败统一按设置中的 `API 重试次数` 做指数退避（默认 3 次，1s / 2s / 4s…，0 表示不重试）；
 4xx（429 除外）不重试。响应体中的永久性错误码（如 `model_not_found`、`invalid_request_error`、
@@ -597,6 +598,113 @@ C/C++ 的上下文由 `CppBlockContextScanner` 纯文本扫描（先屏蔽注释
 上限 256 token、温度 0，并做缓存（10 条 LRU）。建议以灰色 `IntraTextAdornmentTag` 渲染，
 并使用编辑器自身字体度量。<kbd>Tab</kbd> 接受并格式化，<kbd>Esc</kbd> 取消，<kbd>Enter</kbd> 重启定时器。
 
+## 上下文管道重写（V2）
+
+协议层、装配层、编排层的重构主体已完成。详细状态、现存偏离与「旧符号 → 新符号」映射见
+[`context-protocol-orchestration-rewrite.md`](context-protocol-orchestration-rewrite.md)。当前已落地的结构变化：
+
+### 协议层：消息规范化规则集
+
+`OpenAiCompatibleProvider.ChatStreamAsync` 原先内联的消息清洗已抽为有序规则集，由
+`Services\Providers\Normalization\MessageNormalizer` 统一执行。当前管道保留 3 条：
+
+1. `ReasoningContentBackfillRule` —— assistant 缺失 `reasoning_content` 时补空串（补协议必需字段）
+2. `ToolCallPairStripRule` —— 剥离未配对的 tool_calls
+3. `OrphanToolRemovalRule` —— 移除找不到 assistant 声明的 tool 消息
+
+原「`role=tool` 必须有 `tool_call_id`」「移除空 assistant」「合并连续同角色」三条已上移到产出侧：
+由 `ConversationContextManager.TryCreateEntry`（`ConversationContextManager.cs:508`）的写入不变量与
+`AddUserMessage` 的写时合并（`:730`）保证不再产生，旧持久化数据则由恢复入口 `NormalizeRestoredEntries`
+（`:2578`）一次性修复。规则类文件全部保留，单测仍直接实例化它们验证逐条行为。
+
+规则顺序即语义，由单测 `MessageNormalizerTests.DefaultPipeline_RuleOrderIsFixed` 固定（现断言 3 条）。管道在**深克隆副本**上执行，
+绝不修改 `ConversationContextManager` 持有的实例（前缀缓存能持续命中的前提）。
+
+`reasoning_content` 的回传规则按官方协议建模为显式请求形态 `ChatRequestMode`：带工具时历史思维链必须全量回传
+（缺失即 HTTP 400），不带工具时服务端会忽略该字段。模式由工具集是否为空唯一决定，不在规范化内部做运行时推断。
+
+`[CACHE]` 伪前缀已移除：缓存命中统计改由 `Services\Telemetry\CacheHitTelemetrySink` 消费，不再进入字符串流。
+`BaseAgent` 侧保留一道防御性过滤，用于兼容可能仍发送该前缀的旧端点。
+
+`[THINKING]` 与 `[TOOL_CALL]` 已提供结构化事件通道：`ChatStreamToSinkAsync` 消费既有字符串流并解析为
+`ReasoningDeltaEvent` / `ToolCallDeltaEvent` / `ContentDeltaEvent` / `StreamCompletedEvent`
+（见 `Services\Providers\Streaming\ChatStreamEvent.cs`）。产侧仍 `yield return` 字符串前缀，
+原因是 `ChatStreamAsync` 属于 `IChatCompletionProvider`，改返回类型会波及 UI 增量渲染与既有测试；
+待调用方全部改用 sink 后即可把产侧内联为事件直投并删除该包装方法。
+
+### 编排层：状态对象与终止策略
+
+`Services\Agents\ToolLoop\ToolLoopState` 承载单次工具循环的可变状态（轮次、墙钟、累计 token、工具调用数、
+执行深度、无进展轮数、4 组检测历史、累积正文与思维链、工具消息插入位置）。
+
+终止条件拆为 12 个独立策略（`Services\Agents\ToolLoop\Policies\ToolLoopPolicies.cs`），由
+`ToolLoopTerminationEvaluator` 按固定顺序评估、首个命中即终止：
+
+| 顺序 | 策略 | 守护的历史问题 |
+|---|---|---|
+| 1 | `ExecutionGuardPolicy` | 执行深度越界导致递归失控 |
+| 2 | `ResourceBudgetPolicy` | 墙钟/总 token/工具调用数超限 |
+| 3 | `RoundLimitPolicy` | 无限循环 |
+| 4 | `RetryExhaustedPolicy` | 请求连续失败被当作成功返回 |
+| 5 | `StreamFaultPolicy` | 流中断后继续累积脏数据 |
+| 6 | `RepeatedToolCallPolicy` | 同工具同参数重复调用 |
+| 7 | `NoProgressPolicy` | 连续多轮原地打转 |
+| 8 | `ToolArgumentOscillationPolicy` | 参数在两组取值间来回切换 |
+| 9 | `ResultRepeatPolicy` | 工具结果无新增信息 |
+| 10 | `ConsecutiveErrorPolicy` | 错误死循环 |
+| 11 | `NaturalCompletionPolicy` | 正常结束（无工具调用且有正文） |
+| 12 | `ReasoningLoopRetryPolicy` | 仅输出思维链无正文，需重试 |
+
+**当前状态**：主循环已创建 `ToolLoopState` 并在每轮结束调用 `RecordRound` 记录本轮事实
+（工具调用签名、参数指纹、结果摘要、错误轮标记），同时上报 `AgentDiagnosticsSink.OnToolLoopRound`。
+
+**终止判定主路径仍由主循环原有分支负责；`ToolLoopTerminationEvaluator` 以「兜底」身份接入**
+（`BaseAgent.ToolLoop.cs:1264-1283`，受 `ContextPipelineFlags.OrchestrationV2` 门控）：仅当上面所有旧分支都未终止时才评估，
+命中即置 `loopDetected = true` 并跳出循环。**它确实能终止循环，不是无影响的死代码，不要按「零影响」的前提删除。**
+`ReasoningLoopRetry` 被显式排除（`:1268`），因为其语义是「注入重试提示后继续」，交给评估器会误变成直接终止。
+
+评估器接管主路径前需先给 `RepeatedToolCallPolicy`
+补「同结果」维度——原逻辑在结果不同时会重置计数并继续（视为用户在修复问题），只按签名判定会提前终止。
+
+### 编排层：Handoff 状态收敛
+
+`Models\AgentTypes.cs` 新增 `HandoffContext` 作为唯一状态容器，`AgentContext` 上的
+`ForwardedMessages`、`AllowForwardedMessageReuse`、`ConsumedForwardedMessages`、`IsSummaryOnlyHandoff`、
+`IsChainBackContinuation` 五项改为**转发属性**——不产生第二份状态，调用点零改动。
+`AgentContext.ConversationHistory` 生产代码无读取方，已标 `[Obsolete]` 并保留序列化形状。
+
+### 装配层：单一请求构建入口
+
+`ConversationContextManager` 原有四条独立构建入口（`BuildApiMessages`、`BuildApiMessagesRecentTurns`、
+`BuildContextPrefix`、`BuildApiMessagesWithSubTaskPrompt`）已收敛为 `BuildRequest(RequestScope)`：
+scope 只决定「历史起始索引」与「尾部注入内容」，稳定前缀、动态块、压缩判定、缓存边界与条目转换仍由
+既有 `BuildApiMessagesCore` / `BuildApiMessagesSnapshot` 共用，因此行为与拆分前一致。
+四个公开方法保留原签名，改为薄包装转调；起始索引计算与子任务尾部注入分别抽为
+`ResolveRecentTurnsStartIndex` 与 `AppendSubTaskTail`。
+
+### 装配层：对账匹配器
+
+`FindMatchingEntryIndex` 的匹配规则抽为 `Services\Context\HistoryReconciler.TryMatch`：以
+「角色 + 工具标识（tool 的 `tool_call_id` / assistant 的 `tool_calls` id 集合）+ 内容 Ordinal 相等」
+为唯一键，从调用方传入的游标起单向扫描、命中即前移，整体为 O(n) 且不回退。
+三条事故防护（压缩进行中不对账、匹配上界一律用 `_entries.Count`、system 前缀绍不补写）留在
+`SyncSentMessagesToHistory` 内未动。
+
+### 协议层：转发门面移除
+
+`Services\DeepSeekApiService.cs`（继承 `DeepSeekProvider` 的 11 行纯转发类）已删除，
+引用点统一改为 `DeepSeekProvider`；`IDeepSeekApiService` 接口保持不变。
+
+### 回滚开关
+
+`Services\Context\ContextPipelineFlags` 定义 `ProtocolV2` / `AssemblyV2` / `OrchestrationV2` 三个静态可写开关，
+默认 `true`，分别接线在 `OpenAiCompatibleProvider.ChatStreamAsync`（是否执行规范化规则集）、
+`ConversationContextManager.BuildRequest`（是否经 `RequestScope` 分派，否则走 `BuildLegacy`）、
+`BaseAgent.ToolLoop.CallAiWithToolLoopAsync`（是否记录 `ToolLoopState` 并上报诊断）。
+
+回退是「绕过新结构」而非「恢复旧代码」：协议层内联清洗已删除，因此 `ProtocolV2=false` 只表示不做清洗。
+三个开关仅用于排障定位，不作为长期兼容手段；`OrchestrationV2` 不影响终止行为。
+
 ## 相关文档
 
 | 文档 | 内容 |
@@ -611,4 +719,5 @@ C/C++ 的上下文由 `CppBlockContextScanner` 纯文本扫描（先屏蔽注释
 | [`Settings-UnifiedIntegration-Feasibility.md`](Settings-UnifiedIntegration-Feasibility.md) | 统一设置桥接 |
 | [`VsToolApiIntegration-Analysis.md`](VsToolApiIntegration-Analysis.md) | VS 工具 API 集成 |
 | [`RunTests-Tool-Implementation-Report.md`](RunTests-Tool-Implementation-Report.md) | `run_tests` 工具设计 |
+| [`context-protocol-orchestration-rewrite.md`](context-protocol-orchestration-rewrite.md) | 协议层/装配层/编排层重写状态、现存偏离与符号映射 |
 | [`../benchmark/README.md`](../benchmark/README.md) | LLM Judge 评测规程 |

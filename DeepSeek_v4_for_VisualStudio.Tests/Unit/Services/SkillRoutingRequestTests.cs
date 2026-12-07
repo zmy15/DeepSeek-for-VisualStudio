@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Net;
 using System.Net.Http;
@@ -18,7 +19,7 @@ public class SkillRoutingRequestTests
         };
 
         var handler = new CapturingHttpMessageHandler(sseLines);
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         var agent = new RoutingTestAgent(apiService)
         {
             BuiltInTools = new BuiltInToolService(),
@@ -52,7 +53,7 @@ public class SkillRoutingRequestTests
         };
 
         var handler = new CapturingHttpMessageHandler(sseLines);
-        var apiService = new DeepSeekApiService(new HttpClient(handler));
+        var apiService = new DeepSeekProvider(new HttpClient(handler));
         var agent = new RoutingTestAgent(apiService)
         {
             BuiltInTools = new BuiltInToolService(),
@@ -73,7 +74,7 @@ public class SkillRoutingRequestTests
 
     private sealed class RoutingTestAgent : BaseAgent
     {
-        public RoutingTestAgent(DeepSeekApiService apiService) : base(apiService, AgentType.Ask)
+        public RoutingTestAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Ask)
         {
         }
 

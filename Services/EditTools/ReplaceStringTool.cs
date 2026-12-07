@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using System;
@@ -18,7 +19,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.EditTools
     {
         protected override string ToolName => "replace_string_in_file";
 
-        public ReplaceStringTool(DeepSeekApiService apiService, string workspaceRoot)
+        public ReplaceStringTool(DeepSeekProvider apiService, string workspaceRoot)
             : base(apiService, workspaceRoot) { }
 
         /// <summary>

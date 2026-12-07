@@ -125,10 +125,7 @@
       <_SystemBridgeAssembly Include="$(_NuGetRoot)system.threading.tasks.extensions\4.6.0\lib\net461\System.Threading.Tasks.Extensions.dll" />
       <_SystemBridgeAssembly Include="$(_NuGetRoot)system.valuetuple\4.5.0\lib\net462\System.ValueTuple.dll" />
     </ItemGroup>
-    <Copy SourceFiles="@(_SystemBridgeAssembly)"
-          DestinationFolder="$(TargetDir)"
-          SkipUnchangedFiles="true"
-          Condition="Exists('%(Identity)')" />
+    <Copy SourceFiles="@(_SystemBridgeAssembly)" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" Condition="Exists('%(Identity)')" />
   </Target>
 
   <!-- ========================================================================
@@ -140,51 +137,40 @@
      ======================================================================== -->
   <Target Name="IncludeSystemAssembliesInVsix" AfterTargets="GetVsixSourceItems">
     <ItemGroup>
-      <VSIXSourceItem Include="$(TargetDir)System.Memory.dll"
-                      Condition="Exists('$(TargetDir)System.Memory.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Memory.dll" Condition="Exists('$(TargetDir)System.Memory.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.Buffers.dll"
-                      Condition="Exists('$(TargetDir)System.Buffers.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Buffers.dll" Condition="Exists('$(TargetDir)System.Buffers.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.Runtime.CompilerServices.Unsafe.dll"
-                      Condition="Exists('$(TargetDir)System.Runtime.CompilerServices.Unsafe.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Runtime.CompilerServices.Unsafe.dll" Condition="Exists('$(TargetDir)System.Runtime.CompilerServices.Unsafe.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.Numerics.Vectors.dll"
-                      Condition="Exists('$(TargetDir)System.Numerics.Vectors.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Numerics.Vectors.dll" Condition="Exists('$(TargetDir)System.Numerics.Vectors.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.Threading.Tasks.Extensions.dll"
-                      Condition="Exists('$(TargetDir)System.Threading.Tasks.Extensions.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Threading.Tasks.Extensions.dll" Condition="Exists('$(TargetDir)System.Threading.Tasks.Extensions.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.ValueTuple.dll"
-                      Condition="Exists('$(TargetDir)System.ValueTuple.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.ValueTuple.dll" Condition="Exists('$(TargetDir)System.ValueTuple.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.Diagnostics.DiagnosticSource.dll"
-                      Condition="Exists('$(TargetDir)System.Diagnostics.DiagnosticSource.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Diagnostics.DiagnosticSource.dll" Condition="Exists('$(TargetDir)System.Diagnostics.DiagnosticSource.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
       <!-- System.Text.Json：JSON 序列化/反序列化（i18n、MCP、Chat 等全项目依赖） -->
-      <VSIXSourceItem Include="$(TargetDir)System.Text.Json.dll"
-                      Condition="Exists('$(TargetDir)System.Text.Json.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.Text.Json.dll" Condition="Exists('$(TargetDir)System.Text.Json.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
-      <VSIXSourceItem Include="$(TargetDir)System.IO.Pipelines.dll"
-                      Condition="Exists('$(TargetDir)System.IO.Pipelines.dll')">
+      <VSIXSourceItem Include="$(TargetDir)System.IO.Pipelines.dll" Condition="Exists('$(TargetDir)System.IO.Pipelines.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
       <!-- Microsoft.Bcl.AsyncInterfaces：net472 的 IAsyncEnumerable<T> 桥接（System.Text.Json + DeepSeekApiService 依赖） -->
-      <VSIXSourceItem Include="$(TargetDir)Microsoft.Bcl.AsyncInterfaces.dll"
-                      Condition="Exists('$(TargetDir)Microsoft.Bcl.AsyncInterfaces.dll')">
+      <VSIXSourceItem Include="$(TargetDir)Microsoft.Bcl.AsyncInterfaces.dll" Condition="Exists('$(TargetDir)Microsoft.Bcl.AsyncInterfaces.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
       <!-- Microsoft.IO.Redist：System.IO.Pipelines 在 net472 上的桥接实现 -->
-      <VSIXSourceItem Include="$(TargetDir)Microsoft.IO.Redist.dll"
-                      Condition="Exists('$(TargetDir)Microsoft.IO.Redist.dll')">
+      <VSIXSourceItem Include="$(TargetDir)Microsoft.IO.Redist.dll" Condition="Exists('$(TargetDir)Microsoft.IO.Redist.dll')">
         <VSIXSubPath>.</VSIXSubPath>
       </VSIXSourceItem>
     </ItemGroup>

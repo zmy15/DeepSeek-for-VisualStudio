@@ -1,3 +1,4 @@
+using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using System.Text;
 
@@ -9,11 +10,11 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
 /// </summary>
 public class ExploreAgentTests
 {
-    private readonly DeepSeekApiService _apiService;
+    private readonly DeepSeekProvider _apiService;
 
     public ExploreAgentTests()
     {
-        _apiService = new DeepSeekApiService("test-api-key");
+        _apiService = new DeepSeekProvider("test-api-key");
     }
 
     #region Constructor
