@@ -717,6 +717,18 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
+    public void BuildInitialPage_ProcessSummary_FollowsThinkingWhileThinking()
+    {
+        // 折叠块收起时的摘要行要跟着「最新活动」滚动：只从过程时间线取最后一行的
+        // 旧实现在纯思考阶段恒为空，用户只能等工具行出现才看到滚动内容。
+        string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
+
+        html.Should().Contain("_updateProcessSummary");
+        html.Should().Contain("container._summarySource='think'");
+        html.Should().Contain("_lastThinkText");
+    }
+
+    [Fact]
     public void BuildStreamUpdateJson_ReasoningOnlyFrame_OmitsBodyAndReasoningSnapshots()
     {
         // 与 StreamFlushPolicy 的契约：纯思考帧只带 rd，不重发整段正文 c / 思考快照 r。

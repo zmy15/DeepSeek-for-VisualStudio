@@ -652,6 +652,33 @@ window._showCopyFeedback=function(msgIndex){
         return '';
     }
 
+    // 取时间线里最后一个思考片段的正文（片段可能尚未闭合，此时取到文本末尾）。
+    function _lastThinkText(text){
+        if(!text)return '';
+        var open=text.lastIndexOf(THINK_OPEN);
+        if(open<0)return '';
+        var body=String(text).substring(open+THINK_OPEN.length);
+        var end=body.indexOf(THINK_CLOSE);
+        return end<0?body:body.substring(0,end);
+    }
+
+    // 折叠块摘要行：显示「最新发生的活动」一行。
+    // 思考增量与工具行谁后到就显示谁——只从过程时间线取最后一行的旧实现
+    // 在纯思考阶段恒为空，折叠块收起时看不到任何滚动内容，只能等工具行出现。
+    function _updateProcessSummary(container){
+        if(!container)return;
+        var latestEl=container.querySelector(':scope > .turn-process > summary .turn-process-latest');
+        if(!latestEl)return;
+
+        var raw=container._rawStream||'';
+        var thinkLine=_lastNonEmptyLine(container._thinkLive||'')
+            ||_lastNonEmptyLine(_lastThinkText(raw));
+        var processLine=_lastNonEmptyLine(_stripThinkSegments(raw));
+        var line=container._summarySource==='think'&&thinkLine?thinkLine:processLine;
+        if(!line)line=thinkLine;
+        if(latestEl.textContent!==line)latestEl.textContent=line;
+    }
+
     // 更新（必要时创建）本轮「正在思考」的尾部折叠行：摘要行随 chunk 滚动显示最新一行，
     // 全文写进折叠体。折叠由 details 原生维护，展开与否完全由用户点击决定。
     // 思考一旦被并入时间线（c 里出现闭合片段），这一行会由 _renderProcessTimeline
@@ -951,13 +978,13 @@ window._showCopyFeedback=function(msgIndex){
                 }
             }
 
-            // 摘要行滚动显示折叠内最新一行内容：先剥离思考标记，避免标记本身被显示出来
-            if(container&&container._rawStream){
-                var latestEl=container.querySelector(':scope > .turn-process > summary .turn-process-latest');
-                if(latestEl){
-                    var latestLine=_lastNonEmptyLine(_stripThinkSegments(container._rawStream));
-                    if(latestEl.textContent!==latestLine)latestEl.textContent=latestLine;
-                }
+            // 摘要行滚动显示折叠内「最新发生的活动」：思考与工具行按到达顺序抢占。
+            // 只从 _rawStream（过程时间线）取最后一行的旧实现，在纯思考阶段永远是空，
+            // 于是折叠块收起时看不到任何滚动内容，只能等工具行出现。
+            if(container){
+                if(msg.r!==undefined||msg.rd!==undefined)container._summarySource='think';
+                if(msg.c!==undefined)container._summarySource='process';
+                _updateProcessSummary(container);
             }
 
             // 更新光标
