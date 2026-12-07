@@ -1166,7 +1166,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (string.IsNullOrWhiteSpace(timelineMarkdown)) return string.Empty;
 
-            string timeline = timelineMarkdown;
+            // 入口统一剥离零宽字符：不含思考标记的时间线会整段交给 Markdown 渲染，
+            // 段内判断拦不住它，必须在源头清理，否则零宽字符会混进输出形成空块。
+            string timeline = StripInvisibleChars(timelineMarkdown);
             var sb = new StringBuilder(timeline.Length + 128);
             int cursor = 0;
 
@@ -1176,13 +1178,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (openIdx < 0)
                 {
                     // 剩余部分没有思考片段，整段按 Markdown 收尾
-                    sb.Append(RenderMarkdownToHtml(timeline.Substring(cursor)));
+                    AppendRenderedHtml(sb, RenderMarkdownToHtml(timeline.Substring(cursor)));
                     break;
                 }
 
                 // 标记之前的普通内容照常渲染；标记本身不属于正文，必须切掉不能漏进输出
                 string plain = timeline.Substring(cursor, openIdx - cursor);
-                if (!string.IsNullOrWhiteSpace(plain)) sb.Append(RenderMarkdownToHtml(plain));
+                // 先剥离零宽字符再判空：否则不可见片段会被当成有内容，渲染成空块占位
+                if (!string.IsNullOrWhiteSpace(StripInvisibleChars(plain))) AppendRenderedHtml(sb, RenderMarkdownToHtml(plain));
 
                 int bodyStart = openIdx + ThinkSegmentOpen.Length;
                 int closeIdx = timeline.IndexOf(ThinkSegmentClose, bodyStart, StringComparison.Ordinal);
@@ -1190,12 +1193,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     // 结束标记缺失（流式中途截断）：余下内容整体当思考正文，
                     // 否则标记文本会原样显示在界面上
-                    sb.Append(RenderThinkLineHtml(timeline.Substring(bodyStart)));
+                    AppendRenderedHtml(sb, RenderThinkLineHtml(timeline.Substring(bodyStart)));
                     cursor = timeline.Length;
                     break;
                 }
 
-                sb.Append(RenderThinkLineHtml(timeline.Substring(bodyStart, closeIdx - bodyStart)));
+                AppendRenderedHtml(sb, RenderThinkLineHtml(timeline.Substring(bodyStart, closeIdx - bodyStart)));
                 cursor = closeIdx + ThinkSegmentClose.Length;
             }
 
@@ -1210,7 +1213,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <returns>折叠块 HTML；内容为空白时返回空字符串。</returns>
         private static string RenderThinkLineHtml(string? thinkContent)
         {
-            string text = (thinkContent ?? string.Empty).Trim();
+            string text = StripInvisibleChars(thinkContent).Trim();
             if (text.Length == 0) return string.Empty;
 
             // 不输出 open 属性即默认折叠；摘要行放最新一行，超长由 CSS 单行省略
@@ -1234,6 +1237,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (line.Length > 0) return line;
             }
             return string.Empty;
+        }
+
+        /// <summary>
+        /// 追加已渲染的 HTML 片段，跳过空串与纯空白结果。
+        /// </summary>
+        /// <param name="sb">目标缓冲区，不能为 null。</param>
+        /// <param name="html">已渲染的 HTML，可为 null。</param>
+        private static void AppendRenderedHtml(StringBuilder sb, string? html)
+        {
+            if (!string.IsNullOrWhiteSpace(html)) sb.Append(html);
+        }
+
+        /// <summary>
+        /// 剥离文本中的零宽与不可见格式字符。
+        /// <para>
+        /// <c>string.IsNullOrWhiteSpace</c> 不识别 U+200B / U+FEFF 这类 Cf 类字符，
+        /// 含它们的片段会被误判为「有内容」，最终渲染成无文字但占高度的空块。
+        /// </para>
+        /// </summary>
+        /// <param name="text">待清理的文本，可为 null。</param>
+        /// <returns>移除零宽字符后的文本；输入为 null 时返回空字符串。</returns>
+        private static string StripInvisibleChars(string? text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            return text
+                .Replace("\u200B", string.Empty)  // 零宽空格
+                .Replace("\u200C", string.Empty)  // 零宽非连接符
+                .Replace("\u200D", string.Empty)  // 零宽连接符
+                .Replace("\uFEFF", string.Empty); // BOM / 零宽非断行空格
         }
 
         /// <summary>

@@ -530,6 +530,44 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
+    public void RenderTimelineHtml_ZeroWidthOnlySegment_ProducesNoEmptyBlock()
+    {
+        // 回归：含零宽字符的片段曾被 IsNullOrWhiteSpace 判为「有内容」，
+        // 渲染成无文字但占高度的空块，视觉上是一条纯空白带。
+        string html = ChatHtmlService.RenderTimelineHtml(
+            "工具调用一\n\u200B\n工具调用二");
+
+        html.Should().Contain("工具调用一");
+        html.Should().Contain("工具调用二");
+        html.Should().NotContain("\u200B", "零宽字符不应进入输出");
+    }
+
+    [Fact]
+    public void RenderTimelineHtml_MultipleThinkSegments_AllRenderCollapsedDetails()
+    {
+        // 回归：多段思考必须各自渲染成独立的折叠块，不能只保留第一段。
+        string open = ChatHtmlService.ThinkSegmentOpen;
+        string close = ChatHtmlService.ThinkSegmentClose;
+        string html = ChatHtmlService.RenderTimelineHtml(
+            open + "第一段思考" + close + "\n工具调用\n"
+            + open + "第二段思考" + close + "\n工具调用二\n"
+            + open + "第三段思考" + close);
+
+        int count = 0;
+        int idx = 0;
+        while ((idx = html.IndexOf("<details class='think-line'", idx, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            idx++;
+        }
+
+        count.Should().Be(3, "三段思考应各自成为独立折叠块");
+        html.Should().Contain("第一段思考");
+        html.Should().Contain("第二段思考");
+        html.Should().Contain("第三段思考");
+    }
+
+    [Fact]
     public void AppendAssistantMessageHtml_ProcessBlock_RendersCollapsedDetails()
     {
         var message = new ChatMessage
