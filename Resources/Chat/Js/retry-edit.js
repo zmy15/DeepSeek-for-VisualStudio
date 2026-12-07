@@ -644,16 +644,6 @@ window._showCopyFeedback=function(msgIndex){
         return out;
     }
 
-    // 取最后一个思考片段的完整正文（流式期间片段可能尚未闭合，此时取到文本末尾）。
-    function _latestThinkBody(text){
-        if(!text)return '';
-        var last=text.lastIndexOf(THINK_OPEN);
-        if(last<0)return '';
-        var body=text.substring(last+THINK_OPEN.length);
-        var end=body.indexOf(THINK_CLOSE);
-        return end<0?body:body.substring(0,end);
-    }
-
     // 取文本最后一个非空行。
     function _lastNonEmptyLine(text){
         if(!text)return '';
@@ -662,35 +652,16 @@ window._showCopyFeedback=function(msgIndex){
         return '';
     }
 
-    // 更新（必要时创建）消息气泡内的思考块：摘要行滚动显示最新一行，全文写进折叠体。
-    // 折叠由 details 原生维护，流式期间不强制展开，展开与否完全由用户点击决定。
-    window.__updateThink=function(container,text){
+    // 更新（必要时创建）本轮「正在思考」的尾部折叠行：摘要行随 chunk 滚动显示最新一行，
+    // 全文写进折叠体。折叠由 details 原生维护，展开与否完全由用户点击决定。
+    // 思考一旦被并入时间线（c 里出现闭合片段），这一行会由 _renderProcessTimeline
+    // 就地替换成正式思考行，避免出现两份。
+    window.__updateThink=function(bodyEl,text){
         try{
-            if(!container||!text)return;
-            var list=container.querySelectorAll('.think-line');
-            var el=list.length?list[list.length-1]:null;
-            if(!el){
-                el=document.createElement('details');
-                el.className='think-line';
-                var summaryEl=document.createElement('summary');
-                var latestEl=document.createElement('span');
-                latestEl.className='think-latest';
-                summaryEl.appendChild(latestEl);
-                el.appendChild(summaryEl);
-                var fullEl=document.createElement('div');
-                fullEl.className='think-full';
-                el.appendChild(fullEl);
-                // 插到正文之前：思考发生在正文之前，顺序不能靠事后排序修正
-                container.insertBefore(el,container.firstChild);
-            }
-            var full=el.querySelector('.think-full');
-            if(full&&full.textContent!==text)full.textContent=text;
-            // 摘要行跟随最新一行滚动：仅在内容变化时赋值，避免高频流式下反复重排
-            var latest=el.querySelector('.think-latest');
-            if(latest){
-                var line=_lastNonEmptyLine(text);
-                if(latest.textContent!==line)latest.textContent=line;
-            }
+            if(!bodyEl||!text)return;
+            var el=bodyEl.querySelector(':scope > .think-line.think-live');
+            if(!el)_createThinkLine(bodyEl,text,true);
+            else _applyThinkContent(el,text);
         }catch(e){}
     };
 
@@ -735,19 +706,154 @@ window._showCopyFeedback=function(msgIndex){
         return div;
     }
 
-    // 确保过程折叠块内存在承载「过程行」的文本节点，返回该节点。
-    // 过程行（工具调用、中间文本）只随 c 字段下发，必须落在折叠块内部，
-    // 否则折叠块展开后只剩思考摘要，看不到实际执行过程。
-    function _ensureProcessText(bodyEl){
-        if(!bodyEl)return null;
-        var el=bodyEl.querySelector(':scope > .turn-process-text');
-        if(!el){
-            el=document.createElement('div');
-            el.className='turn-process-text';
-            el.style.whiteSpace='pre-line';  // 流式内容保留换行
-            bodyEl.appendChild(el);
+    // ── 过程区时间线渲染 ──
+    // c 承载「时间线 + 正文」，其中思考片段用 ⟦think⟧…⟦/think⟧ 包裹。
+    // 静态渲染（C# RenderTimelineHtml）本来就把思考片段就地渲染成 .think-line；
+    // 流式路径此前用 _stripThinkSegments 整段切掉，标记位只剩换行，于是过程区
+    // 中间出现与思考片段等量的空行、思考内容整段消失。这里改为同等结构就地落位：
+    // 过程行落 .turn-process-text，思考段落 .think-line，顺序与静态渲染一致。
+
+    // 追加一段过程行；紧跟在思考行后面的换行没有意义（行间已有 gap），顺手去掉。
+    function _appendProcessText(bodyEl,text){
+        if(!bodyEl||!text)return;
+        var last=bodyEl.lastElementChild;
+        var afterThink=!!(last&&last.classList&&last.classList.contains('think-line'));
+        if(afterThink)text=text.replace(/^\r?\n+/,'');
+        if(!text)return;
+        if(!afterThink&&last&&last.classList&&last.classList.contains('turn-process-text')){
+            last.textContent+=text;
+            return;
         }
+        var div=document.createElement('div');
+        div.className='turn-process-text';
+        div.style.whiteSpace='pre-line';  // 流式内容保留换行
+        div.textContent=text;
+        bodyEl.appendChild(div);
+    }
+
+    // 思考行之前的尾部换行会多渲染一行空白，落位前先清掉。
+    function _trimTextBeforeThink(bodyEl){
+        var last=bodyEl.lastElementChild;
+        if(!last||!last.classList||!last.classList.contains('turn-process-text'))return;
+        var trimmed=last.textContent.replace(/[\r\n]+$/,'');
+        if(trimmed===last.textContent)return;
+        if(trimmed)last.textContent=trimmed;
+        else last.remove();
+    }
+
+    // 写入思考正文：全文进折叠体，摘要行只保留最新一行（CSS 单行省略，表现为滚动一行）。
+    function _applyThinkContent(el,text){
+        if(!el)return;
+        var full=el.querySelector('.think-full');
+        if(full&&full.textContent!==text)full.textContent=text;
+        var latest=el.querySelector('.think-latest');
+        if(latest){
+            var line=_lastNonEmptyLine(text);
+            if(latest.textContent!==line)latest.textContent=line;
+        }
+    }
+
+    // 创建一个思考折叠行。isLive 标记「尚未并入时间线」的尾部行。
+    function _createThinkLine(bodyEl,text,isLive){
+        _trimTextBeforeThink(bodyEl);
+        var el=document.createElement('details');
+        el.className='think-line'+(isLive?' think-live':'');
+        var summary=document.createElement('summary');
+        var latest=document.createElement('span');
+        latest.className='think-latest';
+        summary.appendChild(latest);
+        el.appendChild(summary);
+        var full=document.createElement('div');
+        full.className='think-full';
+        el.appendChild(full);
+        bodyEl.appendChild(el);
+        _applyThinkContent(el,text);
         return el;
+    }
+
+    // 思考片段闭合后，临时行必须让位给就地渲染的正式行。
+    function _removeLiveThink(bodyEl){
+        var live=bodyEl.querySelector(':scope > .think-line.think-live');
+        if(live)live.remove();
+    }
+
+    // 解析 timeline 的尾部增量，返回已消费的字符数。
+    // 未闭合的思考片段整段留给下一帧，避免半截内容被重复追加。
+    function _appendProcessTail(container,bodyEl,tail){
+        var pos=0;
+        while(pos<tail.length){
+            var open=tail.indexOf(THINK_OPEN,pos);
+            if(open<0){
+                _appendProcessText(bodyEl,tail.substring(pos));
+                pos=tail.length;
+                break;
+            }
+            _appendProcessText(bodyEl,tail.substring(pos,open));
+            var bodyStart=open+THINK_OPEN.length;
+            var close=tail.indexOf(THINK_CLOSE,bodyStart);
+            if(close<0)return open;
+            _removeLiveThink(bodyEl);
+            _createThinkLine(bodyEl,tail.substring(bodyStart,close),false);
+            container._thinkLive='';
+            pos=close+THINK_CLOSE.length;
+        }
+        return pos;
+    }
+
+    // 增量渲染过程区：c 在工具轮内只追加，按「已消费前缀」续写；
+    // 前缀不匹配（整段替换、正文被并入时间线）时退回整块重建。
+    function _renderProcessTimeline(container,raw){
+        if(!container)return;
+        raw=String(raw);
+        var bodyEl=_ensureTurnProcess(container);
+        if(!bodyEl)return;
+
+        var consumed=container._procConsumed||'';
+        if(consumed.length>raw.length||raw.substring(0,consumed.length)!==consumed){
+            _rebuildProcessTimeline(container,bodyEl,raw);
+            return;
+        }
+        if(raw.length===consumed.length)return;
+        var tail=raw.substring(consumed.length);
+        var used=_appendProcessTail(container,bodyEl,tail);
+        container._procConsumed=consumed+tail.substring(0,used);
+    }
+
+    // 整块重建过程区（整段替换 / 首次渲染）。折叠态按「第几个思考行」迁移，
+    // 避免工具边界重建把用户展开的思考行全部收起。
+    function _rebuildProcessTimeline(container,bodyEl,raw){
+        var openFlags=[];
+        var oldRows=bodyEl.querySelectorAll(':scope > .think-line');
+        for(var i=0;i<oldRows.length;i++)openFlags.push(!!oldRows[i].open);
+
+        while(bodyEl.firstChild)bodyEl.removeChild(bodyEl.firstChild);
+
+        var pos=0,thinkIndex=0,hasThink=false,liveStart=-1;
+        while(pos<raw.length){
+            var open=raw.indexOf(THINK_OPEN,pos);
+            if(open<0){
+                _appendProcessText(bodyEl,raw.substring(pos));
+                break;
+            }
+            _appendProcessText(bodyEl,raw.substring(pos,open));
+            var bodyStart=open+THINK_OPEN.length;
+            var close=raw.indexOf(THINK_CLOSE,bodyStart);
+            if(close<0){
+                _createThinkLine(bodyEl,raw.substring(bodyStart),true);
+                hasThink=true;
+                liveStart=open;
+                break;
+            }
+            var row=_createThinkLine(bodyEl,raw.substring(bodyStart,close),false);
+            if(openFlags[thinkIndex])row.open=true;
+            thinkIndex++;
+            hasThink=true;
+            pos=close+THINK_CLOSE.length;
+        }
+
+        // 未闭合的思考片段不进入已消费前缀：等它闭合后再由增量路径合成正式行
+        container._procConsumed=liveStart>=0?raw.substring(0,liveStart):raw;
+        if(hasThink&&liveStart<0)container._thinkLive='';
     }
 
     // 启动过程折叠块的计时：摘要行每秒刷新一次耗时。
@@ -807,15 +913,11 @@ window._showCopyFeedback=function(msgIndex){
                     // 正文挂在折叠块之外：折叠块只装过程内容，答复直接显示在气泡里。
                     finalBody.appendChild(textNode);
                 }
-                // 过程行落在折叠块内部：c 承载「时间线 + 正文」，
-                // 剥离思考标记后剩下的就是工具调用与中间文本。
-                // 与答复区分开渲染，避免二者互相挤掉对方的内容。
+                // 过程区落在折叠块内部：c 承载「时间线 + 正文」。
+                // 思考片段不再整段剥离（那样标记位只剩空行，思考内容整段看不到），
+                // 而是按原文顺序就地渲染成 .think-line，与静态渲染结构一致。
                 if(msg.c!==undefined){
-                    var processText=_ensureProcessText(_ensureTurnProcess(container));
-                    if(processText){
-                        var procShown=_stripThinkSegments(msg.c);
-                        if(processText.textContent!==procShown)processText.textContent=procShown;
-                    }
+                    _renderProcessTimeline(container,msg.c);
                 }
 
                 if(msg.fc!==undefined){
@@ -830,13 +932,19 @@ window._showCopyFeedback=function(msgIndex){
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 
-            // 更新思考块：Agent 模式的思考随 timeline 的 c 字段下发（带 ⟦think⟧ 标记），
-            // 帧里可能没有 r/rd，因此必须从累积的原始流文本中提取，否则流式期间永远不显示。
+            // 思考增量：rd 是纯增量帧，r 是全量快照。累积成尾部「正在思考」行，
+            // 摘要行随每个 chunk 滚动一行；思考被并入时间线后由 _renderProcessTimeline
+            // 收编成正式行（位置也随之落到真实发生处）。
             if(container){
-                var thinkBody=_ensureTurnProcess(container);
-                var thinkText=msg.r!==undefined?msg.r:'';
-                if(!thinkText)thinkText=_latestThinkBody(container._rawStream||'');
-                if(thinkText&&thinkBody)window.__updateThink(thinkBody,thinkText);
+                if(msg.r!==undefined)container._thinkLive=msg.r;
+                else if(msg.rd!==undefined)container._thinkLive=(container._thinkLive||'')+msg.rd;
+                // c 里已经带思考片段时，时间线会就地渲染它们；再叠加尾部行会显示两份。
+                if(msg.c!==undefined&&msg.c.indexOf(THINK_OPEN)>=0){
+                    container._thinkLive='';
+                }else{
+                    var thinkText=container._thinkLive||'';
+                    if(thinkText)window.__updateThink(_ensureTurnProcess(container),thinkText);
+                }
             }
 
             // 摘要行滚动显示折叠内最新一行内容：先剥离思考标记，避免标记本身被显示出来

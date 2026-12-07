@@ -469,8 +469,11 @@ public class ChatHtmlServiceTests
             // 双通道渲染的关键函数：过程行与答复分别落到折叠块内、外，
             // 任一缺失都会导致二者互斥丢内容
             "_ensureTurnProcess",
-            "_ensureProcessText",
             "_ensureFinalBody",
+            // 过程区时间线：思考片段必须就地渲染成滚动一行，而不是整段剥离留下空行
+            "_renderProcessTimeline",
+            "_rebuildProcessTimeline",
+            "_appendProcessText",
         })
         {
             js.Should().Contain(marker, $"外移后的脚本应包含 {marker}");
@@ -692,6 +695,24 @@ public class ChatHtmlServiceTests
         html.Should().Contain("if(textNode.data!==shown)");
         // 流式期间使用 auto 滚动：高频 smooth 会互相打断并在合成器里堆积动画。
         html.Should().Contain("window.__scrollToBottom('auto');");
+    }
+
+    [Fact]
+    public void BuildInitialPage_StreamFlush_RendersThinkSegmentsInPlace()
+    {
+        // 回归：过程区曾把 timeline 里的 ⟦think⟧ 片段整段剥离，标记位只剩换行，
+        // 于是过程区中间出现与思考片段等量的空行、思考内容整段看不到。
+        // 现在必须就地渲染成 .think-line（与静态渲染同构），并由消息容器记录已消费前缀。
+        string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
+
+        html.Should().Contain("_renderProcessTimeline(container,msg.c)");
+        html.Should().NotContain("processText.textContent=procShown");
+        // 思考增量帧（rd）此前被前端整体丢弃：纯思考阶段思考行不会滚动
+        html.Should().Contain("container._thinkLive=(container._thinkLive||'')+msg.rd");
+        // 尾部「正在思考」行与已并入时间线的正式行需要可区分的标记
+        html.Should().Contain("think-live");
+        // 已消费前缀用于增量续写，前缀不匹配时退回整块重建
+        html.Should().Contain("container._procConsumed");
     }
 
     [Fact]
