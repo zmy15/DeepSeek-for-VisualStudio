@@ -630,14 +630,14 @@ window._showCopyFeedback=function(msgIndex){
         return out;
     }
 
-    // 取最后一个思考片段的最新非空行，供流式仅有增量帧时回退显示。
-    function _latestThinkLine(text){
+    // 取最后一个思考片段的完整正文（流式期间片段可能尚未闭合，此时取到文本末尾）。
+    function _latestThinkBody(text){
         if(!text)return '';
         var last=text.lastIndexOf(THINK_OPEN);
         if(last<0)return '';
-        var end=text.indexOf(THINK_CLOSE,last+THINK_OPEN.length);
-        var body=end<0?text.substring(last+THINK_OPEN.length):text.substring(last+THINK_OPEN.length,end);
-        return _lastNonEmptyLine(body);
+        var body=text.substring(last+THINK_OPEN.length);
+        var end=body.indexOf(THINK_CLOSE);
+        return end<0?body:body.substring(0,end);
     }
 
     // 取文本最后一个非空行。
@@ -692,6 +692,12 @@ window._showCopyFeedback=function(msgIndex){
             var container=document.getElementById('msg-body-'+msg.i);
             var cursor=document.getElementById('cursor-'+msg.i);
 
+            // 累积未经剥离的原始流文本：思考片段就藏在这里，正文剥离后无法反推。
+            if(container&&(msg.c!==undefined||msg.cd!==undefined)){
+                if(msg.c!==undefined)container._rawStream=msg.c;
+                else container._rawStream=(container._rawStream||'')+msg.cd;
+            }
+
             // 更新正文内容
             if(container&&(msg.c!==undefined||msg.cd!==undefined)){
                 // 防护：若 streamEnd 已将 _textNode 显式置为 null，说明已渲染完成，
@@ -701,7 +707,11 @@ window._showCopyFeedback=function(msgIndex){
                 if(!textNode){
                     textNode=document.createTextNode('');
                     container._textNode=textNode;
+                    // 只移除残留子节点，保留已插入的 think-line：
+                    // 直接 textContent='' 会把刚出现的思考块一起抹掉，导致流式期间思考闪没。
+                    var keepThink=container.querySelector('.think-line');
                     container.textContent='';
+                    if(keepThink)container.appendChild(keepThink);
                     container.appendChild(textNode);
                     container.style.whiteSpace='pre-line';  // 流式内容保留换行
                 }
@@ -714,11 +724,11 @@ window._showCopyFeedback=function(msgIndex){
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 
-            // 更新思考块正文：思考平铺常显，优先写入累积的思考全文；
-            // 仅有增量帧（没有 r）时回退到时间线里最后一个思考片段，避免整块空白。
-            if(container&&(msg.r!==undefined||msg.rd!==undefined)){
+            // 更新思考块：Agent 模式的思考随 timeline 的 c 字段下发（带 ⟦think⟧ 标记），
+            // 帧里可能没有 r/rd，因此必须从累积的原始流文本中提取，否则流式期间永远不显示。
+            if(container){
                 var thinkText=msg.r!==undefined?msg.r:'';
-                if(!thinkText)thinkText=_latestThinkLine(msg.c!==undefined?msg.c:'');
+                if(!thinkText)thinkText=_latestThinkBody(container._rawStream||'');
                 if(thinkText)window.__updateThink(container,thinkText);
             }
 
