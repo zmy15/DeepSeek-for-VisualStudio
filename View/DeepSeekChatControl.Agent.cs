@@ -727,6 +727,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Clear();
                     _streamingContent.Clear();
                     _streamingReasoning.Clear();
+                    _pendingContentDelta.Clear();
+                    _pendingReasoningDelta.Clear();
                     _reasoningFlushedLength = 0;
                     _agentTurnToolCallCount = 0;
                 }
@@ -789,6 +791,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 _agentTimelineContent.Clear();
                 _streamingContent.Clear();
+                _pendingContentDelta.Clear();
+                _pendingReasoningDelta.Clear();
                 _agentTurnToolCallCount = 0;
 
                 // ── 检查是否已有 retry fork 占位，有则复用，避免产生多余气泡 ──
@@ -859,8 +863,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     (long)(System.Diagnostics.Stopwatch.Frequency * 0.030);
                 long lastContentFlushTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                 long lastThinkingFlushTicks = System.Diagnostics.Stopwatch.GetTimestamp();
-                var streamingReasoningDeltaSb = new StringBuilder();
-                var streamingContentDeltaSb = new StringBuilder();
+                // 节流缓冲用字段而非局部变量：工具调用把正文并入时间线时，
+                // 必须在同一把锁里丢弃这段尚未推送的尾巴（见 FlushStreamingContentToTimeline）。
+                lock (_lock)
+                {
+                    _pendingReasoningDelta.Clear();
+                    _pendingContentDelta.Clear();
+                }
 
                 context.OnThinkingChunk = (chunk) =>
                 {
@@ -873,13 +882,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     {
                         messageIndex = streamingTarget.MessageIndex;
                         _streamingReasoning.Append(chunk);
-                        streamingReasoningDeltaSb.Append(chunk);
+                        _pendingReasoningDelta.Append(chunk);
                         long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                         syncDue = nowTicks - lastThinkingFlushTicks >= reasoningFlushIntervalTicks;
                         if (!syncDue) return;
                         lastThinkingFlushTicks = nowTicks;
-                        delta = streamingReasoningDeltaSb.ToString();
-                        streamingReasoningDeltaSb.Clear();
+                        delta = _pendingReasoningDelta.ToString();
+                        _pendingReasoningDelta.Clear();
                     }
                     _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
                     {
@@ -909,15 +918,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         messageIndex = streamingTarget.MessageIndex;
                         if (messageIndex < 0 || messageIndex >= _messages.Count) return;
                         _streamingContent.Append(chunk);
-                        streamingContentDeltaSb.Append(chunk);
+                        _pendingContentDelta.Append(chunk);
 
                         long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                         syncDue = nowTicks - lastContentFlushTicks >= StreamFlushSyncIntervalTicks;
                         if (!syncDue) return;
 
                         lastContentFlushTicks = nowTicks;
-                        contentDelta = streamingContentDeltaSb.ToString();
-                        streamingContentDeltaSb.Clear();
+                        contentDelta = _pendingContentDelta.ToString();
+                        _pendingContentDelta.Clear();
                     }
                     _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
                     {
@@ -2213,6 +2222,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _agentTimelineContent.Clear();
                 _streamingContent.Clear();
                 _streamingReasoning.Clear();
+                _pendingContentDelta.Clear();
+                _pendingReasoningDelta.Clear();
                 _reasoningFlushedLength = 0;
                 _agentTurnToolCallCount = 0;
             }
@@ -2578,7 +2589,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 过程与答复分通道下发：时间线只进折叠块，答复只进折叠块外的答复区。
                 // 二者合并（旧 displayContent）会让工具调用行随答复一起流出折叠块。
                 timelineContent = msg.TimelineContent;
-                finalContent = msg.Content;
+                // 占位文案（「Agent 正在分析任务…」）语义是「还没有答复」，
+                // 当作 fc 下发会把占位词粘在答复区开头，与后续正文拼成断裂的句子。
+                finalContent = IsAgentStatusPlaceholder(msg.Content)
+                    ? string.Empty
+                    : msg.Content;
             }
 
             QueueAgentDisplayUpdate(msgIndex, timelineContent, finalContent);
@@ -2598,6 +2613,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 string segment = _streamingContent.ToString().Trim();
                 _streamingContent.Clear();
+                // 尚未推送的节流尾巴必须一起丢弃：这些字符已经随本次并入进了时间线，
+                // 若继续留在缓冲里，下一个窗口会把它们当成答复增量推到折叠块之外，
+                // 形成「答复区开头冒出半截过程文本」的错觉。
+                _pendingContentDelta.Clear();
 
                 var msg = _messages[index];
                 msg.Content = string.Empty;
@@ -2643,6 +2662,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string segment = all.Substring(_reasoningFlushedLength).Trim();
                 // 游标按原文长度推进：Trim 只会去掉首尾空白，不能因此重发未变化的内容
                 _reasoningFlushedLength = all.Length;
+                // 已并入时间线的思考不能再以增量重发，否则思考行会出现重复片段
+                _pendingReasoningDelta.Clear();
                 if (segment.Length == 0)
                     return;
 

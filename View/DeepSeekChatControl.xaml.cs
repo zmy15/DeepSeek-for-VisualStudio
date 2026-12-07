@@ -683,6 +683,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private readonly StringBuilder _streamingReasoning = new();
 
         /// <summary>
+        /// 流式增量节流缓冲：正文 60ms / 思考 30ms 窗口内先攒在这里，窗口到期再批量推送。
+        /// <para>
+        /// 必须与 <see cref="_streamingContent"/> 分开管理，并在「正文并入时间线」时一起丢弃：
+        /// 工具调用到达时正文已搬进折叠块，这里若还留着未推送的尾巴，那几个字符会在
+        /// 答复区重置之后重新落回来，表现为答复区开头冒出半截过程文本（如「落地。」），
+        /// 与后续答复拼成看似断裂的句子。
+        /// </para>
+        /// </summary>
+        private readonly StringBuilder _pendingContentDelta = new();
+        private readonly StringBuilder _pendingReasoningDelta = new();
+
+        /// <summary>
         /// 已并入执行时间线的思考内容字符数（按 <see cref="_streamingReasoning"/> 计）。
         /// 思考片段要按发生时刻插进时间线，又不能清空原文（它还要作为
         /// <c>ChatMessage.ReasoningContent</c> 持久化并回传到磁盘），故用游标只追加增量。
