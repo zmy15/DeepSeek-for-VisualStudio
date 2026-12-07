@@ -544,6 +544,8 @@ public class WebViewReloadRecoveryTests
                 false,
                 "reasoning-delta",
                 "content-delta",
+                // 反射 Invoke 不会应用可选参数默认值，必须与 BatchStreamingUpdate 的形参个数严格一致
+                "final-content",
             });
 
             var states = (System.Collections.IDictionary)GetField<object>(
