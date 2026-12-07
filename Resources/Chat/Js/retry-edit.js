@@ -648,16 +648,21 @@ window._showCopyFeedback=function(msgIndex){
         return '';
     }
 
-    // 更新（必要时创建）消息气泡内的思考块正文。
-    // 思考平铺常显，流式期间把累积的思考全文直接写入 .think-full。
+    // 更新（必要时创建）消息气泡内的思考块：摘要行滚动显示最新一行，全文写进折叠体。
+    // 折叠由 details 原生维护，流式期间不强制展开，展开与否完全由用户点击决定。
     window.__updateThink=function(container,text){
         try{
             if(!container||!text)return;
             var list=container.querySelectorAll('.think-line');
             var el=list.length?list[list.length-1]:null;
             if(!el){
-                el=document.createElement('div');
+                el=document.createElement('details');
                 el.className='think-line';
+                var summaryEl=document.createElement('summary');
+                var latestEl=document.createElement('span');
+                latestEl.className='think-latest';
+                summaryEl.appendChild(latestEl);
+                el.appendChild(summaryEl);
                 var fullEl=document.createElement('div');
                 fullEl.className='think-full';
                 el.appendChild(fullEl);
@@ -666,6 +671,12 @@ window._showCopyFeedback=function(msgIndex){
             }
             var full=el.querySelector('.think-full');
             if(full&&full.textContent!==text)full.textContent=text;
+            // 摘要行跟随最新一行滚动：仅在内容变化时赋值，避免高频流式下反复重排
+            var latest=el.querySelector('.think-latest');
+            if(latest){
+                var line=_lastNonEmptyLine(text);
+                if(latest.textContent!==line)latest.textContent=line;
+            }
         }catch(e){}
     };
 
@@ -697,7 +708,7 @@ window._showCopyFeedback=function(msgIndex){
                 if(msg.c!==undefined){
                     // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
                     // C# 侧已按「仅正文变化才带 c」裁剪，这里再兜一层幂等保护。
-                    // 思考片段标记不参与正文展示：已由平铺的 think-line 块承载。
+                    // 思考片段标记不参与正文展示：已由折叠的 think-line 块承载。
                     var shown=_stripThinkSegments(msg.c);
                     if(textNode.data!==shown)textNode.textContent=shown;
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);

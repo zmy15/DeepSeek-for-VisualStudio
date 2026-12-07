@@ -1200,19 +1200,37 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建单条思考片段的 HTML：思考正文平铺常显，不再使用 details/summary 折叠。
+        /// 构建单条思考片段的 HTML：折叠态由 details 原生维护，摘要行只显示最新一行内容，
+        /// 不输出「思考」等任何标签文字，不用框线，仅靠灰色斜体与正文区分。
         /// </summary>
         /// <param name="thinkContent">思考片段正文，可为多行。</param>
-        /// <returns>思考块 HTML；内容为空白时返回空字符串。</returns>
+        /// <returns>折叠块 HTML；内容为空白时返回空字符串。</returns>
         private static string RenderThinkLineHtml(string? thinkContent)
         {
             string text = (thinkContent ?? string.Empty).Trim();
             if (text.Length == 0) return string.Empty;
 
-            // 正文放在 .think-full 内，换行由 CSS 的 white-space:pre-wrap 保留
-            return "<div class='think-line'>" +
+            // 不输出 open 属性即默认折叠；摘要行放最新一行，超长由 CSS 单行省略
+            return "<details class='think-line'>" +
+                   "<summary><span class='think-latest'>" + EscapeHtml(GetLatestNonEmptyLine(text)) + "</span></summary>" +
                    "<div class='think-full'>" + RenderReasoningContentHtml(text) + "</div>" +
-                   "</div>";
+                   "</details>";
+        }
+
+        /// <summary>
+        /// 取出文本中最后一个非空行，供折叠态摘要行显示「最新思考内容」。
+        /// </summary>
+        /// <param name="text">思考正文。</param>
+        /// <returns>最后一个非空行（已去除首尾空白）；全为空白行时返回空字符串。</returns>
+        private static string GetLatestNonEmptyLine(string text)
+        {
+            string[] lines = text.Split('\n');
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length > 0) return line;
+            }
+            return string.Empty;
         }
 
         /// <summary>

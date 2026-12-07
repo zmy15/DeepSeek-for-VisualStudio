@@ -152,18 +152,18 @@ public class ChatHtmlServiceTests
         var result = ChatHtmlService.RenderMarkdownToHtml("<think>reason here</think>answer here");
 
         // 独立思考面板已移除：<think> 兼容路径统一渲染为平铺常显的 think-line
-        result.Should().Contain("think-line");
+        result.Should().Contain("<details class='think-line'");
         result.Should().Contain("think-full");
         result.Should().NotContain("reasoning-panel");
-        result.Should().NotContain("think-latest", "思考块已改为平铺常显，不再有摘要行");
+        result.Should().Contain("think-latest", "折叠摘要行应显示最新一行内容");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
     }
 
     [Fact]
-    public void RenderTimelineHtml_ThinkSegment_RendersFlatBlock()
+    public void RenderTimelineHtml_ThinkSegment_RendersCollapsedBlock()
     {
-        // 时间线里的思考片段必须转成平铺常显的块，且不能把标记文本漏到界面上
+        // 时间线里的思考片段必须转成可折叠的块，且不能把标记文本漏到界面上
         string timeline =
             "**工具调用**：read_file\n"
             + ChatHtmlService.ThinkSegmentOpen + "第一行思考\n第二行思考" + ChatHtmlService.ThinkSegmentClose
@@ -171,12 +171,16 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.RenderTimelineHtml(timeline);
 
-        int start = html.IndexOf("<div class='think-line'", StringComparison.Ordinal);
-        start.Should().BeGreaterThanOrEqualTo(0, "思考块应为平铺容器");
+        int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
+        start.Should().BeGreaterThanOrEqualTo(0, "思考块应为可折叠容器");
 
-        // 平铺常显：不得再出现折叠容器与摘要行
-        html.Should().NotContain("<details", "思考块已改为平铺，不再折叠");
-        html.Should().NotContain("think-latest", "平铺后不再有摘要行");
+        // 摘要行显示最新一行内容，但不输出「思考」等标签文字
+        html.Should().Contain("think-latest", "折叠摘要行应显示最新一行");
+        html.Should().NotContain("思考过程", "摘要行不得输出标签文案");
+
+        // 默认折叠：details 起始标签不输出 open 属性
+        int tagEnd = html.IndexOf('>', start);
+        html.Substring(start, tagEnd - start + 1).Should().NotContain("open", "思考块默认收起");
 
         // 思考正文完整呈现（不再只留最后一行）
         html.Should().Contain("第一行思考");
