@@ -151,18 +151,19 @@ public class ChatHtmlServiceTests
     {
         var result = ChatHtmlService.RenderMarkdownToHtml("<think>reason here</think>answer here");
 
-        // 独立思考面板已移除：<think> 兼容路径统一渲染为默认折叠的单行 think-line
+        // 独立思考面板已移除：<think> 兼容路径统一渲染为平铺常显的 think-line
         result.Should().Contain("think-line");
-        result.Should().Contain("think-latest");
+        result.Should().Contain("think-full");
         result.Should().NotContain("reasoning-panel");
+        result.Should().NotContain("think-latest", "思考块已改为平铺常显，不再有摘要行");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
     }
 
     [Fact]
-    public void RenderTimelineHtml_ThinkSegment_RendersCollapsedSingleLine()
+    public void RenderTimelineHtml_ThinkSegment_RendersFlatBlock()
     {
-        // 时间线里的思考片段必须转成默认折叠的单行块，且不能把标记文本漏到界面上
+        // 时间线里的思考片段必须转成平铺常显的块，且不能把标记文本漏到界面上
         string timeline =
             "**工具调用**：read_file\n"
             + ChatHtmlService.ThinkSegmentOpen + "第一行思考\n第二行思考" + ChatHtmlService.ThinkSegmentClose
@@ -170,15 +171,15 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.RenderTimelineHtml(timeline);
 
-        int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
-        start.Should().BeGreaterThanOrEqualTo(0);
+        int start = html.IndexOf("<div class='think-line'", StringComparison.Ordinal);
+        start.Should().BeGreaterThanOrEqualTo(0, "思考块应为平铺容器");
 
-        // 默认折叠：开标签内不得出现 open
-        int tagEnd = html.IndexOf(">", start, StringComparison.Ordinal);
-        string openTag = html.Substring(start, tagEnd - start + 1);
-        openTag.Should().NotContain("open", "思考块默认应为收起态");
+        // 平铺常显：不得再出现折叠容器与摘要行
+        html.Should().NotContain("<details", "思考块已改为平铺，不再折叠");
+        html.Should().NotContain("think-latest", "平铺后不再有摘要行");
 
-        // 摘要行取最后一个非空行
+        // 思考正文完整呈现（不再只留最后一行）
+        html.Should().Contain("第一行思考");
         html.Should().Contain("第二行思考");
 
         // 顺序保持：思考之前的工具调用在块前，之后的在块后
@@ -630,7 +631,7 @@ public class ChatHtmlServiceTests
         string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
 
         // 内容未变化时不重写 textNode：避免整块文本重排版（C# 侧已按 dirty 裁剪，JS 再兜一层）。
-        // 比较对象是剥离思考标记后的正文（思考已由 think-line 呈现）
+        // 比较对象是剥离思考标记后的正文（思考已由平铺的 think-line 块承载）
         html.Should().Contain("if(textNode.data!==shown)");
         // 流式期间使用 auto 滚动：高频 smooth 会互相打断并在合成器里堆积动画。
         html.Should().Contain("window.__scrollToBottom('auto');");

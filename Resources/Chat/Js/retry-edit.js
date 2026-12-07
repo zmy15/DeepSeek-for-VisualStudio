@@ -630,7 +630,7 @@ window._showCopyFeedback=function(msgIndex){
         return out;
     }
 
-    // 取最后一个思考片段的最新非空行，供折叠态摘要行单行滚动。
+    // 取最后一个思考片段的最新非空行，供流式仅有增量帧时回退显示。
     function _latestThinkLine(text){
         if(!text)return '';
         var last=text.lastIndexOf(THINK_OPEN);
@@ -648,33 +648,24 @@ window._showCopyFeedback=function(msgIndex){
         return '';
     }
 
-    // 更新（必要时创建）消息气泡内最后一个 think-line 的摘要行文本。
-    // 只改摘要不碰 .think-full，因此折叠态不会因滚动而被迫展开。
-    window.__updateThinkLatest=function(container,text){
+    // 更新（必要时创建）消息气泡内的思考块正文。
+    // 思考平铺常显，流式期间把累积的思考全文直接写入 .think-full。
+    window.__updateThink=function(container,text){
         try{
             if(!container||!text)return;
             var list=container.querySelectorAll('.think-line');
             var el=list.length?list[list.length-1]:null;
             if(!el){
-                el=document.createElement('details');
+                el=document.createElement('div');
                 el.className='think-line';
-                var summary=document.createElement('summary');
-                var label=document.createElement('span');
-                label.className='think-label';
-                label.textContent=window.__thinkLabel||'';
-                var latest=document.createElement('span');
-                latest.className='think-latest';
-                summary.appendChild(label);
-                summary.appendChild(latest);
-                var full=document.createElement('div');
-                full.className='think-full';
-                el.appendChild(summary);
-                el.appendChild(full);
+                var fullEl=document.createElement('div');
+                fullEl.className='think-full';
+                el.appendChild(fullEl);
                 // 插到正文之前：思考发生在正文之前，顺序不能靠事后排序修正
                 container.insertBefore(el,container.firstChild);
             }
-            var span=el.querySelector('.think-latest');
-            if(span&&span.textContent!==text)span.textContent=text;
+            var full=el.querySelector('.think-full');
+            if(full&&full.textContent!==text)full.textContent=text;
         }catch(e){}
     };
 
@@ -706,19 +697,18 @@ window._showCopyFeedback=function(msgIndex){
                 if(msg.c!==undefined){
                     // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
                     // C# 侧已按「仅正文变化才带 c」裁剪，这里再兜一层幂等保护。
-                    // 思考片段标记不参与正文展示：已由 think-line 折叠块单行呈现。
+                    // 思考片段标记不参与正文展示：已由平铺的 think-line 块承载。
                     var shown=_stripThinkSegments(msg.c);
                     if(textNode.data!==shown)textNode.textContent=shown;
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 
-            // 更新思考单行：思考已作为时间线片段存在，这里只把最后一个 think-line 的摘要行
-            // 换成最新一行，历史思考块依次留在上面，形成上下滚动的思考流。
+            // 更新思考块正文：思考平铺常显，优先写入累积的思考全文；
+            // 仅有增量帧（没有 r）时回退到时间线里最后一个思考片段，避免整块空白。
             if(container&&(msg.r!==undefined||msg.rd!==undefined)){
-                var thinkLatest=_latestThinkLine(msg.c!==undefined?msg.c:'');
-                // 首帧时间线还没有带标记的正文，用累计思考原文的最后一行兼容
-                if(!thinkLatest)thinkLatest=_lastNonEmptyLine(msg.r);
-                if(thinkLatest)window.__updateThinkLatest(container,thinkLatest);
+                var thinkText=msg.r!==undefined?msg.r:'';
+                if(!thinkText)thinkText=_latestThinkLine(msg.c!==undefined?msg.c:'');
+                if(thinkText)window.__updateThink(container,thinkText);
             }
 
             // 更新光标
