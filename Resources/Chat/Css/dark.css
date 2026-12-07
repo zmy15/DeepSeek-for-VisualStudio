@@ -48,9 +48,6 @@ ul,ol{padding-left:22px;margin:6px 0}li{margin:2px 0}blockquote{border-left:3px 
 .think-line .think-latest{flex:1 1 auto;min-width:0;font-weight:400;color:#8a8ab4;font-style:italic;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .think-line .think-full{padding:8px 12px;color:#8a8ab4;font-size:12px;font-style:italic;line-height:1.5;white-space:pre-wrap;max-height:300px;overflow-y:auto}
 .turn-process{margin:8px 0;border:1px solid #3a4a5a;border-radius:8px;background:#20242c;overflow:hidden}
-.turn-process summary{cursor:pointer;padding:6px 12px;color:#8fa8c0;font-size:11px;font-weight:600;background:#252b36;user-select:none;list-style:none}
-.turn-process summary::-webkit-details-marker{display:none}
-.turn-process summary:hover{background:#2c3340;color:#a8c4dc}
 .turn-process .turn-process-body{padding:8px 12px;color:#a8b4c0;font-size:12px;line-height:1.55;max-height:340px;overflow-y:auto}
 .agent-plan{margin:4px 0}
 .agent-step-node{display:flex;gap:6px;margin:3px 0}.agent-step-bullet-wrap{display:flex;flex-direction:column;align-items:center;width:16px;flex-shrink:0}

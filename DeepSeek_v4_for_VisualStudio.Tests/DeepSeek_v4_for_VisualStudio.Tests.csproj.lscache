@@ -206,7 +206,6 @@ Unit/
   ToolClassifierTests.cs
   ToolResultCompactorTests.cs
   ToolResultPrefixContractTests.cs
-  TurnProcessReceiptWaiterTests.cs
   VerificationLoopDeciderTests.cs
   VisionImageFetchTests.cs
   VolatileSnapshotPersistenceTests.cs

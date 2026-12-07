@@ -356,7 +356,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string displayContent = BuildAssistantDisplayContent(timelineContent, fullContent);
 
             // ── 过程内容与最终总结分开渲染：与静态渲染路径（AppendAssistantMessageHtml）保持一致，
-            //    否则流式结束的 innerHTML 覆盖会丢掉折叠块结构，导致过程无法收起 ──
+            //    否则流式结束的 innerHTML 覆盖会丢掉过程容器结构 ──
             string bodyHtml;
             string processTimeline = (timelineContent ?? string.Empty).Trim();
             if (isProcessMessage && processTimeline.Length > 0)
@@ -366,13 +366,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     ? string.Empty
                     : RenderMarkdownToHtml(fullContent);
 
-                // ── 默认收起渲染 ──
-                // streamEnd 是本气泡内容的最终覆盖，直接以收起态渲染即可：
-                // 过程块从出现的那一刻就是收起的，不再依赖宿主随后下发收起指令。
-                // 这样既消除了「innerHTML 覆盖 vs 收起指令」的竞态（此前会出现
-                // 找不到节点、或用户看到展开态一闪），也避免了程序化收起触发的
-                // toggle 事件被误记为用户操作。最终总结始终留在折叠块之外。
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, toolCallCount, turnId, collapsed: true) + finalHtml;
+                // 过程内容平铺常显：不再包 details/summary，用户无需点击即可看到工具调用过程。
+                // 最终答复紧跟其后，保持「先过程、后结论」的阅读顺序。
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml) + finalHtml;
             }
             else
             {
@@ -1042,7 +1038,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             StringBuilder sb, ChatMessage msg, int idx, string branchNavHtml = "")
         {
             // ── 过程内容（Agent 时间线）与最终总结分开渲染：
-            //    时间线包进可折叠块，最终总结留在折叠块之外，实现「归档过程、只留结论」──
+            //    时间线平铺常显，最终总结排在其后 ──
             string timelineContent = (msg.TimelineContent ?? string.Empty).Trim();
             bool hasProcessPanel = msg.IsProcessMessage && timelineContent.Length > 0;
 
@@ -1059,12 +1055,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     ? string.Empty
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
 
-                // 持久化的折叠态优先；旧会话没有该字段（false）时按「该轮已结束」推断为折叠，
-                // 未结束/中断的轮次保持过程可见，避免恢复历史时信息被藏起来
-                bool turnCollapsed = msg.IsTurnProcessCollapsed
-                    || (!msg.IsStreaming && !string.IsNullOrWhiteSpace(msg.Content));
-
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.ToolCallCount, msg.TurnId, turnCollapsed) + finalHtml;
+                // 过程内容平铺常显，与流式终态路径（BuildStreamEndJson）保持同一结构
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml) + finalHtml;
             }
             else
             {
@@ -1123,112 +1115,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建一轮 Agent 任务的「过程折叠块」HTML。
-        /// 复用页面已有的 details/summary 折叠机制（与思考面板同构），
-        /// 折叠态由浏览器原生维护，无需额外脚本；data-turn-id 供宿主按轮次定位元素。
+        /// 构建一轮 Agent 任务的「过程内容块」HTML。
+        /// 过程内容平铺常显，不再使用 details/summary 折叠：用户无需点击即可看到
+        /// 工具调用与中间文本，最终答复由调用方追加在块之后。
         /// </summary>
         /// <param name="processHtml">已完成 Markdown 渲染的过程内容 HTML（工具调用、中间文本、工具返回）。</param>
-        /// <param name="toolCallCount">本轮实际发生的工具调用次数，用于生成摘要文案。</param>
-        /// <param name="turnId">所属轮次标识；为空时不输出 data-turn-id 属性。</param>
-        /// <param name="collapsed">是否以折叠态渲染（已结束的轮次默认收起，仅保留摘要行）。</param>
-        /// <returns>折叠块 HTML 片段。</returns>
-        private static string RenderTurnProcessPanelHtml(string processHtml, int toolCallCount, string? turnId, bool collapsed)
+        /// <returns>过程内容块的 HTML 片段。</returns>
+        private static string RenderTurnProcessPanelHtml(string processHtml)
         {
-            // 摘要计数：使用 Agent 侧按 Level == "TOOL" 累加的真实工具调用次数。
-            // 此前按时间线非空行数统计，会把步骤预告、工具返回和模型中间文本一并计入，
-            // 得到的数字与「工具调用」并非同一口径，且随界面语言与日志格式漂移。
-            string summaryText = L.Format("chat.html.turnToolCallSummary", toolCallCount);
-            string turnIdAttr = string.IsNullOrEmpty(turnId)
-                ? string.Empty
-                : " data-turn-id='" + EscapeHtmlAttribute(turnId) + "'";
-
-            // 折叠态不输出 open 属性，由浏览器按 details 语义默认收起
-            string openAttr = collapsed ? string.Empty : " open='true'";
-            return "<details class='turn-process'" + turnIdAttr + openAttr + ">" +
-                   "<summary>" + EscapeHtml(summaryText) + "</summary>" +
+            // 外层保留 .turn-process 以复用既有卡片的边框与背景样式；
+            // 去掉 summary 后样式表中与其折叠相关的规则不再参与渲染。
+            return "<div class='turn-process'>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
-                   "</details>";
-        }
-
-        /// <summary>
-        /// 构建「过程折叠块」的前端脚本：提供收起指定轮次的入口，并记录用户手动展开意图。
-        /// 折叠态由 details 原生维护；用户手动展开过的块不会被后续自动收起重置。
-        /// </summary>
-        /// <returns>可直接内联进页面的 JS 片段。</returns>
-        private static string BuildTurnProcessJsFunction()
-        {
-            // ── 程序化收起与用户手动开合的区分 ──
-            // details 的 toggle 事件对「任何」open 变化都会触发（含 JS 赋值与 innerHTML 注入），
-            // 且是异步排队派发。若不设标记，程序化收起会把自己伪装成用户操作，
-            // 既把状态错误写回宿主，又给元素打上 data-user-toggled 使其此后再也不接受自动收起。
-            //
-            // 抑制标记用「计数器 + 定时清除」而非布尔量：一次程序化收起只会触发一次 toggle，
-            // 但在重绘等场景下可能连续多次收起，布尔量会被后一次覆盖导致前一次的回调漏判。
-            return
-                "window.__suppressTurnToggle=0;" +
-                // 建立抑制窗口：置位后于下一轮事件循环清除，确保被排队的那次 toggle 仍能看到标记
-                "window.__beginTurnToggleSuppress=function(){" +
-                "window.__suppressTurnToggle++;" +
-                "setTimeout(function(){if(window.__suppressTurnToggle>0)window.__suppressTurnToggle--;},0);};" +
-                "window.__collapseTurnProcess=function(turnId){try{" +
-                "var el=document.querySelector(\"details.turn-process[data-turn-id='\"+turnId+\"']\");" +
-                "if(!el)return false;" +
-                // 用户手动开合过的块尊重其意图，不再自动收起
-                "if(el.getAttribute('data-user-toggled')==='1')return false;" +
-                // 已收起视为成功（幂等）：默认收起渲染后这里通常直接命中，
-                // 不会产生多余的 DOM 变更，也就不会再触发 toggle
-                "if(el.open===false)return true;" +
-                "window.__beginTurnToggleSuppress();" +
-                "el.open=false;el.setAttribute('data-collapsed','1');" +
-                "return true;" +
-                "}catch(e){return false;}};" +
-                // toggle 事件不冒泡，必须在捕获阶段监听才能记录用户的手动展开/收起
-                "document.addEventListener('toggle',function(e){var el=e.target;" +
-                "if(!el||!el.classList||!el.classList.contains('turn-process'))return;" +
-                // 程序化变更（宿主收起、或流式渲染注入 content）不计入用户意图
-                "if(window.__suppressTurnToggle>0){el.setAttribute('data-collapsed','1');return;}" +
-                "el.setAttribute('data-user-toggled','1');" +
-                // 回写宿主：用户意图需随会话持久化，才能做到切走/重开面板后仍保持
-                "if(window.__sendToHost)window.__sendToHost({type:'turnProcessToggled',turnId:el.getAttribute('data-turn-id'),collapsed:(el.open?false:true)});" +
-                "},true);";
-        }
-
-        /// <summary>
-        /// 构建「过程折叠块已渲染」的握手脚本：先扫描 DOM，未命中则用 MutationObserver 等待插入，
-        /// 命中后经统一上行通道回发 turnProcessRendered 回执并立即断开观察。
-        /// 一次脚本同时覆盖首屏全量渲染与后续增量插入两条路径，
-        /// 替代原先 20 次 × 50ms 的往返探测（轮询在繁忙或大 DOM 下既不可靠又固定耗时）。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识，与过程折叠块的 data-turn-id 一致。</param>
-        /// <returns>可直接交给 ExecuteScriptAsync 执行的自执行 JS 片段。</returns>
-        public static string BuildTurnProcessReceiptJs(string turnId)
-        {
-            // 轮次标识经 EscapeJsString 转义后作为 JS 字符串字面量嵌入，避免引号截断选择器、
-            // 也避免轮次标识中的特殊字符破坏后续拼接。
-            string idLiteral = EscapeJsString(turnId ?? string.Empty);
-
-            return "(function(){try{"
-                + "var id=" + idLiteral + ";"
-                + "var sel=\"details.turn-process[data-turn-id='\"+id+\"']\";"
-                + "var send=function(){try{if(window.__sendToHost)window.__sendToHost({type:'turnProcessRendered',turnId:id});}catch(e){}};"
-                // 首屏全量渲染路径：节点可能已随初始 HTML 就位，直接回执
-                + "if(document.querySelector(sel)){send();return;}"
-                // 增量插入路径：监听后续插入，命中即回执并立刻断开观察
-                + "var obs=new MutationObserver(function(){if(document.querySelector(sel)){obs.disconnect();send();}});"
-                + "obs.observe(document.documentElement,{childList:true,subtree:true});"
-                // 自断开兜底：本脚本只关心当前回合，页面长期存活时不得残留观察器
-                + "setTimeout(function(){try{obs.disconnect();}catch(e){}},2000);"
-                + "}catch(e){}})()";
-        }
-
-        /// <summary>
-        /// 构建「收起指定轮次过程折叠块」的可执行 JS 片段。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识。</param>
-        /// <returns>供 ExecuteScriptAsync 直接执行的 JS。</returns>
-        public static string BuildCollapseTurnProcessJs(string turnId)
-        {
-            return "(function(){try{return window.__collapseTurnProcess('" + EscapeJsString(turnId) + "');}catch(e){return false;}})();";
+                   "</div>";
         }
 
         /// <summary>
@@ -1957,7 +1856,6 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        BuildRetryEditJsFunctions() +
        BuildRenderMathJsFunction() +
        BuildRenderMermaidJsFunction() +
-       BuildTurnProcessJsFunction() +
        "window.__wireSvgDiagramPreviews(document.getElementById('chat-container'));" +
        // ── 页面就绪信号 ──
        BuildDetoxEmojisJs() +

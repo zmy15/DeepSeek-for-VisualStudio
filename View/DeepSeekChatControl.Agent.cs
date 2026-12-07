@@ -72,108 +72,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _agentStreamingTurnId = message.TurnId;
         }
 
-        /// <summary>过程折叠块渲染回执的最长等待时长。与原 20 次 × 50ms 的轮询上限保持一致。</summary>
-        private static readonly TimeSpan TurnProcessReceiptTimeout = TimeSpan.FromMilliseconds(1000);
-
-        /// <summary>
-        /// 过程折叠块渲染回执等待器：以 DOM 回执替代往返探测，
-        /// 命中即刻折叠，未命中才走超时兜底，避免每轮固定占用近 1 秒。
-        /// </summary>
-        private readonly Services.WebAssets.TurnProcessReceiptWaiter _turnProcessWaiter = new();
-
-        /// <summary>
-        /// 一轮 Agent 任务结束后，通知前端收起该轮的过程折叠块，仅保留最终总结。
-        /// 必须晚于 streamEnd 的 innerHTML 渲染下发，否则折叠目标节点尚不存在。
-        /// </summary>
-        /// <param name="msgIndex">本轮最终总结所在的消息下标。</param>
-        private void CollapseTurnProcessAfterFinalize(int msgIndex)
-        {
-            string? turnId;
-            lock (_lock)
-            {
-                turnId = msgIndex >= 0 && msgIndex < _messages.Count
-                    ? _messages[msgIndex].TurnId
-                    : null;
-            }
-
-            // 非 Agent 轮次（Ask 纯问答）没有轮次标识，无需折叠
-            if (string.IsNullOrEmpty(turnId)) return;
-
-            // 提升为非空局部变量：后续 lambda 闭包与回执等待都需要非空标识。
-            string targetTurnId = turnId;
-            string receiptJs = ChatHtmlService.BuildTurnProcessReceiptJs(targetTurnId);
-            string collapseJs = ChatHtmlService.BuildCollapseTurnProcessJs(targetTurnId);
-
-            _ = Dispatcher.InvokeAsync(async () =>
-            {
-                try
-                {
-                    if (ChatWebView?.CoreWebView2 == null) return;
-
-                    // ── 先登记再下发握手脚本 ──
-                    // 回执可能在脚本执行后极短时间内到达，登记晚于下发会永久错过该轮回执，
-                    // 使随后的等待只能走满超时。
-                    _turnProcessWaiter.Register(targetTurnId);
-                    await ChatWebView.CoreWebView2.ExecuteScriptAsync(receiptJs);
-
-                    bool ready = await _turnProcessWaiter.WaitAsync(
-                        targetTurnId, TurnProcessReceiptTimeout, CancellationToken.None);
-
-                    if (!ready)
-                    {
-                        // 节点未出现属正常：默认收起渲染下命中即跳过，页面已导航/切走时更是如此。
-                        // 此处不改模型，留待下次全量重绘按已持久化的折叠态还原。
-                        Logger.Info($"[Render] 过程折叠块未就绪，跳过兜底收起 ({targetTurnId})");
-                        return;
-                    }
-
-                    string result = await ChatWebView.CoreWebView2.ExecuteScriptAsync(collapseJs);
-                    bool collapsed = result?.Trim().Equals("true", StringComparison.OrdinalIgnoreCase) == true;
-
-                    // ── 仅在确认收起后才写回模型 ──
-                    // 返回 false 表示用户已手动展开（受 data-user-toggled 保护），
-                    // 此时必须尊重其意图，不得覆盖为已折叠。
-                    if (collapsed)
-                        MarkTurnProcessCollapsed(targetTurnId, collapsed: true);
-                    else
-                        Logger.Info($"[Render] 过程折叠块保持展开（用户已手动展开）: turn={targetTurnId}");
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"[Render] 收起过程折叠块失败 ({targetTurnId}): {ex.Message}");
-                }
-            }, System.Windows.Threading.DispatcherPriority.Background);
-        }
-
-        /// <summary>
-        /// 把指定轮次的折叠态写回消息模型，供全量重绘与会话切换时还原。
-        /// </summary>
-        /// <param name="turnId">目标轮次标识。</param>
-        /// <param name="collapsed">true 表示收起，false 表示展开。</param>
-        private void MarkTurnProcessCollapsed(string turnId, bool collapsed)
-        {
-            lock (_lock)
-            {
-                foreach (var msg in _messages)
-                {
-                    if (string.Equals(msg.TurnId, turnId, StringComparison.Ordinal))
-                        msg.IsTurnProcessCollapsed = collapsed;
-                }
-            }
-        }
-
-        /// <summary>
-        /// 处理前端上报的过程折叠块开合：写回模型，使「用户手动展开过」的轮次
-        /// 在切走会话或重开面板后仍保持展开，而不被自动折叠重置。
-        /// </summary>
-        /// <param name="turnId">发生开合变化的轮次标识。</param>
-        /// <param name="collapsed">true 表示已收起，false 表示用户手动展开。</param>
-        private void HandleTurnProcessToggled(string turnId, bool collapsed)
-        {
-            MarkTurnProcessCollapsed(turnId, collapsed);
-            Logger.Info($"[Render] 过程折叠块状态已记录: turn={turnId}, collapsed={collapsed}");
-        }
-
         /// <summary>
         /// 获取最近几轮对话文本作为 Discover 的附加上下文，帮助 ExploreAgent 生成更精准的关键词。
         /// </summary>
@@ -1638,9 +1536,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 使用非阻塞 PostWebMessageAsString 发送最终渲染 ──
             PostStreamEnd(msgIndex, content, reasoning, combinedFooter);
-
-            // ── 任务结束：待最终总结渲染完成后收起本轮过程块，仅保留结论 ──
-            CollapseTurnProcessAfterFinalize(msgIndex);
         }
 
         /// <summary>

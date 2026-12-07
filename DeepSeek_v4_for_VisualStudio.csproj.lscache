@@ -251,9 +251,7 @@ Services/
   AgentMetricsCollector.cs
   CacheHitTelemetrySink.cs
  Tools/ToolTimeoutPolicy.cs
- WebAssets/
-  TurnProcessReceiptWaiter.cs
-  WebAssetLoader.cs
+ WebAssets/WebAssetLoader.cs
  ActiveFileTracker.cs
  AiPrompts.cs
  ApiDebugDumpService.cs

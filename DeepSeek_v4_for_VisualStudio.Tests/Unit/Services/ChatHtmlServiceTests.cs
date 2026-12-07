@@ -293,54 +293,11 @@ public class ChatHtmlServiceTests
         result.Should().Be("\"a\\\"b\\nc中文\"");
     }
 
-    // ── 过程折叠块：程序化收起不得被误判为用户手动开合 ──
-    // details 的 toggle 事件对 JS 赋值引发的 open 变化同样会触发，
-    // 若不加抑制标记，自动收回会把自己伪装成用户操作并永久锁定该块。
     [Fact]
-    public void BuildTurnProcessJsFunction_GuardsProgrammaticCollapseFromUserToggle()
+    public void BuildStreamEndJson_ProcessTurn_RendersProcessBlockFlat()
     {
-        string js = InvokePrivateStaticString("BuildTurnProcessJsFunction");
-
-        // 必须存在抑制机制，且在收起前被置位
-        js.Should().Contain("__suppressTurnToggle");
-        js.Should().Contain("__beginTurnToggleSuppress");
-        int suppressIdx = js.IndexOf("__beginTurnToggleSuppress();", StringComparison.Ordinal);
-        int openIdx = js.IndexOf("el.open=false", StringComparison.Ordinal);
-        suppressIdx.Should().BeGreaterThanOrEqualTo(0);
-        openIdx.Should().BeGreaterThan(suppressIdx,
-            "抑制必须在 el.open=false 之前置位，否则排队的 toggle 回调会漏判");
-
-        // 抑制标记须为计数器：重绘等场景可能连续多次收起，
-        // 布尔量会被后一次覆盖，导致前一次排队的 toggle 回调漏判并被误报为用户操作
-        js.Should().Contain("window.__suppressTurnToggle++");
-        js.Should().Contain("window.__suppressTurnToggle--");
-
-        // 已收起视为成功（幂等）：默认收起渲染下应直接命中，不产生多余 DOM 变更
-        int idempotentIdx = js.IndexOf("if(el.open===false)return true;", StringComparison.Ordinal);
-        idempotentIdx.Should().BeGreaterThanOrEqualTo(0);
-        idempotentIdx.Should().BeLessThan(suppressIdx,
-            "幂等判断必须早于抑制置位，否则每次兜底收起都会触发一次无谓的 toggle");
-
-        // toggle 处理器必须检查抑制标记，且该分支不得上报用户意图
-        int handlerIdx = js.IndexOf("document.addEventListener('toggle'", StringComparison.Ordinal);
-        handlerIdx.Should().BeGreaterThan(openIdx);
-        // 注意：测试项目目标为 net472，不可使用 C# 范围语法（System.Range 不可用）
-        string handlerBody = js.Substring(handlerIdx);
-        handlerBody.Should().Contain("__suppressTurnToggle");
-        handlerBody.IndexOf("__suppressTurnToggle", StringComparison.Ordinal)
-            .Should().BeLessThan(
-                handlerBody.IndexOf("turnProcessToggled", StringComparison.Ordinal),
-                "抑制检查必须早于上报，否则程序化收起仍会被当成用户操作回写");
-    }
-
-    [Fact]
-    public void BuildStreamEndJson_ProcessTurn_RendersBlockCollapsedByDefault()
-    {
-        // 回归：streamEnd 是本气泡内容的最终覆盖，必须以「收起态」渲染过程块。
-        // 此前按展开渲染再依赖宿主随后下发收起指令，会与 innerHTML 覆盖竞态，
-        // 实测出现「找不到节点」以及界面停留在展开态（用户要求默认不展开）。
-        // 摘要文案取工具调用次数，与时间线行数无关：
-        // 这里 3 行时间线，但只声明了 2 次工具调用，摘要应显示 2
+        // 回归：过程内容已改为平铺常显，不再包 details/summary，
+        // 因此 streamEnd 下发的 HTML 不应再出现折叠块标记与轮次定位属性。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "最终总结",
@@ -351,53 +308,16 @@ public class ChatHtmlServiceTests
             isProcessMessage: true,
             toolCallCount: 2);
 
-        // 取出 html 字段后检查 details 开标签不含 open
         json.Should().Contain("turn-process");
-        int detailsStart = json.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
-        detailsStart.Should().BeGreaterThanOrEqualTo(0);
-        int detailsTagEnd = json.IndexOf(">", detailsStart, StringComparison.Ordinal);
-        string openTag = json.Substring(detailsStart, detailsTagEnd - detailsStart + 1);
-        openTag.Should().NotContain("open", "过程块默认应为收起态");
-        openTag.Should().Contain("data-turn-id");
+        json.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
+        json.Should().NotContain("data-turn-id", "平铺后不再需要轮次定位属性");
         json.Should().Contain("最终总结");
-        // 摘要应使用工具调用口径（2），而非时间线非空行数（3）
-        json.Should().Contain("2", "摘要应展示工具调用次数 2");
-        json.Should().NotContain("3 步", "不得再按时间线行数统计步骤");
     }
 
     [Fact]
-    public void BuildStreamEndJson_SummaryCountsToolCalls_NotTimelineLines()
+    public void BuildStreamEndJson_ZeroToolCalls_RendersProcessBlockFlat()
     {
-        // 回归：此前摘要按时间线非空行数统计，把步骤预告、工具返回和模型中间文本
-        // 一并计入，得到的数字与「工具调用」并非同一口径。现改为使用 ToolCallCount。
-        string manyLines = string.Join("\n", new[]
-        {
-            "移交 Edit",
-            "步骤 1: 读取文件",
-            "🔧 read_file (xxx)",
-            "读取完成 120 行",
-            "🔧 apply_patch (xxx)",
-            "补丁已应用",
-        });
-
-        string json = ChatHtmlService.BuildStreamEndJson(
-            1,
-            "总结",
-            string.Empty,
-            timelineContent: manyLines,
-            turnId: "aabbccdd",
-            isProcessMessage: true,
-            toolCallCount: 2);
-
-        // 6 个非空行，但只有 2 次工具调用
-        json.Should().Contain("2", "摘要必须反映真实工具调用次数");
-        json.Should().NotContain("6", "不得再统计时间线行数");
-    }
-
-    [Fact]
-    public void BuildStreamEndJson_ZeroToolCalls_RendersZeroCount()
-    {
-        // 边界：过程块存在（有中间文本）但一次工具都没调用时，应如实显示 0。
+        // 边界：过程块存在（有中间文本）但一次工具都没调用时，同样平铺渲染。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "总结",
@@ -408,42 +328,7 @@ public class ChatHtmlServiceTests
             toolCallCount: 0);
 
         json.Should().Contain("turn-process");
-        json.Should().Contain("0", "未调用工具时应显示 0 次");
-    }
-
-    [Fact]
-    public void BuildTurnProcessReceiptJs_EmitsReceiptViaUnifiedChannel()
-    {
-        string js = ChatHtmlService.BuildTurnProcessReceiptJs("turn123");
-
-        js.Should().Contain("details.turn-process");
-        js.Should().Contain("turn123");
-        // 回执必须走统一上行通道，且消息类型与宿主分发分支保持一致
-        js.Should().Contain("__sendToHost");
-        js.Should().Contain("turnProcessRendered");
-        // 节点尚未插入时需挂观察器等待增量插入，并自断开避免观察器长期残留
-        js.Should().Contain("MutationObserver");
-        js.Should().Contain("setTimeout");
-    }
-
-    [Fact]
-    public void BuildTurnProcessReceiptJs_EscapesTurnId()
-    {
-        string js = ChatHtmlService.BuildTurnProcessReceiptJs("a'b");
-
-        js.Should().Contain("turnProcessRendered");
-        // 轮次标识中的引号必须转义，否则会截断选择器字符串
-        js.Should().NotContain("'a'b'");
-    }
-
-    [Fact]
-    public void BuildCollapseTurnProcessJs_EscapesTurnId()
-    {
-        string js = ChatHtmlService.BuildCollapseTurnProcessJs("a'b");
-
-        js.Should().Contain("__collapseTurnProcess");
-        // 轮次标识中的引号必须转义，否则会截断选择器字符串
-        js.Should().NotContain("'a'b'");
+        json.Should().NotContain("<details class='turn-process'");
     }
 
     /// <summary>
@@ -607,18 +492,14 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        html.Should().Contain("details class='turn-process'",
-            "Ask 收尾但有过程的轮次同样应渲染折叠块");
-        html.Should().Contain("data-turn-id='81361469'");
-        // 过程在折叠块内，最终总结必须留在折叠块之外。
-        // 注意：data-raw-content 属性里也含同一段总结文本，且它位于折叠块之前，
-        // 因此必须先定位 turn-process 再取其后的第一个 </details>，否则会误判到属性文本上。
-        int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
-        detailsStart.Should().BeGreaterThanOrEqualTo(0);
-        int detailsEnd = html.IndexOf("</details>", detailsStart, StringComparison.Ordinal);
-        detailsEnd.Should().BeGreaterThan(detailsStart, "折叠块必须有结束标签");
-        int summaryIdx = html.IndexOf("已完成", detailsEnd, StringComparison.Ordinal);
-        summaryIdx.Should().BeGreaterThan(detailsEnd, "最终总结必须在折叠块之外，才是「只保留总结」");
+        html.Should().Contain("turn-process",
+            "Ask 收尾但有过程的轮次同样应渲染过程内容块");
+        html.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
+        // 过程内容在前、最终总结紧随其后，两者同处一个气泡
+        int processIdx = html.IndexOf("<div class='turn-process'>", StringComparison.Ordinal);
+        processIdx.Should().BeGreaterThanOrEqualTo(0);
+        int summaryIdx = html.IndexOf("已完成", processIdx, StringComparison.Ordinal);
+        summaryIdx.Should().BeGreaterThan(processIdx, "最终总结必须排在过程内容之后");
     }
 
     [Fact]
@@ -636,12 +517,12 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        html.Should().NotContain("turn-process", "Ask 纯问答不应产生折叠块");
+        html.Should().NotContain("turn-process", "Ask 纯问答不应产生过程内容块");
         html.Should().Contain("这是纯问答回答");
     }
 
     [Fact]
-    public void AppendAssistantMessageHtml_CollapsibleBlock_CollapsesWhenTurnFinished()
+    public void AppendAssistantMessageHtml_ProcessBlock_RendersFlatWithoutDetails()
     {
         var message = new ChatMessage
         {
@@ -656,12 +537,11 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        // 已结束的轮次默认收起：details 不输出 open 属性
-        int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
-        detailsStart.Should().BeGreaterThanOrEqualTo(0);
-        int detailsTagEnd = html.IndexOf('>', detailsStart);
-        string openTag = html.Substring(detailsStart, detailsTagEnd - detailsStart + 1);
-        openTag.Should().NotContain("open", "已结束的轮次应以收起态渲染");
+        // 过程内容平铺常显：不再生成 details/summary，也不再需要轮次定位属性
+        html.Should().Contain("<div class='turn-process'>");
+        html.Should().Contain("步骤 1: 写入文件");
+        html.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
+        html.Should().NotContain("data-turn-id", "平铺后不再需要轮次定位属性");
     }
 
     private static string InvokePrivateStaticString(string methodName)

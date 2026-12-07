@@ -789,19 +789,12 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string? TurnId { get; set; }
 
         /// <summary>
-        /// 是否为「过程消息」：true 表示属于可折叠的中间过程
+        /// 是否为「过程消息」：true 表示属于中间过程
         /// （工具调用行、每步预告文本、工具返回结果），false 表示普通回答或最终总结。
-        /// Ask 模式下恒为 false，因此不会产生折叠块。
+        /// Ask 模式下恒为 false，因此不会产生过程内容块。
         /// </summary>
         [DataMember]
         public bool IsProcessMessage { get; set; }
-
-        /// <summary>
-        /// 该轮过程折叠块是否处于折叠态。随会话持久化，用于记住用户的展开/收起意图：
-        /// 由宿主在自动收起后置 true，用户手动展开时由前端上报后置 false。
-        /// </summary>
-        [DataMember]
-        public bool IsTurnProcessCollapsed { get; set; }
 
         /// <summary>
         /// Agent 任务计划的 JSON 序列化数据。
