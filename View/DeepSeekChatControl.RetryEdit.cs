@@ -88,7 +88,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// 不清空会让新会话在重试/编辑消息时误弹上一轮的文件回退提示。
         /// 方法内部自行加锁，调用方无需先持有 _lock。
         /// </summary>
-        private void ClearEditTransientState()
+        /// <param name="clearPendingTracking">
+        /// 是否同时清空待处理改动追踪。调用方若已在同一路径清过（例如新建对话先调
+        /// <c>ResetFileChangeTrackingForConversationSwitch</c>），传 false 可避免重复关闭
+        /// Diff 宿主、释放会话并重建待处理工作区——那一步包含真实的编辑器操作与读盘开销。
+        /// </param>
+        private void ClearEditTransientState(bool clearPendingTracking = true)
         {
             lock (_lock)
             {
@@ -97,7 +102,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             // 同时丢弃上一会话残留的待处理改动追踪（不修改磁盘内容）。
-            EditorDiffMarkerService.Instance.ClearPendingTracking();
+            if (clearPendingTracking)
+                EditorDiffMarkerService.Instance.ClearPendingTracking();
         }
 
         /// <summary>

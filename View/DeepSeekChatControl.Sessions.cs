@@ -86,7 +86,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// TreeDataJson 为唯一权威数据源（含所有 user/assistant 消息）。
         /// ApiHistory 保留（含 tool/system 消息，树结构不包含这些角色）。
         /// </summary>
-        private void SaveCurrentSession()
+        /// <param name="persist">
+        /// 是否立即提交落盘。调用方若紧接着还会再保存一次（例如新建对话会登记新会话并统一提交），
+        /// 传 false 可省掉一次对整个容器的完整序列化与写盘请求。
+        /// </param>
+        private void SaveCurrentSession(bool persist = true)
         {
             if (_activeSession == null || _sessionsContainer == null) return;
 
@@ -99,8 +103,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 try
                 {
                     var treeData = _tree.Serialize();
+                    // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
+                    // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
                     treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
-                        new System.Text.Json.JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                        new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
 
                     // ── 诊断日志：记录树状态 ──
                     var activePath = _tree.GetActivePath();
@@ -147,7 +153,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 历史上解决方案切换时可残留上一个容器的会话，导致 SaveSessions 写出 0 个会话。
             EnsureSessionTracked(_sessionsContainer, _activeSession);
             _sessionsContainer.ActiveSessionId = _activeSession.Id;
-            ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+
+            // persist:false 用于「紧接着还会再保存一次」的路径（如新建对话）：
+            // 树/历史/统计已经写回会话对象，落盘延后由调用方合并成一次，
+            // 避免同一份容器状态被完整序列化并写盘两遍。
+            if (persist)
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
         }
 
         /// <summary>
@@ -595,7 +606,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 不调用 SaveCurrentSession，避免用半完成的树/上下文覆盖权威会话文件。
                 if (_sessionsContainer != null)
                 {
-                    ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
                 }
             }
             catch (Exception ex)
@@ -780,7 +791,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // ── 持久化 ActiveSessionId：异常退出后重启仍恢复到刚切换的会话 ──
                 if (_sessionsContainer != null)
-                    ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 Logger.Info($"切换到会话: {_activeSession.Title}");
             }
@@ -980,7 +991,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _sessionsContainer.Sessions.Remove(target);
                     TryDeleteSessionMemory(target.Id);   // 新增：清理会话记忆
                 }
-                ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             }
             RefreshHistoryUI();
         }
@@ -1008,8 +1019,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
 
-                // 保存当前会话
-                SaveCurrentSession();
+                // 把树/历史/累计统计写回旧会话，但先不落盘：
+                // 下面登记新会话后会统一提交一次，避免整个容器被完整序列化并写盘两遍。
+                SaveCurrentSession(persist: false);
 
                 // 创建新会话
                 _activeSession = CreateNewSessionInternal();
@@ -1029,7 +1041,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _contextManager.Clear();
                     _messagesHtml.Clear();
                     _lastRenderedMessagesLength = 0;
-                    ClearEditTransientState();
+                    // 上面 ResetFileChangeTrackingForConversationSwitch 已清过待处理追踪，
+                    // 这里不再重复关闭 Diff 宿主/重建待处理工作区（那是有读盘开销的真实操作）。
+                    ClearEditTransientState(clearPendingTracking: false);
                 }
 
                 var welcomeMsg = new ChatMessage
@@ -1052,7 +1066,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             PopulateSessionComboBox();
 
             // 持久化
-            ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
             // 重置搜索额度状态（新会话可能额度已恢复）
             _webSearchService?.ResetQuotaState();
@@ -1262,7 +1276,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框并持久化
                 PopulateSessionComboBox();
-                ChatPersistenceService.SaveSessions(_solutionPath, _sessionsContainer);
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 // 刷新浏览器
                 RebuildMessagesHtml();

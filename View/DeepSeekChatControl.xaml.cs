@@ -1862,6 +1862,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             SaveCurrentSession();
 
+            // 后台写盘通道是「提交即返回」，必须在此同步冲刷：
+            // 否则关闭面板/退出 VS 时，最后一次会话保存还没落到磁盘就随进程消失。
+            ChatPersistenceService.FlushBackgroundWrites();
+
             // ── 清理临时上下文文件 ──
             CleanupTempContextFiles();
 
