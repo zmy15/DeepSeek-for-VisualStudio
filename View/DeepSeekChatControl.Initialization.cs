@@ -484,8 +484,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
             InputAreaBorder.LayoutTransform = transform;
             ApprovalAreaBorder.LayoutTransform = transform;
 
-            // Height is divided by scale so the setting remains the on-screen height.
-            InputTextBox.Height = boxHeight / scale;
+            // 输入框高度改为「内容自适应 + 上下限约束」：
+            // 内容少时保持下限高度，内容增多时自动长高，达到上限后才出现滚动条。
+            // 若继续用固定 Height，输入框会恒占满该高度，无法随内容变化。
+            // 除以 scale 是为了抵消 LayoutTransform 的缩放，使设置值代表屏幕上的实际高度。
+            double settingHeight = boxHeight / scale;
+            double minHeight = Math.Max(56.0, settingHeight);
+            InputTextBox.MinHeight = minHeight;
+            InputTextBox.MaxHeight = Math.Max(minHeight, settingHeight);
+            // Height 回到 Auto：WPF 才会按内容测量高度，配合 MaxHeight 实现「长高到上限后滚动」
+            InputTextBox.Height = double.NaN;
         }
 
         /// <summary>
