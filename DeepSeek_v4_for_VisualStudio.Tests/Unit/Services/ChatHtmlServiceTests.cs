@@ -588,6 +588,7 @@ public class ChatHtmlServiceTests
         html.Should().Contain("步骤 1: 写入文件");
         html.Should().Contain("turn-process-state");
         html.Should().Contain("turn-process-latest");
+        html.Should().Contain("已完成", "静态渲染时摘要行应预填完成文案，历史会话重载后才不会只剩一个三角");
         html.Should().NotContain("data-turn-id", "轮次定位属性已随自动收起链路移除");
 
         int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);

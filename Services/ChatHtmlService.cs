@@ -1133,11 +1133,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static string RenderTurnProcessPanelHtml(string processHtml)
         {
             // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
-            // 摘要行留两个空 span：.turn-process-state 承载「用时 / 已完成」文案，
-            // .turn-process-latest 承载滚动的最新一行内容，均由前端按需填充，
-            // C# 侧不感知计时，避免把运行时长写进渲染层。
+            // 摘要行预填「已完成」：历史会话没有前端计时数据，若 state 留空则
+            // 只剩一个三角，用户看不到该轮已结束的状态。
+            // .turn-process-latest 仍留空，由前端按需填充滚动的最新一行内容。
+            string completedText = EscapeHtml(L["chat.html.turnProcessCompletedShort"]);
             return "<details class='turn-process'>" +
-                   "<summary><span class='turn-process-state'></span><span class='turn-process-latest'></span></summary>" +
+                   "<summary><span class='turn-process-state'>" + completedText + "</span>" +
+                   "<span class='turn-process-latest'></span></summary>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
                    "</details>";
         }

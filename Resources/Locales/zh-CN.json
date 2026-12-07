@@ -536,6 +536,7 @@
 	"chat.html.terminalWarning": "AI 请求在终端中执行以下命令：",
 	"chat.html.turnProcessRunning": "用时 {0} · ",
 	"chat.html.turnProcessCompleted": "已完成，用时 {0}",
+	"chat.html.turnProcessCompletedShort": "已完成",
 	"chat.html.thinkingLoading": "思考中...",
 	"chat.html.tokenStatsPrefix": "Token:",
 	"evaluation.saveDialogTitle": "导出会话评测包",
