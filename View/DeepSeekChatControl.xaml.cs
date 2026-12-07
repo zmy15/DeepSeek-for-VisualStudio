@@ -2649,6 +2649,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             public StringBuilder FinalContent = new(256);
             public bool IsComplete;
             public long LastFlushTicks;
+            /// <summary>第一条真正推送出去的流式帧时刻（Stopwatch 时间戳），用于落定本轮耗时。</summary>
+            public long FirstFrameTicks;
             /// <summary>上次刷新时的完整 Reason 长度，用于兼容全量更新调用点</summary>
             public int LastFlushedReasoningLength;
             /// <summary>上次刷新时的过程时间线长度，用于按"增长量"而非"绝对长度"节流。</summary>
@@ -2783,6 +2785,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (plan.Flush && canPostNow)
                 {
+                    // 首帧时刻 = 前端计时器的起点：两边都从「第一条到达浏览器的帧」起算，
+                    // 重启后静态渲染的秒数才会和流式期间看到的一致。
+                    if (state.FirstFrameTicks == 0)
+                        state.FirstFrameTicks = now;
                     state.LastFlushTicks = now;
                     state.LastFlushedReasoningLength = state.Reasoning.Length;
                     state.LastFlushedContentLength = state.Content.Length;
@@ -2812,7 +2818,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     state.ReasoningDelta.Clear();
                     state.ContentDirty = false;
                     if (state.IsComplete)
+                    {
+                        PublishTurnDuration(state, now);
                         _streamBatchStates.Remove(messageIndex);
+                    }
                 }
 
                 // ── 仍有未推送的变化且未完成：重置空闲超时定时器（300ms 无新输入则强制刷新）──
@@ -2829,6 +2838,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _flushIdleTimer?.Stop();
                     _flushIdleTimer?.Start();
                 }
+            }
+        }
+
+        /// <summary>
+        /// 把本轮耗时写回消息对象，随会话持久化：重启后静态重渲染仍能显示
+        /// 「已完成，用时 xx s」，而不是退化成只有「已完成」。
+        /// 计时起点与前端计时器一致——第一条真正推送到浏览器的流式帧。
+        /// </summary>
+        private void PublishTurnDuration(StreamBatchState state, long nowTicks)
+        {
+            if (state.FirstFrameTicks <= 0 || state.MessageIndex < 0)
+                return;
+
+            double elapsedSeconds = (nowTicks - state.FirstFrameTicks) * 1.0 / Stopwatch.Frequency;
+            if (elapsedSeconds < 0)
+                return;
+
+            int rounded = (int)Math.Round(elapsedSeconds, MidpointRounding.AwayFromZero);
+            lock (_lock)
+            {
+                if (state.MessageIndex < _messages.Count)
+                    _messages[state.MessageIndex].TurnDurationSeconds = rounded;
             }
         }
 

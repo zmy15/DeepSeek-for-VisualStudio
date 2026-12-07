@@ -361,7 +361,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string reasoningContent, string? extraFooterHtml = null,
             string? timelineContent = null,
             string? turnId = null, bool isProcessMessage = false,
-            int toolCallCount = 0)
+            int toolCallCount = 0, int turnDurationSeconds = 0)
         {
             string displayContent = BuildAssistantDisplayContent(timelineContent, fullContent);
 
@@ -378,7 +378,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
                 // 过程内容平铺常显：不再包 details/summary，用户无需点击即可看到工具调用过程。
                 // 最终答复紧跟其后，保持「先过程、后结论」的阅读顺序。
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml) + finalHtml;
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, turnDurationSeconds) + finalHtml;
             }
             else
             {
@@ -1066,7 +1066,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
 
                 // 过程内容平铺常显，与流式终态路径（BuildStreamEndJson）保持同一结构
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml) + finalHtml;
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds) + finalHtml;
             }
             else
             {
@@ -1130,14 +1130,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 内层思考片段各自保留折叠，形成「外层过程折叠 + 内层思考折叠」两层结构。
         /// </summary>
         /// <param name="processHtml">已完成 Markdown 渲染的过程内容 HTML（工具调用、中间文本、工具返回）。</param>
+        /// <param name="turnDurationSeconds">
+        /// 本轮耗时（秒）。大于 0 时摘要行输出「已完成，用时 xx s」；为 0 时退化为
+        /// 只有「已完成」——历史会话没有该字段，属于正常降级。
+        /// </param>
         /// <returns>过程折叠块的 HTML 片段。</returns>
-        private static string RenderTurnProcessPanelHtml(string processHtml)
+        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0)
         {
             // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
-            // 摘要行预填「已完成」：历史会话没有前端计时数据，若 state 留空则
-            // 只剩一个三角，用户看不到该轮已结束的状态。
+            // 摘要行预填完成态：耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
+            // 旧会话没有耗时字段时只显示「已完成」，避免出现「用时 0s」。
             // .turn-process-latest 仍留空，由前端按需填充滚动的最新一行内容。
-            string completedText = EscapeHtml(L["chat.html.turnProcessCompletedShort"]);
+            string completedText = turnDurationSeconds > 0
+                ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
+                : L["chat.html.turnProcessCompletedShort"];
+            completedText = EscapeHtml(completedText);
             return "<details class='turn-process'>" +
                    "<summary><span class='turn-process-state'>" + completedText + "</span>" +
                    "<span class='turn-process-latest'></span></summary>" +

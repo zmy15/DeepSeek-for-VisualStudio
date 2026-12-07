@@ -2079,6 +2079,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string? turnId = null;
                 bool isProcessMessage = false;
                 int toolCallCount = 0;
+                int turnDurationSeconds = 0;
                 lock (_lock)
                 {
                     if (messageIndex >= 0 && messageIndex < _messages.Count)
@@ -2088,6 +2089,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         turnId = finalizedMsg.TurnId;
                         isProcessMessage = finalizedMsg.IsProcessMessage;
                         toolCallCount = finalizedMsg.ToolCallCount;
+                        turnDurationSeconds = finalizedMsg.TurnDurationSeconds;
                     }
                 }
                 string json = ChatHtmlService.BuildStreamEndJson(
@@ -2098,7 +2100,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     timelineContent,
                     turnId,
                     isProcessMessage,
-                    toolCallCount);
+                    toolCallCount,
+                    turnDurationSeconds);
                 ChatWebView.CoreWebView2.PostWebMessageAsString(json);
             }
             catch (Exception ex)

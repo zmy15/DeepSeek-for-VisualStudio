@@ -606,6 +606,16 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public int ToolCallCount { get; set; }
 
         /// <summary>
+        /// 本轮执行耗时（秒），供过程折叠块摘要显示「已完成，用时 xx s」。
+        /// <para>
+        /// 由 UI 层在首帧下发时起算、收尾帧落定，随消息持久化：重启后静态重渲染
+        /// 不再退化成只显示「已完成」——旧实现只在页面存活期间由 JS 计时器维护。
+        /// </para>
+        /// </summary>
+        [DataMember]
+        public int TurnDurationSeconds { get; set; }
+
+        /// <summary>
         /// 思考模式下的推理过程内容，以单行滚动形式展示。
         /// 非思考模式下此属性为空。
         /// </summary>

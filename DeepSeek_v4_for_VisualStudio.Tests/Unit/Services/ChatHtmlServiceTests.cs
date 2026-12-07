@@ -605,6 +605,44 @@ public class ChatHtmlServiceTests
         openTag.Should().NotContain("open", "过程块应以收起态渲染");
     }
 
+    [Fact]
+    public void BuildAssistantMessageHtml_WithTurnDuration_ShowsElapsedSeconds()
+    {
+        // 回归：重启后静态重渲染曾把「已完成，用时 49s」退化成只剩「已完成」，
+        // 因为耗时只存在于前端计时器里，没有随消息持久化。
+        var message = new ChatMessage
+        {
+            Role = "assistant",
+            TurnId = "turn-49",
+            IsProcessMessage = true,
+            TimelineContent = "· 读取文件 A",
+            Content = "最终总结",
+            TurnDurationSeconds = 49,
+            IsStreaming = false,
+        };
+
+        string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
+
+        html.Should().Contain("已完成，用时 49s");
+    }
+
+    [Fact]
+    public void BuildStreamEndJson_WithTurnDuration_ShowsElapsedSeconds()
+    {
+        string json = ChatHtmlService.BuildStreamEndJson(
+            messageIndex: 1,
+            fullContent: "最终总结",
+            reasoningContent: string.Empty,
+            extraFooterHtml: null,
+            timelineContent: "· 读取文件 A",
+            turnId: "turn-49",
+            isProcessMessage: true,
+            toolCallCount: 1,
+            turnDurationSeconds: 49);
+
+        json.Should().Contain("已完成，用时 49s");
+    }
+
     private static string InvokePrivateStaticString(string methodName)
     {
         var method = typeof(ChatHtmlService).GetMethod(
