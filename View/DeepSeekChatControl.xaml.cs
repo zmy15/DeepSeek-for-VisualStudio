@@ -681,6 +681,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private bool _currentAgentTurnProducedProcess;
         private readonly StringBuilder _streamingContent = new();
         private readonly StringBuilder _streamingReasoning = new();
+
+        /// <summary>
+        /// 已并入执行时间线的思考内容字符数（按 <see cref="_streamingReasoning"/> 计）。
+        /// 思考片段要按发生时刻插进时间线，又不能清空原文（它还要作为
+        /// <c>ChatMessage.ReasoningContent</c> 持久化并回传到磁盘），故用游标只追加增量。
+        /// </summary>
+        private int _reasoningFlushedLength;
         private int _lastReportedStepIndex;
         private string _lastReportedStepStatus = string.Empty;
 

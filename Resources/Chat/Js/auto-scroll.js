@@ -11,16 +11,6 @@ window.__scrollToBottom=function(behavior){
     window.scrollTo({top:document.body.scrollHeight,behavior:behavior||'smooth'});
 };
 
-// 思考面板自身也有滚动条，需要独立跟随最新内容
-window.__isReasoningAtBottom=function(el){
-    if(!el)return false;
-    return el.scrollHeight-el.scrollTop-el.clientHeight<=32;
-};
-window.__scrollReasoningToBottom=function(el){
-    if(!el)return;
-    el.scrollTop=el.scrollHeight;
-};
-
 // 检测用户手动滚动
 window.addEventListener('scroll',function(){
     var atBottom=(window.innerHeight+window.scrollY+SCROLL_THRESHOLD)>=document.body.scrollHeight;

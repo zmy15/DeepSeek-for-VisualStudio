@@ -506,12 +506,6 @@ window._showCopyFeedback=function(msgIndex){
                         containerEl._textNode = null;
                         containerEl.style.whiteSpace = '';
                     }
-                    var finalizedReasoningBody = document.getElementById('reasoning-body-' + msg.i);
-                    if (finalizedReasoningBody) {
-                        finalizedReasoningBody._streamComplete = true;
-                        finalizedReasoningBody._textNode = null;
-                    }
-
                     // 渲染 Markdown（独立于 _flushStreamBuf，不受其异常影响）
                     if (msg.html) {
                         try {
@@ -531,17 +525,7 @@ window._showCopyFeedback=function(msgIndex){
                                     footerDiv.innerHTML=msg.footerHtml;
                                     container.appendChild(footerDiv);
                                 }
-                                // 推理面板
-                                if(msg.reasoningHtml){
-                                    var rp=document.getElementById('reasoning-'+msg.i);
-                                    var rb=document.getElementById('reasoning-body-'+msg.i);
-                                    if(rp&&rb){
-                                        rp.style.display='block';
-                                        var reasoningAtBottom=window.__isReasoningAtBottom(rb);
-                                        rb.innerHTML=msg.reasoningHtml;
-                                        if(reasoningAtBottom)window.__scrollReasoningToBottom(rb);
-                                    }
-                                }
+                                // 思考内容已并入时间线，随 msg.html 一并渲染，不再单独覆盖
                                 // 高亮代码块
                                 var msgDiv=document.getElementById('msg-'+msg.i);
                                 if(msgDiv&&window.hljs)decorateCodeBlocks(msgDiv);
@@ -628,6 +612,72 @@ window._showCopyFeedback=function(msgIndex){
         });
     }
 
+    // ── 思考片段标记（与 C# ChatHtmlService.ThinkSegmentOpen/Close 保持一致）──
+    var THINK_OPEN='\u27E6think\u27E7';
+    var THINK_CLOSE='\u27E6/think\u27E7';
+
+    // 剥离文本中的思考片段标记段，只留下正文。
+    function _stripThinkSegments(text){
+        if(!text||text.indexOf(THINK_OPEN)<0)return text||'';
+        var out=text;
+        for(;;){
+            var s=out.indexOf(THINK_OPEN);
+            if(s<0)break;
+            var e=out.indexOf(THINK_CLOSE,s+THINK_OPEN.length);
+            if(e<0){out=out.substring(0,s);break;}
+            out=out.substring(0,s)+out.substring(e+THINK_CLOSE.length);
+        }
+        return out;
+    }
+
+    // 取最后一个思考片段的最新非空行，供折叠态摘要行单行滚动。
+    function _latestThinkLine(text){
+        if(!text)return '';
+        var last=text.lastIndexOf(THINK_OPEN);
+        if(last<0)return '';
+        var end=text.indexOf(THINK_CLOSE,last+THINK_OPEN.length);
+        var body=end<0?text.substring(last+THINK_OPEN.length):text.substring(last+THINK_OPEN.length,end);
+        return _lastNonEmptyLine(body);
+    }
+
+    // 取文本最后一个非空行。
+    function _lastNonEmptyLine(text){
+        if(!text)return '';
+        var lines=String(text).split('\n');
+        for(var i=lines.length-1;i>=0;i--){var l=lines[i].trim();if(l)return l;}
+        return '';
+    }
+
+    // 更新（必要时创建）消息气泡内最后一个 think-line 的摘要行文本。
+    // 只改摘要不碰 .think-full，因此折叠态不会因滚动而被迫展开。
+    window.__updateThinkLatest=function(container,text){
+        try{
+            if(!container||!text)return;
+            var list=container.querySelectorAll('.think-line');
+            var el=list.length?list[list.length-1]:null;
+            if(!el){
+                el=document.createElement('details');
+                el.className='think-line';
+                var summary=document.createElement('summary');
+                var label=document.createElement('span');
+                label.className='think-label';
+                label.textContent=window.__thinkLabel||'';
+                var latest=document.createElement('span');
+                latest.className='think-latest';
+                summary.appendChild(label);
+                summary.appendChild(latest);
+                var full=document.createElement('div');
+                full.className='think-full';
+                el.appendChild(summary);
+                el.appendChild(full);
+                // 插到正文之前：思考发生在正文之前，顺序不能靠事后排序修正
+                container.insertBefore(el,container.firstChild);
+            }
+            var span=el.querySelector('.think-latest');
+            if(span&&span.textContent!==text)span.textContent=text;
+        }catch(e){}
+    };
+
     function _flushStreamBuf(ts){
         var keys=Object.keys(_streamBuf);
         if(keys.length===0){_rafPending=false;return;}
@@ -638,8 +688,6 @@ window._showCopyFeedback=function(msgIndex){
             if(!msg)continue;
 
             var container=document.getElementById('msg-body-'+msg.i);
-            var reasoningPanel=document.getElementById('reasoning-'+msg.i);
-            var reasoningBody=document.getElementById('reasoning-body-'+msg.i);
             var cursor=document.getElementById('cursor-'+msg.i);
 
             // 更新正文内容
@@ -658,31 +706,19 @@ window._showCopyFeedback=function(msgIndex){
                 if(msg.c!==undefined){
                     // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
                     // C# 侧已按「仅正文变化才带 c」裁剪，这里再兜一层幂等保护。
-                    if(textNode.data!==msg.c)textNode.textContent=msg.c;
+                    // 思考片段标记不参与正文展示：已由 think-line 折叠块单行呈现。
+                    var shown=_stripThinkSegments(msg.c);
+                    if(textNode.data!==shown)textNode.textContent=shown;
                 }else if(msg.cd!==undefined)textNode.appendData(msg.cd);
             }
 
-            // 更新推理面板。rd 是增量追加路径，避免长 thinking 反复替换整段 DOM。
-            if(reasoningPanel&&reasoningBody&&(msg.r!==undefined||msg.rd!==undefined)){
-                if(msg.r!==undefined&&msg.r.length>0){
-                    reasoningPanel.style.display='block';
-                    var reasoningAtBottom=window.__isReasoningAtBottom(reasoningBody);
-                    reasoningBody._textNode=null;
-                    reasoningBody.textContent=msg.r;
-                    if(reasoningAtBottom)window.__scrollReasoningToBottom(reasoningBody);
-                }else if(msg.rd!==undefined&&msg.rd.length>0&&!reasoningBody._streamComplete){
-                    reasoningPanel.style.display='block';
-                    var deltaAtBottom=window.__isReasoningAtBottom(reasoningBody);
-                    var reasoningTextNode=reasoningBody._textNode;
-                    if(!reasoningTextNode){
-                        reasoningTextNode=document.createTextNode('');
-                        reasoningBody._textNode=reasoningTextNode;
-                        reasoningBody.textContent='';
-                        reasoningBody.appendChild(reasoningTextNode);
-                    }
-                    reasoningTextNode.appendData(msg.rd);
-                    if(deltaAtBottom)window.__scrollReasoningToBottom(reasoningBody);
-                }
+            // 更新思考单行：思考已作为时间线片段存在，这里只把最后一个 think-line 的摘要行
+            // 换成最新一行，历史思考块依次留在上面，形成上下滚动的思考流。
+            if(container&&(msg.r!==undefined||msg.rd!==undefined)){
+                var thinkLatest=_latestThinkLine(msg.c!==undefined?msg.c:'');
+                // 首帧时间线还没有带标记的正文，用累计思考原文的最后一行兼容
+                if(!thinkLatest)thinkLatest=_lastNonEmptyLine(msg.r);
+                if(thinkLatest)window.__updateThinkLatest(container,thinkLatest);
             }
 
             // 更新光标

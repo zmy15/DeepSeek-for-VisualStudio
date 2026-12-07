@@ -361,7 +361,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string processTimeline = (timelineContent ?? string.Empty).Trim();
             if (isProcessMessage && processTimeline.Length > 0)
             {
-                string processHtml = RenderMarkdownToHtml(processTimeline);
+                string processHtml = RenderTimelineHtml(processTimeline);
                 string finalHtml = string.IsNullOrWhiteSpace(fullContent)
                     ? string.Empty
                     : RenderMarkdownToHtml(fullContent);
@@ -378,20 +378,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 bodyHtml = RenderMarkdownToHtml(displayContent);
             }
-            string reasoningHtml = string.IsNullOrWhiteSpace(reasoningContent)
-                ? string.Empty
-                : RenderReasoningContentHtml(reasoningContent);
-
+            // 思考内容不再单独输出：已由时间线的 think 片段承载，随 bodyHtml 一并渲染
             var sb = new StringBuilder(512);
             sb.Append("{\"type\":\"streamEnd\",\"i\":");
             sb.Append(messageIndex);
             sb.Append(",\"html\":");
             AppendJsonString(sb, bodyHtml);
-            if (!string.IsNullOrEmpty(reasoningHtml))
-            {
-                sb.Append(",\"reasoningHtml\":");
-                AppendJsonString(sb, reasoningHtml);
-            }
             if (!string.IsNullOrEmpty(extraFooterHtml))
             {
                 sb.Append(",\"footerHtml\":");
@@ -1062,7 +1054,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             if (hasProcessPanel)
             {
-                string processHtml = RenderMarkdownToHtml(timelineContent);
+                string processHtml = RenderTimelineHtml(timelineContent);
                 string finalHtml = string.IsNullOrWhiteSpace(msg.Content)
                     ? string.Empty
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
@@ -1093,8 +1085,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            string reasoningHtml = RenderReasoningPanelHtml(msg.ReasoningContent, idx);
-
             string streamingCursor = isStreaming
                 ? "<span class='streaming-cursor' id='cursor-" + idx + "'></span>"
                 : "";
@@ -1114,7 +1104,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             sb.Append("<div class='msg-avatar ai'>D</div>");
             sb.Append("<div class='msg-bubble ai'>");
             sb.Append("<div class='msg-role-label ai'>DeepSeek</div>");
-            sb.Append(reasoningHtml);
             // ── 内嵌原始 Markdown 内容（`data-raw-content`），供复制按钮读取 ──
             string encodedRawContent = System.Net.WebUtility.HtmlEncode(displayContent);
             // footer 拼在 .msg-content 内部，容器结构由 BuildFooterContainerHtml 统一提供。
@@ -1243,29 +1232,106 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建思考面板 HTML（含 details/summary 包装，带 ID）。
-        /// </summary>
-        private static string RenderReasoningPanelHtml(string reasoningContent, int idx)
-        {
-            bool hasContent = !string.IsNullOrWhiteSpace(reasoningContent);
-            string displayStyle = hasContent ? "block" : "none";
-            string body = hasContent ? RenderReasoningContentHtml(reasoningContent) : string.Empty;
-
-            return
-                "<details class='reasoning-panel' id='reasoning-" + idx + "' open='true' style='display:" + displayStyle + "'>" +
-                "<summary>" + L["chat.html.thinkingTitle"] + "</summary>" +
-                "<div class='reasoning-content' id='reasoning-body-" + idx + "'>" + body + "</div>" +
-                "</details>";
-        }
-
-        /// <summary>
-        /// 仅构建思考内容的 HTML（无面板包装），用于流式结束后的最终渲染 JS。
+        /// 构建思考正文的 HTML（纯文本转义 + 换行转 &lt;br&gt;），供 think-line 折叠块使用。
         /// </summary>
         private static string RenderReasoningContentHtml(string reasoningContent)
         {
             if (string.IsNullOrWhiteSpace(reasoningContent)) return string.Empty;
             string escaped = System.Net.WebUtility.HtmlEncode(reasoningContent);
             return escaped.Replace("\n", "<br>");
+        }
+
+        /// <summary>思考片段起始标记。</summary>
+        /// <remarks>
+        /// 时间线以纯 Markdown 承载，而管道已调用 Markdig 的 DisableHtml()，
+        /// 原始 &lt;details&gt; 会被转义成文本，因此思考片段改用不可能自然出现在正文里的
+        /// 包裹符，由 <see cref="RenderTimelineHtml"/> 在渲染前切分。
+        /// </remarks>
+        internal const string ThinkSegmentOpen = "⟦think⟧";
+
+        /// <summary>思考片段结束标记。</summary>
+        internal const string ThinkSegmentClose = "⟦/think⟧";
+
+        /// <summary>
+        /// 渲染 Agent 执行时间线的 HTML：把思考片段转成默认折叠的单行折叠块，
+        /// 其余内容照常走 Markdown 渲染，最终按原文出现顺序拼接。
+        /// </summary>
+        /// <param name="timelineMarkdown">
+        /// 时间线文本；思考片段由 <see cref="ThinkSegmentOpen"/> 与 <see cref="ThinkSegmentClose"/> 包裹。
+        /// </param>
+        /// <returns>按发生顺序拼接的 HTML 片段；输入为空时返回空字符串。</returns>
+        internal static string RenderTimelineHtml(string? timelineMarkdown)
+        {
+            if (string.IsNullOrWhiteSpace(timelineMarkdown)) return string.Empty;
+
+            string timeline = timelineMarkdown;
+            var sb = new StringBuilder(timeline.Length + 128);
+            int cursor = 0;
+
+            while (cursor < timeline.Length)
+            {
+                int openIdx = timeline.IndexOf(ThinkSegmentOpen, cursor, StringComparison.Ordinal);
+                if (openIdx < 0)
+                {
+                    // 剩余部分没有思考片段，整段按 Markdown 收尾
+                    sb.Append(RenderMarkdownToHtml(timeline.Substring(cursor)));
+                    break;
+                }
+
+                // 标记之前的普通内容照常渲染；标记本身不属于正文，必须切掉不能漏进输出
+                string plain = timeline.Substring(cursor, openIdx - cursor);
+                if (!string.IsNullOrWhiteSpace(plain)) sb.Append(RenderMarkdownToHtml(plain));
+
+                int bodyStart = openIdx + ThinkSegmentOpen.Length;
+                int closeIdx = timeline.IndexOf(ThinkSegmentClose, bodyStart, StringComparison.Ordinal);
+                if (closeIdx < 0)
+                {
+                    // 结束标记缺失（流式中途截断）：余下内容整体当思考正文，
+                    // 否则标记文本会原样显示在界面上
+                    sb.Append(RenderThinkLineHtml(timeline.Substring(bodyStart)));
+                    cursor = timeline.Length;
+                    break;
+                }
+
+                sb.Append(RenderThinkLineHtml(timeline.Substring(bodyStart, closeIdx - bodyStart)));
+                cursor = closeIdx + ThinkSegmentClose.Length;
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 构建单条思考片段的折叠块 HTML：摘要行只显示最新一行且默认收起，全文放在可展开的正文中。
+        /// </summary>
+        /// <param name="thinkContent">思考片段正文，可为多行。</param>
+        /// <returns>折叠块 HTML；内容为空白时返回空字符串。</returns>
+        private static string RenderThinkLineHtml(string? thinkContent)
+        {
+            string text = (thinkContent ?? string.Empty).Trim();
+            if (text.Length == 0) return string.Empty;
+
+            // 不输出 open 属性即默认折叠，与 details 原生语义一致，无需脚本干预
+            return "<details class='think-line'>" +
+                   "<summary><span class='think-label'>" + EscapeHtml(L["chat.html.thinkingTitle"]) + "</span>" +
+                   "<span class='think-latest'>" + EscapeHtml(GetLatestNonEmptyLine(text)) + "</span></summary>" +
+                   "<div class='think-full'>" + RenderReasoningContentHtml(text) + "</div>" +
+                   "</details>";
+        }
+
+        /// <summary>
+        /// 取出文本中最后一个非空行，供折叠态摘要行显示「最新思考内容」。
+        /// </summary>
+        /// <param name="text">思考正文。</param>
+        /// <returns>最后一个非空行（已去除首尾空白）；全为空白行时返回空字符串。</returns>
+        private static string GetLatestNonEmptyLine(string text)
+        {
+            string[] lines = text.Split('\n');
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length > 0) return line;
+            }
+            return string.Empty;
         }
 
         /// <summary>
@@ -1416,9 +1482,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (!thinkMatch.Success)
                 return Markdown.ToHtml(markdown, pipeline);
 
-            string thinkBody = Markdown.ToHtml(thinkMatch.Groups["content"].Value, pipeline);
-            string thinkBlock =
-                $"<details class='reasoning-panel' open='true'><summary>{L["chat.html.thinkingTitle"]}</summary><div class='reasoning-content'>{thinkBody}</div></details>";
+            // 与时间线思考片段统一渲染为默认折叠的单行块，避免旧会话残留旧式敞开面板
+            string thinkBlock = RenderThinkLineHtml(thinkMatch.Groups["content"].Value);
             string answerHtml = Markdown.ToHtml(thinkMatch.Groups["answer"].Value, pipeline);
             return $"{thinkBlock}\n{answerHtml}";
         }
@@ -1881,6 +1946,8 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        "  window.__renderMermaid(document.getElementById('chat-container'));" +
        "};" +
        "document.head.appendChild(mermaidScript);" +
+       // 流式期间前端懒创建的 think-line 需要同一份「思考」标签文案
+       "window.__thinkLabel=" + JsonSerializer.Serialize(L["chat.html.thinkingTitle"]) + ";" +
        BuildContextDebugLabelsJs() +
        BuildDecorateCodeBlocksJsFunction() +
        BuildShiftScrollJs() +

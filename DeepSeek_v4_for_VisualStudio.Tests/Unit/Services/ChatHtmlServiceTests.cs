@@ -151,9 +151,42 @@ public class ChatHtmlServiceTests
     {
         var result = ChatHtmlService.RenderMarkdownToHtml("<think>reason here</think>answer here");
 
-        result.Should().Contain("reasoning-panel");
+        // 独立思考面板已移除：<think> 兼容路径统一渲染为默认折叠的单行 think-line
+        result.Should().Contain("think-line");
+        result.Should().Contain("think-latest");
+        result.Should().NotContain("reasoning-panel");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
+    }
+
+    [Fact]
+    public void RenderTimelineHtml_ThinkSegment_RendersCollapsedSingleLine()
+    {
+        // 时间线里的思考片段必须转成默认折叠的单行块，且不能把标记文本漏到界面上
+        string timeline =
+            "**工具调用**：read_file\n"
+            + ChatHtmlService.ThinkSegmentOpen + "第一行思考\n第二行思考" + ChatHtmlService.ThinkSegmentClose
+            + "\n**工具调用**：build";
+
+        string html = ChatHtmlService.RenderTimelineHtml(timeline);
+
+        int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
+        start.Should().BeGreaterThanOrEqualTo(0);
+
+        // 默认折叠：开标签内不得出现 open
+        int tagEnd = html.IndexOf(">", start, StringComparison.Ordinal);
+        string openTag = html.Substring(start, tagEnd - start + 1);
+        openTag.Should().NotContain("open", "思考块默认应为收起态");
+
+        // 摘要行取最后一个非空行
+        html.Should().Contain("第二行思考");
+
+        // 顺序保持：思考之前的工具调用在块前，之后的在块后
+        html.IndexOf("read_file", StringComparison.Ordinal).Should().BeLessThan(start);
+        html.IndexOf("build", StringComparison.Ordinal).Should().BeGreaterThan(start);
+
+        // 标记本身不得泄漏到渲染结果
+        html.Should().NotContain("⟦");
     }
 
     [Fact]
@@ -577,10 +610,14 @@ public class ChatHtmlServiceTests
         html.Should().Contain("details class='turn-process'",
             "Ask 收尾但有过程的轮次同样应渲染折叠块");
         html.Should().Contain("data-turn-id='81361469'");
-        // 过程在折叠块内，最终总结必须留在折叠块之外
-        int detailsEnd = html.IndexOf("</details>", StringComparison.Ordinal);
-        int summaryIdx = html.IndexOf("已完成", StringComparison.Ordinal);
-        detailsEnd.Should().BeGreaterThanOrEqualTo(0);
+        // 过程在折叠块内，最终总结必须留在折叠块之外。
+        // 注意：data-raw-content 属性里也含同一段总结文本，且它位于折叠块之前，
+        // 因此必须先定位 turn-process 再取其后的第一个 </details>，否则会误判到属性文本上。
+        int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
+        detailsStart.Should().BeGreaterThanOrEqualTo(0);
+        int detailsEnd = html.IndexOf("</details>", detailsStart, StringComparison.Ordinal);
+        detailsEnd.Should().BeGreaterThan(detailsStart, "折叠块必须有结束标签");
+        int summaryIdx = html.IndexOf("已完成", detailsEnd, StringComparison.Ordinal);
         summaryIdx.Should().BeGreaterThan(detailsEnd, "最终总结必须在折叠块之外，才是「只保留总结」");
     }
 
@@ -713,7 +750,8 @@ public class ChatHtmlServiceTests
         string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());
 
         // 内容未变化时不重写 textNode：避免整块文本重排版（C# 侧已按 dirty 裁剪，JS 再兜一层）。
-        html.Should().Contain("if(textNode.data!==msg.c)");
+        // 比较对象是剥离思考标记后的正文（思考已由 think-line 呈现）
+        html.Should().Contain("if(textNode.data!==shown)");
         // 流式期间使用 auto 滚动：高频 smooth 会互相打断并在合成器里堆积动画。
         html.Should().Contain("window.__scrollToBottom('auto');");
     }

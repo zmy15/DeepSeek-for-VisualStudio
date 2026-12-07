@@ -206,6 +206,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Clear();
                     _streamingContent.Clear();
                     _streamingReasoning.Clear();
+                    _reasoningFlushedLength = 0;
                 }
                 _lastReportedStepIndex = 0;
                 _lastReportedStepStatus = string.Empty;

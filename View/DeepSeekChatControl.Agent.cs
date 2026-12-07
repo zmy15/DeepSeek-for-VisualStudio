@@ -829,6 +829,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Clear();
                     _streamingContent.Clear();
                     _streamingReasoning.Clear();
+                    _reasoningFlushedLength = 0;
                     _agentTurnToolCallCount = 0;
                 }
                 ClearAgentStreamingTarget();
@@ -1601,6 +1602,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // ── 更新消息状态为最终完成态（下标无效时跳过更新，与旧分支行为一致）──
             string timelineContent;
             string displayContent;
+            // 收尾前补一次思考入线：本轮若没有工具调用，思考此前从未被 flush 过，
+            // 不补这一次它就只能躺在 ReasoningContent 里，界面上完全不显示
+            FlushStreamingReasoningToTimeline(msgIndex);
             lock (_lock)
             {
                 timelineContent = _agentTimelineContent.ToString().Trim();
@@ -2315,6 +2319,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _agentTimelineContent.Clear();
                 _streamingContent.Clear();
                 _streamingReasoning.Clear();
+                _reasoningFlushedLength = 0;
                 _agentTurnToolCallCount = 0;
             }
 
@@ -2708,6 +2713,54 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _agentTimelineContent.Append(segment);
                     msg.TimelineContent = _agentTimelineContent.ToString();
                 }
+            }
+
+            // 中间文本入线后紧接着把当前思考片段也并入：工具调用即将发生，
+            // 思考必须排在它之前，才能还原「思考 → 工具调用」的真实顺序
+            FlushStreamingReasoningToTimeline();
+        }
+
+        /// <summary>
+        /// 把流式思考内容按发生时刻并入执行时间线：只追加尚未并入的增量，
+        /// 并用 think 片段标记包裹，渲染时成为默认折叠的单行思考块。
+        /// </summary>
+        /// <remarks>
+        /// 用游标而非清空 <see cref="_streamingReasoning"/>：该字段还要作为消息的
+        /// ReasoningContent 持久化并回传落盘，清空会让历史会话丢失思考原文。
+        /// </remarks>
+        /// <param name="targetMessageIndex">
+        /// 指定要写入的消息下标；为 null 时回退到当前流式锚点。
+        /// 收尾路径必须显式传入，避免锚点已失效时写错消息。
+        /// </param>
+        private void FlushStreamingReasoningToTimeline(int? targetMessageIndex = null)
+        {
+            lock (_lock)
+            {
+                int msgIndex = targetMessageIndex ?? ResolveAgentStreamingIndex();
+                if (msgIndex < 0 || msgIndex >= _messages.Count)
+                    return;
+
+                string all = _streamingReasoning.ToString();
+                if (all.Length <= _reasoningFlushedLength)
+                    return;
+
+                string segment = all.Substring(_reasoningFlushedLength).Trim();
+                // 游标按原文长度推进：Trim 只会去掉首尾空白，不能因此重发未变化的内容
+                _reasoningFlushedLength = all.Length;
+                if (segment.Length == 0)
+                    return;
+
+                if (_agentTimelineContent.Length > 0)
+                    _agentTimelineContent.Append('\n');
+                _agentTimelineContent
+                    .Append(ChatHtmlService.ThinkSegmentOpen)
+                    .Append(segment)
+                    .Append(ChatHtmlService.ThinkSegmentClose);
+
+                // 思考本身也是过程内容：置位后该轮才会被判定为可折叠
+                _currentAgentTurnProducedProcess = true;
+
+                _messages[msgIndex].TimelineContent = _agentTimelineContent.ToString();
             }
         }
 
