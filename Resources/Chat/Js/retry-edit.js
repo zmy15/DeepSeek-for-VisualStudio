@@ -735,6 +735,21 @@ window._showCopyFeedback=function(msgIndex){
         return div;
     }
 
+    // 确保过程折叠块内存在承载「过程行」的文本节点，返回该节点。
+    // 过程行（工具调用、中间文本）只随 c 字段下发，必须落在折叠块内部，
+    // 否则折叠块展开后只剩思考摘要，看不到实际执行过程。
+    function _ensureProcessText(bodyEl){
+        if(!bodyEl)return null;
+        var el=bodyEl.querySelector(':scope > .turn-process-text');
+        if(!el){
+            el=document.createElement('div');
+            el.className='turn-process-text';
+            el.style.whiteSpace='pre-line';  // 流式内容保留换行
+            bodyEl.appendChild(el);
+        }
+        return el;
+    }
+
     // 启动过程折叠块的计时：摘要行每秒刷新一次耗时。
     // 计时起点取前端首次收到该消息流式帧的时刻，前后端不共享时间基准，避免时钟漂移。
     function _startTurnTimer(container){
@@ -792,6 +807,17 @@ window._showCopyFeedback=function(msgIndex){
                     // 正文挂在折叠块之外：折叠块只装过程内容，答复直接显示在气泡里。
                     finalBody.appendChild(textNode);
                 }
+                // 过程行落在折叠块内部：c 承载「时间线 + 正文」，
+                // 剥离思考标记后剩下的就是工具调用与中间文本。
+                // 与答复区分开渲染，避免二者互相挤掉对方的内容。
+                if(msg.c!==undefined){
+                    var processText=_ensureProcessText(_ensureTurnProcess(container));
+                    if(processText){
+                        var procShown=_stripThinkSegments(msg.c);
+                        if(processText.textContent!==procShown)processText.textContent=procShown;
+                    }
+                }
+
                 if(msg.fc!==undefined){
                     // 纯答复：折叠块之外只显示它，时间线过程行不进入这里。
                     // 内容未变时不重写，避免整块文本重排版。

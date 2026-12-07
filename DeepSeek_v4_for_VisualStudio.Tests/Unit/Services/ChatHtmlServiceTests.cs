@@ -466,6 +466,11 @@ public class ChatHtmlServiceTests
             "window.__copyMessage",
             "window.__applyCtxDebugTheme",
             "_flushStreamBuf",
+            // 双通道渲染的关键函数：过程行与答复分别落到折叠块内、外，
+            // 任一缺失都会导致二者互斥丢内容
+            "_ensureTurnProcess",
+            "_ensureProcessText",
+            "_ensureFinalBody",
         })
         {
             js.Should().Contain(marker, $"外移后的脚本应包含 {marker}");
