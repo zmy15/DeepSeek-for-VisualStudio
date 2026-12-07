@@ -1532,7 +1532,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 同步批处理缓冲并强制刷新，确保增量内容已推送 ──
             string combinedFooter = (extraFooterHtml ?? string.Empty) + footerHtml;
-            BatchStreamingUpdate(msgIndex, displayContent, reasoning, isComplete: true);
+            // 收尾帧同时带纯答复：避免流式期间折叠块外出现时间线过程文本
+            BatchStreamingUpdate(msgIndex, displayContent, reasoning, isComplete: true, finalContent: content);
 
             // ── 使用非阻塞 PostWebMessageAsString 发送最终渲染 ──
             PostStreamEnd(msgIndex, content, reasoning, combinedFooter);
@@ -2558,6 +2559,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             int msgIndex;
             string displayContent;
+            string finalContent;
             lock (_lock)
             {
                 msgIndex = ResolveAgentStreamingIndex();
@@ -2578,9 +2580,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 displayContent = ChatHtmlService.BuildAssistantDisplayContent(
                     msg.TimelineContent,
                     msg.Content);
+                // 纯答复单独带出：折叠块之外只渲染它，避免时间线过程行混进答复区
+                finalContent = msg.Content;
             }
 
-            QueueAgentDisplayUpdate(msgIndex, displayContent);
+            QueueAgentDisplayUpdate(msgIndex, displayContent, finalContent);
         }
 
         /// <summary>
@@ -2670,7 +2674,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 || string.Equals(normalized, "Thinking…", StringComparison.OrdinalIgnoreCase);
         }
 
-        private void QueueAgentDisplayUpdate(int messageIndex, string displayContent)
+        private void QueueAgentDisplayUpdate(int messageIndex, string displayContent, string? finalContent = null)
         {
             _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
@@ -2678,7 +2682,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (ChatWebView.CoreWebView2 == null || messageIndex < 0) return;
                 try
                 {
-                    BatchStreamingUpdate(messageIndex, displayContent, string.Empty);
+                    BatchStreamingUpdate(messageIndex, displayContent, string.Empty, finalContent: finalContent);
                 }
                 catch { }
             });

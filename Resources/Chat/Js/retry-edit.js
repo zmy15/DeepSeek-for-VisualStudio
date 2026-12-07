@@ -719,6 +719,22 @@ window._showCopyFeedback=function(msgIndex){
         return bodyEl;
     }
 
+    // 确保气泡内存在承载最终答复的容器，返回该元素。
+    // 答复必须落在过程折叠块之外：过程内容可折叠，但答复是结论，不应被折起来。
+    function _ensureFinalBody(container){
+        if(!container)return null;
+        var existing=container.querySelector(':scope > .turn-final-body');
+        if(existing)return existing;
+        var div=document.createElement('div');
+        div.className='turn-final-body';
+        div.style.whiteSpace='pre-line';  // 流式内容保留换行
+        // 插到过程折叠块之后：保持「先过程、后结论」的阅读顺序
+        var details=container.querySelector(':scope > .turn-process');
+        if(details&&details.nextSibling)container.insertBefore(div,details.nextSibling);
+        else container.appendChild(div);
+        return div;
+    }
+
     // 启动过程折叠块的计时：摘要行每秒刷新一次耗时。
     // 计时起点取前端首次收到该消息流式帧的时刻，前后端不共享时间基准，避免时钟漂移。
     function _startTurnTimer(container){
@@ -767,20 +783,21 @@ window._showCopyFeedback=function(msgIndex){
                 // 防护：若 streamEnd 已将 _textNode 显式置为 null，说明已渲染完成，
                 //    此时不应再创建 textNode 覆盖 innerHTML（防止 late chunk 竞态）
                 if(container._textNode===null)continue;
-                var bodyEl=_ensureTurnProcess(container);
-                if(!bodyEl)continue;
                 var textNode=container._textNode;
                 if(!textNode){
+                    var finalBody=_ensureFinalBody(container);
+                    if(!finalBody)continue;
                     textNode=document.createTextNode('');
                     container._textNode=textNode;
-                    // body 可能刚创建（空）或已含 think-line；追加到末尾即可保证
-                    // 「思考在前、正文在后」的顺序，无需再清空容器，也就不会抹掉思考块。
-                    bodyEl.appendChild(textNode);
-                    bodyEl.style.whiteSpace='pre-line';  // 流式内容保留换行
+                    // 正文挂在折叠块之外：折叠块只装过程内容，答复直接显示在气泡里。
+                    finalBody.appendChild(textNode);
                 }
-                if(msg.c!==undefined){
-                    // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
-                    // C# 侧已按「仅正文变化才带 c」裁剪，这里再兜一层幂等保护。
+                if(msg.fc!==undefined){
+                    // 纯答复：折叠块之外只显示它，时间线过程行不进入这里。
+                    // 内容未变时不重写，避免整块文本重排版。
+                    if(textNode.data!==msg.fc)textNode.textContent=msg.fc;
+                }else if(msg.c!==undefined){
+                    // 兼容旧帧与纯问答模式：整段内容就是答复本身。
                     // 思考片段标记不参与正文展示：已由折叠的 think-line 块承载。
                     var shown=_stripThinkSegments(msg.c);
                     if(textNode.data!==shown)textNode.textContent=shown;

@@ -1984,7 +1984,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string? reasoningContent,
             bool isComplete,
             string? reasoningDelta = null,
-            string? contentDelta = null)
+            string? contentDelta = null,
+            string? finalContent = null)
         {
             if (!CanPostStreamingUpdateNow())
             {
@@ -2000,7 +2001,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     reasoningContent,
                     isComplete,
                     reasoningDelta,
-                    contentDelta);
+                    contentDelta,
+                    finalContent);
                 ChatWebView.CoreWebView2.PostWebMessageAsString(json);
             }
             catch (Exception ex)

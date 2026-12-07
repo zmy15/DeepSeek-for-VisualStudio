@@ -721,6 +721,36 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
+    public void BuildStreamUpdateJson_WithFinalContent_EmitsSeparateField()
+    {
+        // 纯答复必须与「时间线 + 正文」的 c 字段分离，
+        // 否则折叠块之外会混入工具调用等过程行。
+        string json = ChatHtmlService.BuildStreamUpdateJson(
+            messageIndex: 3,
+            streamingContent: "过程行\n最终答复",
+            reasoningContent: null,
+            isComplete: false,
+            finalContent: "最终答复");
+
+        json.Should().Contain("\"c\":\"过程行\\n最终答复\"");
+        json.Should().Contain("\"fc\":\"最终答复\"");
+    }
+
+    [Fact]
+    public void BuildStreamUpdateJson_WithoutFinalContent_OmitsField()
+    {
+        // 未传纯答复时不得输出 fc，前端据此回退到 c，保证纯问答模式不出现空白。
+        string json = ChatHtmlService.BuildStreamUpdateJson(
+            messageIndex: 3,
+            streamingContent: "只有正文",
+            reasoningContent: null,
+            isComplete: false);
+
+        json.Should().NotContain("\"fc\":");
+        json.Should().Contain("\"c\":\"只有正文\"");
+    }
+
+    [Fact]
     public void BuildInitialPage_RegistersF7ViewCodeForwarding()
     {
         string html = ChatHtmlService.BuildInitialPage(new List<ChatMessage>());

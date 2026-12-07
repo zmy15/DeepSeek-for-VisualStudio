@@ -306,12 +306,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 构建流式增量更新的 JSON 消息（用于 PostWebMessageAsString）。
-        /// 短键名减少序列化开销：i=msgIndex, c=content, cd=content delta,
-        /// r=reasoning, rd=reasoning delta, f=isFinished
+        /// 短键名减少序列化开销：i=msgIndex, c=content（时间线 + 正文）, cd=content delta,
+        /// r=reasoning, rd=reasoning delta, f=isFinished,
+        /// fc=final content（纯答复，不含时间线过程文本）
         /// </summary>
         public static string BuildStreamUpdateJson(int messageIndex, string? streamingContent,
             string? reasoningContent, bool isComplete,
-            string? reasoningDelta = null, string? contentDelta = null)
+            string? reasoningDelta = null, string? contentDelta = null,
+            string? finalContent = null)
         {
             // 使用手动拼接 JSON 避免 System.Text.Json 的分配开销（高频调用场景）
             var sb = new StringBuilder(256);
@@ -326,6 +328,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 sb.Append(",\"cd\":");
                 AppendJsonString(sb, contentDelta);
+            }
+            // fc = 纯答复（不含时间线过程文本）：折叠块外只渲染它；
+            // c 仍承载「时间线 + 正文」，用于过程区内容
+            if (finalContent != null)
+            {
+                sb.Append(",\"fc\":");
+                AppendJsonString(sb, finalContent);
             }
             if (!string.IsNullOrEmpty(reasoningContent))
             {

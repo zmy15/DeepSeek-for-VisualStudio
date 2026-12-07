@@ -2637,6 +2637,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             public StringBuilder ContentDelta = new(256);
             public StringBuilder Reasoning = new(64);
             public StringBuilder ReasoningDelta = new(256);
+            /// <summary>
+            /// 纯答复内容（不含时间线过程文本），用于过程折叠块之外的最终答复渲染。
+            /// 与 <see cref="Content"/> 语义独立：后者承载「时间线 + 正文」，会包含工具调用等过程行。
+            /// </summary>
+            public StringBuilder FinalContent = new(256);
             public bool IsComplete;
             public long LastFlushTicks;
             /// <summary>上次刷新时的完整 Reason 长度，用于兼容全量更新调用点</summary>
@@ -2700,7 +2705,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string? reasoning = null,
             bool isComplete = false,
             string? reasoningDelta = null,
-            string? contentDelta = null)
+            string? contentDelta = null,
+            string? finalContent = null)
         {
             lock (_streamBatchLock)
             {
@@ -2719,6 +2725,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         ref state.ContentDeltaStarted, ref state.LastFlushedContentLength);
                     // 整段被替换：本帧必须携带 c（即使长度变短，例如时间线被重排）。
                     state.ContentDirty = true;
+                }
+                if (finalContent != null)
+                {
+                    // 纯答复独立缓存：与 Content 的合并/增量逻辑完全分离，
+                    // 避免过程行文本通过 c 漏到折叠块之外。
+                    state.FinalContent.Clear();
+                    state.FinalContent.Append(finalContent);
                 }
                 if (contentDelta != null)
                 {
@@ -2797,7 +2810,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         reasoningSnapshot,
                         state.IsComplete,
                         reasoningDeltaSnapshot,
-                        contentDeltaSnapshot);
+                        contentDeltaSnapshot,
+                        state.FinalContent.ToString());
                     state.ContentDelta.Clear();
                     state.ReasoningDelta.Clear();
                     state.ContentDirty = false;
