@@ -1115,19 +1115,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建一轮 Agent 任务的「过程内容块」HTML。
-        /// 过程内容平铺常显，不再使用 details/summary 折叠：用户无需点击即可看到
-        /// 工具调用与中间文本，最终答复由调用方追加在块之后。
+        /// 构建一轮 Agent 任务的「过程折叠块」HTML：默认收起，
+        /// 摘要行由前端填充实时用时与最新一行内容，对话结束后改写为「已完成，用时 xxx」。
+        /// 内层思考片段各自保留折叠，形成「外层过程折叠 + 内层思考折叠」两层结构。
         /// </summary>
         /// <param name="processHtml">已完成 Markdown 渲染的过程内容 HTML（工具调用、中间文本、工具返回）。</param>
-        /// <returns>过程内容块的 HTML 片段。</returns>
+        /// <returns>过程折叠块的 HTML 片段。</returns>
         private static string RenderTurnProcessPanelHtml(string processHtml)
         {
-            // 外层保留 .turn-process 以复用既有卡片的边框与背景样式；
-            // 去掉 summary 后样式表中与其折叠相关的规则不再参与渲染。
-            return "<div class='turn-process'>" +
+            // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
+            // 摘要行留两个空 span：.turn-process-state 承载「用时 / 已完成」文案，
+            // .turn-process-latest 承载滚动的最新一行内容，均由前端按需填充，
+            // C# 侧不感知计时，避免把运行时长写进渲染层。
+            return "<details class='turn-process'>" +
+                   "<summary><span class='turn-process-state'></span><span class='turn-process-latest'></span></summary>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
-                   "</div>";
+                   "</details>";
         }
 
         /// <summary>
@@ -1846,6 +1849,7 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        "};" +
        "document.head.appendChild(mermaidScript);" +
        BuildContextDebugLabelsJs() +
+       BuildTurnProcessLabelsJs() +
        BuildDecorateCodeBlocksJsFunction() +
        BuildShiftScrollJs() +
        BuildVsShortcutForwardingJs() +

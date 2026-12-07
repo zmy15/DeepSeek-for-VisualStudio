@@ -299,10 +299,10 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
-    public void BuildStreamEndJson_ProcessTurn_RendersProcessBlockFlat()
+    public void BuildStreamEndJson_ProcessTurn_RendersCollapsedBlock()
     {
-        // 回归：过程内容已改为平铺常显，不再包 details/summary，
-        // 因此 streamEnd 下发的 HTML 不应再出现折叠块标记与轮次定位属性。
+        // 回归：过程块恢复为 details 折叠，默认收起，
+        // 摘要行留两个空 span，由前端填充实时用时与滚动的最新内容。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "最终总结",
@@ -313,16 +313,18 @@ public class ChatHtmlServiceTests
             isProcessMessage: true,
             toolCallCount: 2);
 
-        json.Should().Contain("turn-process");
-        json.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
-        json.Should().NotContain("data-turn-id", "平铺后不再需要轮次定位属性");
+        json.Should().Contain("<details class='turn-process'", "过程块应为可折叠容器");
+        json.Should().Contain("turn-process-state", "摘要行需要承载用时文案的 span");
+        json.Should().Contain("turn-process-latest", "摘要行需要承载滚动内容的 span");
+        json.Should().Contain("turn-process-body");
+        json.Should().NotContain("data-turn-id", "轮次定位属性已随自动收起链路移除");
         json.Should().Contain("最终总结");
     }
 
     [Fact]
-    public void BuildStreamEndJson_ZeroToolCalls_RendersProcessBlockFlat()
+    public void BuildStreamEndJson_ZeroToolCalls_RendersCollapsedBlock()
     {
-        // 边界：过程块存在（有中间文本）但一次工具都没调用时，同样平铺渲染。
+        // 边界：过程块存在（有中间文本）但一次工具都没调用时，同样渲染为折叠块。
         string json = ChatHtmlService.BuildStreamEndJson(
             1,
             "总结",
@@ -332,8 +334,8 @@ public class ChatHtmlServiceTests
             isProcessMessage: true,
             toolCallCount: 0);
 
-        json.Should().Contain("turn-process");
-        json.Should().NotContain("<details class='turn-process'");
+        json.Should().Contain("<details class='turn-process'");
+        json.Should().Contain("turn-process-latest");
     }
 
     /// <summary>
@@ -497,14 +499,15 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        html.Should().Contain("turn-process",
-            "Ask 收尾但有过程的轮次同样应渲染过程内容块");
-        html.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
-        // 过程内容在前、最终总结紧随其后，两者同处一个气泡
-        int processIdx = html.IndexOf("<div class='turn-process'>", StringComparison.Ordinal);
+        html.Should().Contain("<details class='turn-process'",
+            "Ask 收尾但有过程的轮次同样应渲染过程折叠块");
+        // 过程折叠块在前、最终总结必须留在折叠块之外，收起时即只显示结论
+        int processIdx = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
         processIdx.Should().BeGreaterThanOrEqualTo(0);
-        int summaryIdx = html.IndexOf("已完成", processIdx, StringComparison.Ordinal);
-        summaryIdx.Should().BeGreaterThan(processIdx, "最终总结必须排在过程内容之后");
+        int detailsEndIdx = html.IndexOf("</details>", processIdx, StringComparison.Ordinal);
+        detailsEndIdx.Should().BeGreaterThan(processIdx, "过程折叠块必须有结束标签");
+        int summaryIdx = html.IndexOf("LeetCode 22", detailsEndIdx, StringComparison.Ordinal);
+        summaryIdx.Should().BeGreaterThan(detailsEndIdx, "最终总结必须排在折叠块之外");
     }
 
     [Fact]
@@ -527,7 +530,7 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
-    public void AppendAssistantMessageHtml_ProcessBlock_RendersFlatWithoutDetails()
+    public void AppendAssistantMessageHtml_ProcessBlock_RendersCollapsedDetails()
     {
         var message = new ChatMessage
         {
@@ -542,11 +545,17 @@ public class ChatHtmlServiceTests
 
         string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
 
-        // 过程内容平铺常显：不再生成 details/summary，也不再需要轮次定位属性
-        html.Should().Contain("<div class='turn-process'>");
+        // 过程块为 details 折叠：默认收起（不输出 open），内容位于 body 内
+        html.Should().Contain("<details class='turn-process'");
         html.Should().Contain("步骤 1: 写入文件");
-        html.Should().NotContain("<details class='turn-process'", "过程块已改为平铺，不再折叠");
-        html.Should().NotContain("data-turn-id", "平铺后不再需要轮次定位属性");
+        html.Should().Contain("turn-process-state");
+        html.Should().Contain("turn-process-latest");
+        html.Should().NotContain("data-turn-id", "轮次定位属性已随自动收起链路移除");
+
+        int detailsStart = html.IndexOf("<details class='turn-process'", StringComparison.Ordinal);
+        int detailsTagEnd = html.IndexOf('>', detailsStart);
+        string openTag = html.Substring(detailsStart, detailsTagEnd - detailsStart + 1);
+        openTag.Should().NotContain("open", "过程块应以收起态渲染");
     }
 
     private static string InvokePrivateStaticString(string methodName)

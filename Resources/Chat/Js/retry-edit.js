@@ -502,6 +502,13 @@ window._showCopyFeedback=function(msgIndex){
                     var cursorEl = document.getElementById('cursor-' + msg.i);
                     if (cursorEl) cursorEl.style.display = 'none';
                     var containerEl = document.getElementById('msg-body-' + msg.i);
+                    // 覆盖前先停表并暂存计时起点：innerHTML 会重建 DOM，但定时器对象挂在元素上，
+                    // 不清理会让纯正文消息（不含过程块）留下无人回收的 setInterval。
+                    var turnStartAt = containerEl ? containerEl._turnStart : null;
+                    if (containerEl && containerEl._turnTimer) {
+                        clearInterval(containerEl._turnTimer);
+                        containerEl._turnTimer = null;
+                    }
                     if (containerEl) {
                         containerEl._textNode = null;
                         containerEl.style.whiteSpace = '';
@@ -512,6 +519,13 @@ window._showCopyFeedback=function(msgIndex){
                             var container = containerEl;
                             if (container) {
                                 container.innerHTML = msg.html;
+                                // 落定过程折叠块摘要：覆盖前已停表，这里把计时起点写回，
+                                // 由 _finishTurnTimer 重新查询新的 summary 并写「已完成，用时 xxx」。
+                                // 纯正文消息不含 .turn-process，函数内部查不到节点会安全返回。
+                                if (turnStartAt != null) {
+                                    container._turnStart = turnStartAt;
+                                    _finishTurnTimer(container);
+                                }
                                 // 存储原始 Markdown 内容，供复制按钮使用
                                 if (msg.rawContent) {
                                     container.setAttribute('data-raw-content', msg.rawContent);
@@ -680,6 +694,56 @@ window._showCopyFeedback=function(msgIndex){
         }catch(e){}
     };
 
+    // 确保消息气泡内的过程折叠外壳存在，返回可插入内容的 .turn-process-body。
+    // 外壳由前端懒创建：流式首帧时气泡里还没有任何过程结构；历史消息则自带 details。
+    function _ensureTurnProcess(container){
+        if(!container)return null;
+        var body=container.querySelector(':scope > .turn-process > .turn-process-body');
+        if(body)return body;
+        var details=document.createElement('details');
+        details.className='turn-process';
+        var summary=document.createElement('summary');
+        var state=document.createElement('span');
+        state.className='turn-process-state';
+        var latest=document.createElement('span');
+        latest.className='turn-process-latest';
+        summary.appendChild(state);
+        summary.appendChild(latest);
+        details.appendChild(summary);
+        var bodyEl=document.createElement('div');
+        bodyEl.className='turn-process-body';
+        details.appendChild(bodyEl);
+        // 插到气泡首位：过程内容先于最终答复出现，与静态渲染的顺序保持一致
+        container.insertBefore(details,container.firstChild);
+        _startTurnTimer(container);
+        return bodyEl;
+    }
+
+    // 启动过程折叠块的计时：摘要行每秒刷新一次耗时。
+    // 计时起点取前端首次收到该消息流式帧的时刻，前后端不共享时间基准，避免时钟漂移。
+    function _startTurnTimer(container){
+        if(!container||container._turnTimer)return;
+        if(container._turnStart==null)container._turnStart=performance.now();
+        container._turnTimer=setInterval(function(){
+            var state=container.querySelector(':scope > .turn-process > summary .turn-process-state');
+            if(!state||!window.__turnProcessLabels)return;
+            var secs=Math.max(0,Math.round((performance.now()-container._turnStart)/1000));
+            state.textContent=String(window.__turnProcessLabels.running).replace('{0}',secs+'s');
+        },1000);
+    }
+
+    // 停止计时并落定「已完成，用时 xxx」；无计时数据（如重载后收到迟到终态）时去掉占位符。
+    function _finishTurnTimer(container){
+        if(!container)return;
+        if(container._turnTimer){clearInterval(container._turnTimer);container._turnTimer=null;}
+        var state=container.querySelector(':scope > .turn-process > summary .turn-process-state');
+        if(!state||!window.__turnProcessLabels)return;
+        var template=String(window.__turnProcessLabels.completed);
+        state.textContent=container._turnStart!=null
+            ? template.replace('{0}',Math.max(0,Math.round((performance.now()-container._turnStart)/1000))+'s')
+            : template.replace(/\s*·?\s*\{0\}/,'');
+    }
+
     function _flushStreamBuf(ts){
         var keys=Object.keys(_streamBuf);
         if(keys.length===0){_rafPending=false;return;}
@@ -698,22 +762,21 @@ window._showCopyFeedback=function(msgIndex){
                 else container._rawStream=(container._rawStream||'')+msg.cd;
             }
 
-            // 更新正文内容
+            // 更新正文内容：文本节点挂在 .turn-process-body 内，与外层折叠块结构保持一致
             if(container&&(msg.c!==undefined||msg.cd!==undefined)){
                 // 防护：若 streamEnd 已将 _textNode 显式置为 null，说明已渲染完成，
                 //    此时不应再创建 textNode 覆盖 innerHTML（防止 late chunk 竞态）
                 if(container._textNode===null)continue;
+                var bodyEl=_ensureTurnProcess(container);
+                if(!bodyEl)continue;
                 var textNode=container._textNode;
                 if(!textNode){
                     textNode=document.createTextNode('');
                     container._textNode=textNode;
-                    // 只移除残留子节点，保留已插入的 think-line：
-                    // 直接 textContent='' 会把刚出现的思考块一起抹掉，导致流式期间思考闪没。
-                    var keepThink=container.querySelector('.think-line');
-                    container.textContent='';
-                    if(keepThink)container.appendChild(keepThink);
-                    container.appendChild(textNode);
-                    container.style.whiteSpace='pre-line';  // 流式内容保留换行
+                    // body 可能刚创建（空）或已含 think-line；追加到末尾即可保证
+                    // 「思考在前、正文在后」的顺序，无需再清空容器，也就不会抹掉思考块。
+                    bodyEl.appendChild(textNode);
+                    bodyEl.style.whiteSpace='pre-line';  // 流式内容保留换行
                 }
                 if(msg.c!==undefined){
                     // 内容未变时不重写文本节点：textContent 赋值会触发整块文本重排版。
@@ -727,9 +790,19 @@ window._showCopyFeedback=function(msgIndex){
             // 更新思考块：Agent 模式的思考随 timeline 的 c 字段下发（带 ⟦think⟧ 标记），
             // 帧里可能没有 r/rd，因此必须从累积的原始流文本中提取，否则流式期间永远不显示。
             if(container){
+                var thinkBody=_ensureTurnProcess(container);
                 var thinkText=msg.r!==undefined?msg.r:'';
                 if(!thinkText)thinkText=_latestThinkBody(container._rawStream||'');
-                if(thinkText)window.__updateThink(container,thinkText);
+                if(thinkText&&thinkBody)window.__updateThink(thinkBody,thinkText);
+            }
+
+            // 摘要行滚动显示折叠内最新一行内容：先剥离思考标记，避免标记本身被显示出来
+            if(container&&container._rawStream){
+                var latestEl=container.querySelector(':scope > .turn-process > summary .turn-process-latest');
+                if(latestEl){
+                    var latestLine=_lastNonEmptyLine(_stripThinkSegments(container._rawStream));
+                    if(latestEl.textContent!==latestLine)latestEl.textContent=latestLine;
+                }
             }
 
             // 更新光标

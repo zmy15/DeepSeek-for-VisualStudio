@@ -635,6 +635,8 @@
 	"chat.html.taskProgress": "{0}/{1} steps",
 	"chat.html.terminalConfirm": "This command will modify system state. Allow execution?",
 	"chat.html.terminalWarning": "AI requests executing the following command in terminal:",
+	"chat.html.turnProcessRunning": "Running {0} · ",
+	"chat.html.turnProcessCompleted": "Completed in {0}",
 	"chat.html.thinkingLoading": "Thinking...",
 	"chat.html.tokenStatsPrefix": "Tokens:",
 	"evaluation.saveDialogTitle": "Export session evaluation",
