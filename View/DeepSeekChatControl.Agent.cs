@@ -546,12 +546,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// 将当前 Git 状态（分支 / 最新提交 / 仓库不存在）合并进 IDE 活动文本注入块。
         /// Git 采集失败时静默降级，只注入 IDE 文本；两者都无内容时返回 null。
         /// </summary>
+        /// <remarks>
+        /// 调用方位于 UI 线程，因此这里只读 <c>GitContextProvider</c> 的缓存，不触发同步 git 子进程；
+        /// 首次调用或工作区刚切换时可能暂时没有 Git 块，下一轮问答会自动补上。
+        /// </remarks>
         private string? MergeGitContext(string? ideBlock, string? solutionPath)
         {
             try
             {
-                string? gitBlock = _gitContextProvider.BuildPromptBlock(
-                    _gitContextProvider.Capture(solutionPath));
+                // 非阻塞获取：命中缓存立即返回，过期时由 GitContextProvider 在后台刷新，
+                // 避免每轮提问在 UI 线程等待 git 子进程（issue #139 同类问题）。
+                string? gitBlock = _gitContextProvider.GetGitContextBlock(solutionPath);
 
                 if (string.IsNullOrWhiteSpace(ideBlock)) return gitBlock;
                 if (string.IsNullOrWhiteSpace(gitBlock)) return ideBlock;

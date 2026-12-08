@@ -403,25 +403,52 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
         }
 
+        /// <summary>输入历史写盘串行化通道，避免后台并发写同一文件导致内容截断。</summary>
+        private readonly SemaphoreSlim _inputHistorySaveLock = new SemaphoreSlim(1, 1);
+
         /// <summary>
-        /// 持久化保存输入历史（按项目隔离）。
+        /// 持久化保存输入历史（按项目隔离）。写盘走后台串行队列，不阻塞 UI 线程。
         /// </summary>
+        /// <remarks>
+        /// 由 <see cref="RecordInputHistory"/> 在发送消息的 UI 线程段调用；
+        /// 同步写入在网络盘/慢盘上会拖慢发送（issue #139 同类问题），因此改为后台排队。
+        /// JSON 与路径在调用线程生成快照，保证写入顺序与内存列表一致。
+        /// </remarks>
         private void SaveInputHistory()
         {
+            string filePath;
+            string json;
             try
             {
-                var filePath = GetInputHistoryFilePath();
-                var dir = Path.GetDirectoryName(filePath);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
-
-                var json = System.Text.Json.JsonSerializer.Serialize(_inputHistory);
-                File.WriteAllText(filePath, json, Encoding.UTF8);
+                filePath = GetInputHistoryFilePath();
+                json = System.Text.Json.JsonSerializer.Serialize(_inputHistory);
             }
             catch (Exception ex)
             {
                 Logger.Warn($"[InputHistory] 保存历史失败: {ex.Message}");
+                return;
             }
+
+            _ = Task.Run(async () =>
+            {
+                await _inputHistorySaveLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    var dir = Path.GetDirectoryName(filePath);
+                    if (!string.IsNullOrEmpty(dir))
+                        Directory.CreateDirectory(dir);
+
+                    File.WriteAllText(filePath, json, Encoding.UTF8);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn($"[InputHistory] 保存历史失败: {ex.Message}");
+                }
+                finally
+                {
+                    _inputHistorySaveLock.Release();
+                }
+            });
         }
 
         /// <summary>

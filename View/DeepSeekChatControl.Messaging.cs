@@ -248,16 +248,25 @@ namespace DeepSeek_v4_for_VisualStudio.View
             List<string> attachedImageDataUris = new();
             List<string> attachedImageFileNames = new();
             List<string> attachedImagePaths = new();
-            foreach (string imagePath in _attachedFilePaths.Where(OcrService.IsImageFile))
+
+            // 缩略图需要 BitmapImage 解码 + PNG 重编码，大图/多图时很慢；
+            // 此处已从上一个 Task.Run 回到 UI 线程，直接循环会卡住输入（issue #139 同类问题），
+            // 因此只保留纯数据搬运，编码整体下沉到线程池。
+            var imagePathsForThumbnail = _attachedFilePaths.Where(OcrService.IsImageFile).ToList();
+            var thumbnailResults = await Task.Run(() =>
+                imagePathsForThumbnail
+                    .Select(path => (Path: path, DataUri: CreateImageThumbnailDataUri(path)))
+                    .ToList());
+
+            foreach (var (imagePath, dataUri) in thumbnailResults)
             {
-                string? dataUri = CreateImageThumbnailDataUri(imagePath);
                 if (string.IsNullOrWhiteSpace(dataUri))
                 {
                     Logger.Warn($"[Preview] 图片缩略图生成失败，跳过: {Path.GetFileName(imagePath)}");
                     continue;
                 }
 
-                attachedImageDataUris.Add(dataUri);
+                attachedImageDataUris.Add(dataUri!);
                 attachedImageFileNames.Add(Path.GetFileName(imagePath));
                 attachedImagePaths.Add(imagePath);
             }
