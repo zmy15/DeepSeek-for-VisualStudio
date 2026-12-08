@@ -456,13 +456,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
         }
 
+        /// <summary>附件列表缩略图刷新版本号，用于丢弃已过期的后台解码结果。</summary>
+        private int _attachedThumbnailVersion;
+
         /// <summary>
         /// 刷新附件文件标签 UI。
+        /// 列表项先立即呈现（缩略图留空），图片缩略图在线程池解码后再回填，
+        /// 避免多图/大图解码阻塞 UI 线程（issue #139 同类问题）。
         /// </summary>
         private void RefreshAttachedFilesUI()
         {
-            AttachedFilesControl.ItemsSource = null;
-            AttachedFilesControl.ItemsSource = _attachedFilePaths
+            var items = _attachedFilePaths
                 .Select(path =>
                 {
                     // 只判定一次图片类型，供图标/缩略图互斥显示与缩略图生成共用
@@ -472,10 +476,40 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         FilePath = path,
                         FileName = System.IO.Path.GetFileName(path),
                         IsImage = isImage,
-                        ThumbnailSource = isImage ? CreateThumbnail(path) : null,
+                        ThumbnailSource = null,
                     };
                 })
                 .ToList();
+
+            AttachedFilesControl.ItemsSource = null;
+            AttachedFilesControl.ItemsSource = items;
+
+            var imageItems = items.Where(item => item.IsImage).ToList();
+            if (imageItems.Count == 0)
+                return;
+
+            // 连续触发刷新时只让最后一次解码结果生效，避免旧结果覆盖新列表
+            int version = System.Threading.Interlocked.Increment(ref _attachedThumbnailVersion);
+
+            _ = Task.Run(async () =>
+            {
+                foreach (var item in imageItems)
+                    item.ThumbnailSource = CreateThumbnail(item.FilePath);
+
+                if (System.Threading.Volatile.Read(ref _attachedThumbnailVersion) != version)
+                    return;
+
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+                // 解码期间可能又发生新的刷新，回到 UI 线程后二次校验，避免旧结果覆盖新列表
+                if (System.Threading.Volatile.Read(ref _attachedThumbnailVersion) != version)
+                    return;
+
+                // AttachedFileItem 没有变更通知，重置 ItemsSource 强制列表重绘以显示缩略图
+                var current = AttachedFilesControl.ItemsSource;
+                AttachedFilesControl.ItemsSource = null;
+                AttachedFilesControl.ItemsSource = current;
+            });
         }
 
         private static BitmapImage? CreateThumbnail(string imagePath)
@@ -499,25 +533,116 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
         }
 
+        /// <summary>同一路径重复点击的节流窗口（毫秒）。</summary>
+        private const int AttachmentOpenThrottleMs = 500;
+
+        /// <summary>保护 <see cref="_lastOpenedAttachmentPath"/> 与 <see cref="_lastOpenedAttachmentTimestamp"/> 的同步对象。</summary>
+        private static readonly object _attachmentOpenLock = new object();
+
+        /// <summary>最近一次已请求打开的附件完整路径，用于拦截连续点击造成的重复 Shell 激活。</summary>
+        private static string? _lastOpenedAttachmentPath;
+
+        /// <summary>最近一次打开附件的 <see cref="Environment.TickCount"/> 时间戳（毫秒），与路径配合做防抖。</summary>
+        private static int _lastOpenedAttachmentTimestamp;
+
+        /// <summary>
+        /// 请求用系统默认程序打开附件。
+        /// 只在 UI 线程做参数校验与防抖，真正的文件检查与进程启动被移交给线程池执行。
+        /// </summary>
+        /// <param name="filePath">附件在本机的完整路径；为空或空白时直接忽略。</param>
+        /// <remarks>路径归一化失败只记录警告并放弃打开，不向调用方抛出异常。</remarks>
         private static void TryOpenAttachment(string filePath)
         {
+            if (string.IsNullOrWhiteSpace(filePath))
+                return;
+
+            string fullPath;
             try
             {
-                if (!File.Exists(filePath))
-                {
-                    Logger.Warn($"[Attachment] 无法打开附件，文件不存在: {filePath}");
-                    return;
-                }
-
-                System.Diagnostics.Process.Start(new ProcessStartInfo
-                {
-                    FileName = filePath,
-                    UseShellExecute = true,
-                });
+                fullPath = Path.GetFullPath(filePath);
             }
             catch (Exception ex)
             {
-                Logger.Error($"[Attachment] 打开附件失败 {System.IO.Path.GetFileName(filePath)}: {ex.Message}", ex);
+                Logger.Warn($"[Attachment] 附件路径无效，无法打开: {filePath} ({ex.Message})");
+                return;
+            }
+
+            // 点击来自 WebView2 的 UI 线程消息回调，而 Shell 激活会长时间阻塞并泵消息产生重入；
+            // 生成期间占住 UI 线程会让流式脚本下发与 JS 回传全部排队，整个面板卡死（issue #139）。
+            // 因此这里只做防抖判断，随后立刻把真实工作交给后台线程。
+            int now = Environment.TickCount;
+            lock (_attachmentOpenLock)
+            {
+                // TickCount 为 32 位有符号毫秒计数（约 24.9 天回绕），按差值比较可安全跨回绕；
+                // 差值为负说明刚发生过回绕，按“已过期”处理，宁可多开一次也不误拦。
+                int elapsed = unchecked(now - _lastOpenedAttachmentTimestamp);
+                if (elapsed >= 0
+                    && elapsed < AttachmentOpenThrottleMs
+                    && string.Equals(_lastOpenedAttachmentPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.Debug($"[Attachment] 忽略重复的附件打开请求: {fullPath}");
+                    return;
+                }
+
+                _lastOpenedAttachmentPath = fullPath;
+                _lastOpenedAttachmentTimestamp = now;
+            }
+
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => OpenAttachmentCore(fullPath));
+        }
+
+        /// <summary>
+        /// 在线程池上检查文件是否存在并交给系统默认程序打开，不触碰 UI 线程。
+        /// </summary>
+        /// <param name="fullPath">已归一化的附件完整路径。</param>
+        /// <remarks>所有失败只记录日志，不向外抛出异常：后台线程的未处理异常会终止进程。</remarks>
+        private static void OpenAttachmentCore(string fullPath)
+        {
+            try
+            {
+                if (!File.Exists(fullPath))
+                {
+                    Logger.Warn($"[Attachment] 无法打开附件，文件不存在: {fullPath}");
+                    return;
+                }
+
+                OpenWithShellCore(fullPath, "[Attachment]", Path.GetFileName(fullPath));
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[Attachment] 打开附件失败 {Path.GetFileName(fullPath)}: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// 在线程池上用系统默认程序打开文件路径或 URI（ShellExecute），统一处理成功与失败日志。
+        /// </summary>
+        /// <param name="target">要交给 Shell 打开的文件路径或 URI。</param>
+        /// <param name="logTag">日志标签，例如 <c>[Attachment]</c>、<c>[ExternalLink]</c>。</param>
+        /// <param name="displayName">日志中展示的名称；为空时直接使用 <paramref name="target"/>。</param>
+        /// <returns>Shell 调用是否成功发起。</returns>
+        /// <remarks>
+        /// Shell 激活会阻塞调用线程并可能泵消息产生重入，因此**只能在线程池上调用**，
+        /// UI 线程必须先排队再进来，否则会让 WebView2 消息回调与流式渲染一起停摆（issue #139）。
+        /// </remarks>
+        private static bool OpenWithShellCore(string target, string logTag, string? displayName = null)
+        {
+            try
+            {
+                string label = string.IsNullOrWhiteSpace(displayName) ? target : displayName!;
+                using var process = System.Diagnostics.Process.Start(new ProcessStartInfo
+                {
+                    FileName = target,
+                    UseShellExecute = true,
+                });
+                Logger.Info($"{logTag} 已通过系统默认程序打开: {label}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                string label = string.IsNullOrWhiteSpace(displayName) ? target : displayName!;
+                Logger.Error($"{logTag} 打开失败 ({label}): {ex.Message}", ex);
+                return false;
             }
         }
 
@@ -559,24 +684,73 @@ namespace DeepSeek_v4_for_VisualStudio.View
             + @"(?<attrs>(?:\s+[:\w-]+\s*=\s*""[^""<>]*"")*)\s*(?<selfclose>/?)>",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        /// <summary>同一图表内容重复点击「保存」时的节流窗口（毫秒）。</summary>
+        private const int DiagramSaveThrottleMs = 500;
+
+        /// <summary>保护 <see cref="_lastSavedDiagramSignature"/> 与 <see cref="_lastSavedDiagramTick"/> 的同步对象。</summary>
+        private static readonly object _diagramSaveLock = new object();
+
+        /// <summary>最近一次已排队的图表内容签名（长度 + 字符串哈希），用于拦截连续点击。</summary>
+        private static string? _lastSavedDiagramSignature;
+
+        /// <summary>最近一次排队保存图表的 <see cref="Environment.TickCount"/> 时间戳（毫秒）。</summary>
+        private static int _lastSavedDiagramTick;
+
         /// <summary>
         /// 保存图表 SVG 到本地固定目录并用系统默认程序打开。
+        /// 本方法只在 UI 线程做校验与防抖，文件读写、Shell 激活与过期清理全部交给后台线程。
         /// </summary>
+        /// <param name="svg">页面传入的 SVG 源码；为 null/空白或不可导出时直接忽略。</param>
         /// <remarks>
         /// 只接受以 &lt;svg 开头的单张图（Mermaid 已渲染产物），并限制长度，
         /// 避免把任意 HTML 写盘后交给默认浏览器打开。
+        /// 该方法由 WebView2 的 <c>saveDiagramToFile</c> 消息同步调用，属 UI 线程回调；
+        /// 生成期间在此阻塞会让流式渲染停摆，与 issue #139 同一机理。
         /// </remarks>
         private void SaveDiagramToFile(string svg)
         {
-            try
+            if (!IsExportableDiagramSvg(svg))
             {
-                if (!IsExportableDiagramSvg(svg))
+                Logger.Warn("[Diagram] 忽略不可导出的图表内容");
+                StatusLabel.Text = LocalizationService.Instance["status.diagramSaveFailed"];
+                return;
+            }
+
+            // 连续点击会叠加多次 Shell 激活，这里用「长度 + 内容哈希」做轻量签名去抖，
+            // 避免为了算正式指纹（需正则归一化整篇 SVG）而在 UI 线程做重计算。
+            string signature = svg.Length + ":" + svg.GetHashCode().ToString("X");
+            int now = Environment.TickCount;
+            lock (_diagramSaveLock)
+            {
+                // TickCount 约 24.9 天回绕，按差值比较可跨回绕；负值按「已过期」处理，宁可多存一次。
+                int elapsed = unchecked(now - _lastSavedDiagramTick);
+                if (elapsed >= 0
+                    && elapsed < DiagramSaveThrottleMs
+                    && string.Equals(_lastSavedDiagramSignature, signature, StringComparison.Ordinal))
                 {
-                    Logger.Warn("[Diagram] 忽略不可导出的图表内容");
-                    StatusLabel.Text = LocalizationService.Instance["status.diagramSaveFailed"];
+                    Logger.Debug("[Diagram] 忽略重复的图表保存请求");
                     return;
                 }
 
+                _lastSavedDiagramSignature = signature;
+                _lastSavedDiagramTick = now;
+            }
+
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => SaveDiagramToFileCore(svg));
+        }
+
+        /// <summary>
+        /// 在线程池上完成图表落盘与打开：归一化、查重复用、写文件、Shell 激活、过期清理。
+        /// </summary>
+        /// <param name="svg">已通过 <see cref="IsExportableDiagramSvg"/> 校验的 SVG 源码。</param>
+        /// <remarks>所有异常在方法内捕获；状态栏文案更新会切回 UI 线程执行。</remarks>
+        private void SaveDiagramToFileCore(string svg)
+        {
+            string? savedPath = null;
+            bool failed = false;
+
+            try
+            {
                 Directory.CreateDirectory(DiagramExportDirectory);
 
                 string document = NormalizeDiagramSvg(svg);
@@ -587,27 +761,24 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string hash = ComputeDiagramHash(document);
                 string? existing = FindExistingDiagramFile(DiagramExportDirectory, hash);
 
-                string filePath;
                 if (existing != null)
                 {
-                    filePath = existing;
-                    Logger.Info($"[Diagram] 复用已保存的图表: {filePath}");
+                    savedPath = existing;
+                    Logger.Info($"[Diagram] 复用已保存的图表: {savedPath}");
                 }
                 else
                 {
-                    filePath = Path.Combine(DiagramExportDirectory,
+                    savedPath = Path.Combine(DiagramExportDirectory,
                         $"diagram_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{hash}.svg");
 
                     // 已带 XML 声明，按 UTF-8 无 BOM 写出，避免部分查看器把 BOM 当正文
-                    File.WriteAllText(filePath, document, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                    Logger.Info($"[Diagram] 图表已保存: {filePath}");
+                    File.WriteAllText(savedPath, document, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    Logger.Info($"[Diagram] 图表已保存: {savedPath}");
                 }
-
-                StatusLabel.Text = LocalizationService.Instance.Format("status.diagramSaved", filePath);
 
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = filePath,
+                    FileName = savedPath,
                     UseShellExecute = true,
                 });
 
@@ -616,9 +787,21 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
             catch (Exception ex)
             {
+                failed = true;
                 Logger.Error($"[Diagram] 保存图表失败: {ex.Message}", ex);
-                StatusLabel.Text = LocalizationService.Instance["status.diagramSaveFailed"];
             }
+
+            // 后台线程不能直接改状态栏：把结果捕获成局部变量后统一切回 UI 线程回写。
+            string? resultPath = savedPath;
+            bool saveFailed = failed;
+            _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                var L = LocalizationService.Instance;
+                StatusLabel.Text = saveFailed || string.IsNullOrEmpty(resultPath)
+                    ? L["status.diagramSaveFailed"]
+                    : L.Format("status.diagramSaved", resultPath);
+            });
         }
 
         /// <summary>
@@ -2493,22 +2676,54 @@ namespace DeepSeek_v4_for_VisualStudio.View
             };
         }
 
-        /// <summary>用系统默认浏览器/程序打开指定 URI。</summary>
+        /// <summary>同一外部链接重复点击时的节流窗口（毫秒）。</summary>
+        private const int ExternalLinkOpenThrottleMs = 500;
+
+        /// <summary>保护 <see cref="_lastOpenedExternalLink"/> 与 <see cref="_lastExternalLinkOpenTick"/> 的同步对象。</summary>
+        private static readonly object _externalLinkOpenLock = new object();
+
+        /// <summary>最近一次已请求打开的外部链接，用于拦截连续点击。</summary>
+        private static string? _lastOpenedExternalLink;
+
+        /// <summary>最近一次请求打开外链的 <see cref="Environment.TickCount"/> 时间戳（毫秒）。</summary>
+        private static int _lastExternalLinkOpenTick;
+
+        /// <summary>
+        /// 用系统默认浏览器/程序打开指定 URI。
+        /// 只做校验与防抖，Shell 激活交给线程池，避免阻塞 WebView2 事件回调所在的 UI 线程。
+        /// </summary>
+        /// <param name="uri">要打开的绝对 URI；非 http/https/mailto 的链接会被忽略。</param>
+        /// <remarks>
+        /// 该方法由 <c>CoreWebView2_NavigationStarting</c>（用户点击聊天里的链接）同步调用，
+        /// 属 UI 线程回调；生成期间在此阻塞会让流式渲染停摆，与 issue #139 同一机理。
+        /// </remarks>
         private static void OpenUriInSystemBrowser(string uri)
         {
-            try
+            // 纵深防御：调用点已用 IsExternalLinkUri 过滤，这里再挡一次内部协议与相对路径
+            if (!IsExternalLinkUri(uri))
             {
-                Process.Start(new ProcessStartInfo
+                Logger.Warn($"[ExternalLink] 忽略非外部链接: {uri}");
+                return;
+            }
+
+            int now = Environment.TickCount;
+            lock (_externalLinkOpenLock)
+            {
+                // 连点同一链接会叠加多次浏览器启动；TickCount 回绕时差值为负，按“已过期”放行
+                int elapsed = unchecked(now - _lastExternalLinkOpenTick);
+                if (elapsed >= 0
+                    && elapsed < ExternalLinkOpenThrottleMs
+                    && string.Equals(_lastOpenedExternalLink, uri, StringComparison.OrdinalIgnoreCase))
                 {
-                    FileName = uri,
-                    UseShellExecute = true,
-                });
-                Logger.Info($"在外部浏览器打开: {uri}");
+                    Logger.Debug($"[ExternalLink] 忽略重复的外链打开请求: {uri}");
+                    return;
+                }
+
+                _lastOpenedExternalLink = uri;
+                _lastExternalLinkOpenTick = now;
             }
-            catch (Exception ex)
-            {
-                Logger.Error($"打开外部浏览器失败 ({uri}): {ex.Message}", ex);
-            }
+
+            System.Threading.ThreadPool.QueueUserWorkItem(_ => OpenWithShellCore(uri, "[ExternalLink]", uri));
         }
 
         /// <summary>
