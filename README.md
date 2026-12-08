@@ -85,8 +85,15 @@ The bottom input area and status bar: **MCP connected** (1 tool available), mode
 
 ![Conversation with thinking process](https://raw.githubusercontent.com/zmy15/DeepSeek-for-VisualStudio/master/docs/images/en_us/3.png)
 
-A collapsible **Thinking Process** block (8 tool calls executed, expandable to inspect the process), rendered
-Markdown tables, inline code and code blocks, and a streaming answer.
+A collapsible **Thinking Process** block holds the reasoning, with a tool-call summary bar below it
+(shown as `Ran N tool calls · click to expand`) that expands into each individual call. The transcript
+renders full Markdown — headings, tables, inline code, and code blocks with a **Copy** button — and streams
+the answer token by token.
+
+### Completion status and elapsed time
+
+When a turn finishes, the top of the message area shows the completion state and elapsed time
+(for example `✓ Completed in 25s`), making it easy to gauge the scale and cost of that Agent run.
 
 ### Context and cache statistics
 
@@ -115,10 +122,11 @@ remain in the original options page.
 
 ## Features
 
-**Conversational** — streaming chat with collapsible *Thinking Process* blocks for reasoning-capable models;
-Markdown, tables, syntax highlighting, KaTeX math, Mermaid diagrams (SVG export); multiple sessions with
-AI-generated titles; message retry/edit/copy plus version and branch navigation; direct image viewing on
-vision models.
+**Conversational** — streaming chat with collapsible *Thinking Process* blocks for reasoning-capable models,
+where tool calls stay collapsed behind a summary bar and expand to replay each individual call; Markdown,
+tables, syntax highlighting, KaTeX math, Mermaid diagrams (SVG export); per-turn elapsed time; multiple
+sessions with AI-generated titles; message retry/edit/copy plus version and branch navigation; direct image
+viewing on vision models.
 
 **Agentic** — five specialised agents (Ask / Explore / Plan / Edit / Build) that hand work off to each other;
 30 built-in tools plus any number of MCP tools; an autonomous tool loop that reads, searches, edits, builds,
