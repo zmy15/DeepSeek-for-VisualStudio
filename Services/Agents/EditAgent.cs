@@ -134,6 +134,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             "VisualStudio_askQuestions",
         };
 
+        /// <summary>
+        /// 允许在「模型被拒后仍坚持调用」时一次性放行的验证工具。
+        /// <para>
+        /// 用途：阶段级白名单会按步骤条件移除 build_solution / run_tests，
+        /// 但模型有时坚持「不验证就没法继续」，反复重试直到撞满连续拒绝阈值。
+        /// 这份集合给它一个受控出口：第二次坚持时放行一次。
+        /// </para>
+        /// <para>
+        /// 仅在用户未明确要求跳过构建时启用（见 <see cref="UserPromptSaysSkipBuild"/>）。
+        /// </para>
+        /// </summary>
+        private static readonly string[] EditBuildEscapeTools = { "build_solution", "run_tests" };
+
         protected override AgentDefinition CreateDefinition(AgentType agentType)
         {
             return new AgentDefinition
@@ -590,6 +603,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     workspaceRoot,
                     ct,
                     toolWhitelist: stepToolWhitelist,
+                    // 一次性逃逸阀：模型被步骤级条件挡住构建/测试、却坚持要调时，第二次放行。
+                    // 用户明确要求跳过构建时传 null，避免逃逸阀绕过用户的显式意图。
+                    oneShotWhitelistEscape: skipVerificationByUser ? null : EditBuildEscapeTools,
                     onThinking: (thinking) =>
                     {
                         thinkingBuilder.Append(thinking);

@@ -49,6 +49,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 一次性子任务（记忆判定、总结润色等）必须传 false —— 它们的提示词与返回结果
         /// 不属于主流程对话，落库会污染下一轮请求（模型会把「记忆管理助手」的问答当成本轮内容）。
         /// </param>
+        /// <param name="oneShotWhitelistEscape">
+        /// 允许「首次被白名单拒绝、再次坚持调用」时一次性放行的工具名集合；
+        /// <c>null</c> 或空集合表示完全禁用（默认，行为与既有版本一致）。
+        /// <para>
+        /// 存在意义：阶段级白名单可能挡住模型认为必需的验证工具，而模型又觉得
+        /// 「不验证就没法继续」，于是反复重试直到撞满连续拒绝阈值。本参数提供一个受控出口，
+        /// 代价是部分削弱阶段级开关的约束力，故只应由确实愿意让出控制权的调用方启用。
+        /// </para>
+        /// </param>
         /// <returns>AI 最终生成的文本内容</returns>
         protected async Task<string> CallAiWithToolLoopAsync(
             List<ChatApiMessage> messages,
@@ -63,7 +72,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             double? temperature = null,
             string? toolChoiceOverride = null,
             string? noToolsReminderAfterFirstToolRound = null,
-            bool persistToHistory = true)
+            bool persistToHistory = true,
+            IReadOnlyCollection<string>? oneShotWhitelistEscape = null)
         {
             string? originalUserQuestion = messages
                 .LastOrDefault(m => string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase))
@@ -91,6 +101,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             int consecutiveErrorRounds = 0;
             int askQuestionsCallCount = 0;
             int askDirectExplorationCallCount = 0;
+
+            // ── 一次性逃逸阀状态 ──
+            // 必须跟轮次保留：「已被拒过一次」这个事实要在轮与轮之间延续，
+            // 否则第二轮又会被当成首次，逃逸永远不触发。
+            HashSet<string>? escapeCandidates = oneShotWhitelistEscape is { Count: > 0 }
+                ? new HashSet<string>(oneShotWhitelistEscape, StringComparer.OrdinalIgnoreCase)
+                : null;
+            var rejectedOnceTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // 已被拒过一次
+            var escapedTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase);      // 已用掉逃逸名额
+
             // 本次工具循环内"考虑探索深度"提示只发一次，避免反复刷屏。
             // 「是否已发探索提示 / 无工具提醒 / 未解决测试失败 / 被拒工具名」已迁入 ToolLoopState。
             int maxRepeatedSameCall = Settings.DeepSeekOptionsPage.Instance?.MaxRepeatedSameCall ?? 5;
@@ -588,6 +608,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                             blockedToolIndices.Add(i);
                         }
                     }
+
+                    // ── 一次性逃逸：同一工具第二次被拒时放行本次 ──
+                    //   首次只记账不放过：给模型一次改道机会（它可能只是没看清白名单提示）；
+                    //   第二次仍坚持，说明它确实卡在「必须验证才能继续」，此时放行比让它
+                    //   撞满连续拒绝阈值更省轮次与 token。
+                    //   过滤必须在下面的计数之前完成：全部放行时 blockedToolIndices 会变空，
+                    //   若先递增 rejectedToolRounds 就会把这一轮错记成拒绝，进而误触发
+                    //   后文的连续拒绝终止，并让合法轮次的清零逻辑失效。
+                    if (escapeCandidates != null && blockedToolIndices.Count > 0)
+                    {
+                        foreach (int i in blockedToolIndices.ToList())
+                        {
+                            string escapeName = NormalizeToolName(toolCalls[i].Function.Name);
+                            if (!escapeCandidates.Contains(escapeName))
+                                continue;
+                            if (escapedTools.Contains(escapeName))
+                                continue;   // 每个工具仅一个逃逸名额
+
+                            if (rejectedOnceTools.Add(escapeName))
+                                continue;   // 首次被拒：仅记账，本轮维持拒绝
+
+                            blockedToolIndices.Remove(i);
+                            escapedTools.Add(escapeName);
+                            Logger.Warn($"[Agent:{Definition.Name}] 一次性放行白名单外工具: {escapeName}（模型在被拒后仍坚持调用）");
+                        }
+                    }
+
                     if (blockedToolIndices.Count > 0)
                     {
                         var blockedNames = string.Join(", ", blockedToolIndices.Select(i => toolCalls[i].Function.Name));
