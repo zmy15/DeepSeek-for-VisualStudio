@@ -1198,6 +1198,7 @@
 	"agent.step.buildAllowedHint": "> 本步骤允许验证：{0}。是否实际验证仍由你根据实际变更判断：若改动可能影响编译、链接、运行时行为或测试结果，优先运行 run_tests；只有没有可运行测试项目时才使用 build_solution。若判断无需验证，直接结束步骤并简要说明理由。不要仅因为当前是最后一步就机械验证。",
 	"agent.step.buildAllowedReasonExplicit": "当前步骤明确要求构建/编译/测试/验证",
 	"agent.step.buildAllowedReasonLastStep": "这是计划的最后一步",
+	"agent.step.buildAllowedReasonModel": "模型判定本步骤需要构建/测试验证",
 	"agent.step.buildBlockedHint": "> 本步骤**不允许**验证（run_tests / build_solution）：验证只在本步骤明确要求验证或当前是最后一步时开放。请完成本步骤的改动后直接结束；如需排查编译错误，可调用只读的 get_errors。",
 	"agent.step.buildSkippedByUserHint": "> 用户已明确要求跳过编译/构建验证。本步骤不得调用 run_tests 或 build_solution；完成实际改动后直接结束。",
 	"agent.step.completed": "完成",

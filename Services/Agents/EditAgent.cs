@@ -50,6 +50,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         private bool? _lastTestsPassed;
         private string? _lastDirectTestResult;
 
+        // ── 步骤构建/测试许可的模型判定结果（键为 AgentStep.Index）──
+        // null 表示尚未判定或已置为失效；此时 ResolveBuildPermission 回退到
+        // IsBuildAllowedForStep 的关键词规则，保证任何情况下都能拿到确定的布尔值。
+        private Dictionary<int, bool>? _buildPermissionByStepIndex;
+
         // ── 本轮计划开始时刻（UTC）──
         // 用于判定"某步骤的目标文件是否在本轮被前序步骤修改过"：
         // 只有最后写入时间晚于该时刻的文件才算"本轮改的"，避免把上一轮残留的
@@ -267,6 +272,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // ── 把 update_task_progress 工具桥接到本次计划 ──
             // 工具实例由 BuiltInToolService 长期持有，不在每次执行时重绑则可能写回旧计划。
             InstallTaskProgressHandler(plan);
+
+            // ── 计划开始时由模型批量判定各步骤是否需要构建/测试验证 ──
+            // 一次请求覆盖全部步骤，避免逐步骤调用的累积延迟。
+            // 方法内部已含超时与异常回退：判定失败时结果等同关键词规则，不会中断任务。
+            _buildPermissionByStepIndex = await DecideBuildPermissionAsync(
+                plan, _agentCts?.Token ?? context.CancellationToken);
 
             // ── P0-6: 新计划开始，重置跨计划状态（防止前一个计划的累积上下文泄漏）──
             context.AccumulatedContext = null;
@@ -539,9 +550,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // ── 保留步骤级验证许可 ──
             // 仅当用户明确要求跳过，或当前步骤未获验证许可时，临时从白名单移除
             // run_tests / build_solution。工具定义仍保持全集以稳定 Prefix Cache。
+            // 许可来自计划开始时的模型批量判定结果，缺失时回退关键词规则。
             bool skipVerificationByUser = UserPromptSaysSkipBuild(_lastUserMessage);
             if (skipVerificationByUser
-                || !IsBuildAllowedForStep(step, plan, out string? buildAllowedReason))
+                || !ResolveBuildPermission(step, plan, out string? buildAllowedReason))
             {
                 stepToolWhitelist.RemoveAll(t =>
                     string.Equals(t, "build_solution", StringComparison.OrdinalIgnoreCase) ||
@@ -1118,12 +1130,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// </para>
         /// </summary>
         /// <param name="update">工具解析出的更新项集合。</param>
-        private void ApplyTaskProgressUpdate(TaskProgressUpdate update)
+        /// <returns>应用完成后的异步任务；标题变更会触发构建许可的重新判定。</returns>
+        private async Task ApplyTaskProgressUpdate(TaskProgressUpdate update)
         {
             var plan = CurrentPlan;
             if (plan == null || update?.Items == null || update.Items.Count == 0) return;
 
             bool changed = false;
+            bool titleChanged = false;
             foreach (var item in update.Items)
             {
                 var step = plan.Steps.FirstOrDefault(s => s.Index == item.Index);
@@ -1133,11 +1147,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 if (!string.IsNullOrWhiteSpace(item.Summary))
                     step.ResultSummary = item.Summary;
                 if (!string.IsNullOrWhiteSpace(item.Title))
+                {
+                    // 仅在实际发生变化时记录：模型常在每轮重复上报同一标题，
+                    // 无条件重算会让批量判定在长计划中被反复触发。
+                    if (!string.Equals(step.Title, item.Title, StringComparison.Ordinal))
+                        titleChanged = true;
                     step.Title = item.Title;
+                }
                 changed = true;
             }
 
             if (!changed) return;
+
+            // ── 标题变更使模型判定结果失效：旧结论是按旧标题得出的 ──
+            // 重新判定而非只置空，是因为后续步骤的许可也依赖标题；
+            // 置空加惰性重算会让每个后续步骤各查一次，反而更贵。
+            if (titleChanged)
+            {
+                _buildPermissionByStepIndex = await DecideBuildPermissionAsync(
+                    plan, _agentCts?.Token ?? CancellationToken.None);
+            }
 
             // 顶栏进度必须随之推进，否则面板会显示「已完成 N 步」但进度仍停在旧值
             AdvanceCurrentStepIndexToLastFinished(plan, 0);
@@ -1154,10 +1183,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         {
             if (BuiltInTools == null) return;
 
-            BuiltInTools.TaskProgressHandler = update =>
+            BuiltInTools.TaskProgressHandler = async update =>
             {
-                ApplyTaskProgressUpdate(update);
-                return Task.CompletedTask;
+                await ApplyTaskProgressUpdate(update);
             };
         }
 
@@ -1698,6 +1726,187 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         }
 
         /// <summary>
+        /// 由模型批量判定各步骤是否需要构建/测试验证。
+        /// <para>
+        /// 在计划开始时调用一次：把全部步骤标题一次性发给模型，避免逐步骤调用造成的累积延迟。
+        /// 复用当前激活模型但关闭思考模式——这是轻量分类任务，不需要推理过程。
+        /// </para>
+        /// <para>
+        /// 判定结果先由关键词规则铺底，再用模型结论覆盖；模型调用失败、超时或漏判时
+        /// 保留兜底值，确保调用方任何情况下都能拿到确定的布尔值。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">待判定的计划。</param>
+        /// <param name="ct">取消令牌；被取消时抛出 <see cref="OperationCanceledException"/>。</param>
+        /// <returns>以 <see cref="AgentStep.Index"/> 为键的判定结果，覆盖计划内全部步骤。</returns>
+        private async Task<Dictionary<int, bool>> DecideBuildPermissionAsync(
+            AgentTaskPlan plan, CancellationToken ct)
+        {
+            var result = new Dictionary<int, bool>();
+            if (plan == null || plan.Steps.Count == 0)
+                return result;
+
+            // 先用关键词规则铺好底稿：模型不可用、超时或漏判某步时直接复用这份结果，
+            // 使降级路径与改造前行为完全一致。
+            foreach (var s in plan.Steps)
+                result[s.Index] = IsBuildAllowedForStep(s, plan, out _);
+
+            // 已取消时直接返回兜底结果：发起请求只会白等到超时，
+            // 且取消语义由主流程的步骤循环统一处理（标记 IsCancelled 并退出）。
+            if (ct.IsCancellationRequested)
+                return result;
+
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("判断下列每个步骤标题在完成后是否需要执行构建或测试验证。");
+                sb.AppendLine("判据：标题明确要求构建/编译/测试/验证，或该步骤作为收尾需要确认改动是否可用时返回 true；");
+                sb.AppendLine("纯编辑、纯读取、纯输出类步骤返回 false。");
+                sb.AppendLine();
+                sb.AppendLine($"计划标题：{plan.Title}");
+                sb.AppendLine("步骤列表：");
+                foreach (var s in plan.Steps)
+                    sb.AppendLine($"{s.Index}: {s.Title}");
+                sb.AppendLine();
+                sb.AppendLine("只输出 JSON 对象，键为步骤序号，值为 true/false，不要附加任何解释。例如：");
+                sb.AppendLine("{\"1\":false,\"2\":true}");
+
+                var judgeMessages = new List<ChatApiMessage>
+                {
+                    new ChatApiMessage { Role = "user", Content = sb.ToString() }
+                };
+
+                // 独立超时：判定属于辅助决策，不能让它长时间占用任务主流程。
+                using var judgeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                judgeCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+                string reply = await CallAiWithMessagesAsync(
+                    judgeMessages,
+                    judgeCts.Token,
+                    maxTokens: 512,
+                    temperature: 0,
+                    thinkingEnabled: false,
+                    includeTools: false);
+
+                foreach (var (index, allowed) in ParseBuildPermissionJson(reply))
+                {
+                    // 只接受计划内真实存在的步骤序号，模型臆造的编号直接丢弃
+                    if (result.ContainsKey(index))
+                        result[index] = allowed;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 用户取消了整个任务：让取消信号继续向上传播，由主循环处理
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 判定失败不能中断任务：保留关键词规则结果继续执行。
+                Logger.Warn($"[EditAgent] 模型构建许可判定失败，回退关键词规则: {ex.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 解析模型返回的构建许可 JSON。
+        /// <para>
+        /// 容错要点：模型常违反「只输出 JSON」的要求，在结果外包裹 ```json 代码块
+        /// 或附加解释文字，因此先剥离围栏、再截取最外层花括号区间。
+        /// 解析失败返回空列表，由调用方保留关键词规则的兜底结果。
+        /// </para>
+        /// </summary>
+        /// <param name="reply">模型原始回复。</param>
+        /// <returns>成功解析出的 (步骤序号, 是否需要验证) 列表；无法解析时为空列表。</returns>
+        private static List<(int Index, bool Allowed)> ParseBuildPermissionJson(string? reply)
+        {
+            var parsed = new List<(int Index, bool Allowed)>();
+            if (string.IsNullOrWhiteSpace(reply))
+                return parsed;
+
+            string text = reply.Trim();
+
+            // 剥离 ```json ... ``` 围栏：保留围栏内的正文
+            if (text.StartsWith("```", StringComparison.Ordinal))
+            {
+                int firstNewline = text.IndexOf('\n');
+                if (firstNewline >= 0)
+                    text = text.Substring(firstNewline + 1);
+                text = text.TrimEnd('`', ' ', '\r', '\n');
+            }
+
+            // 只截取最外层花括号之间的内容，容忍 JSON 前后的解释性文字
+            int start = text.IndexOf('{');
+            int end = text.LastIndexOf('}');
+            if (start < 0 || end <= start)
+                return parsed;
+
+            System.Text.Json.JsonDocument doc;
+            try
+            {
+                doc = System.Text.Json.JsonDocument.Parse(text.Substring(start, end - start + 1));
+            }
+            catch
+            {
+                // 解析失败即视为「模型未给出可用结果」，交给兜底逻辑处理
+                return parsed;
+            }
+
+            using (doc)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (!int.TryParse(prop.Name, out int index))
+                        continue;
+
+                    bool allowed = prop.Value.ValueKind switch
+                    {
+                        System.Text.Json.JsonValueKind.True => true,
+                        System.Text.Json.JsonValueKind.False => false,
+                        // 少数模型会把布尔值写成字符串，这里一并兼容
+                        System.Text.Json.JsonValueKind.String =>
+                            bool.TryParse(prop.Value.GetString(), out bool b) && b,
+                        _ => false,
+                    };
+                    parsed.Add((index, allowed));
+                }
+            }
+
+            return parsed;
+        }
+
+        /// <summary>
+        /// 取指定步骤的构建/测试许可。
+        /// <para>
+        /// 优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
+        /// 或计划未经 <see cref="ExecutePlanAsync"/> 而直接调用步骤执行）时回退到关键词规则。
+        /// </para>
+        /// </summary>
+        /// <param name="step">当前步骤。</param>
+        /// <param name="plan">所属计划。</param>
+        /// <param name="reason">允许原因；不允许或回退失败时为 null。</param>
+        /// <returns>允许调用 build_solution / run_tests 时返回 true。</returns>
+        private bool ResolveBuildPermission(AgentStep step, AgentTaskPlan plan, out string? reason)
+        {
+            reason = null;
+            if (step == null || plan == null)
+                return false;
+
+            if (_buildPermissionByStepIndex != null
+                && _buildPermissionByStepIndex.TryGetValue(step.Index, out bool allowed))
+            {
+                if (!allowed)
+                    return false;
+
+                reason = LocalizationService.Instance["agent.step.buildAllowedReasonModel"];
+                return true;
+            }
+
+            return IsBuildAllowedForStep(step, plan, out reason);
+        }
+
+        /// <summary>
         /// 判断步骤标题是否表达验证意图。
         /// 中文按子串匹配；英文按词边界匹配。
         /// </summary>
@@ -1788,12 +1997,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             sb.AppendLine(LocalizationService.Instance["agent.step.reuseHistoryHint"]);
             sb.AppendLine();
 
-            // 第5层：把是否验证交给模型根据上下文和实际变更自行判断。
+            // 第5层：是否验证由计划开始时模型批量判定的许可 + 用户跳过意图共同决定。
             if (UserPromptSaysSkipBuild(_lastUserMessage))
             {
                 sb.AppendLine(LocalizationService.Instance["agent.step.buildSkippedByUserHint"]);
             }
-            else if (IsBuildAllowedForStep(step, plan, out string? buildReason))
+            else if (ResolveBuildPermission(step, plan, out string? buildReason))
             {
                 sb.AppendLine(string.Format(
                     LocalizationService.Instance["agent.step.buildAllowedHint"],

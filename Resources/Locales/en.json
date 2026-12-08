@@ -1212,6 +1212,7 @@
 	"agent.step.buildAllowedHint": "> This step is allowed to verify: {0}. Decide from the actual change whether verification is warranted. If the change may affect compilation, linking, runtime behavior or test results, prefer run_tests; use build_solution only when no runnable test project exists. If verification is unnecessary, finish the step and briefly state why. Never verify merely because this is the final step.",
 	"agent.step.buildAllowedReasonExplicit": "this step explicitly requires a build/compile/test/verification",
 	"agent.step.buildAllowedReasonLastStep": "this is the final step of the plan",
+	"agent.step.buildAllowedReasonModel": "model determined this step needs a build/test verification",
 	"agent.step.buildBlockedHint": "> This step is **not allowed** to verify (run_tests / build_solution): verification is available only when the step explicitly requires it or when this is the final step. Finish the edits for this step and stop; use the read-only get_errors tool if you need to inspect compile errors.",
 	"agent.step.buildSkippedByUserHint": "> The user explicitly asked to skip compilation/build verification. Do not call run_tests or build_solution in this step; finish the actual changes and stop.",
 	"agent.step.completed": "Completed",
