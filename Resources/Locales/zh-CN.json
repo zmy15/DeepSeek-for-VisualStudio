@@ -1219,7 +1219,7 @@
 	"agent.thinkingLoopStopped": "> 检测到思考过程持续重复，已自动停止本轮生成。请重新提问或缩小任务范围。",
 	"agent.toolExecutionError": "Error: 工具执行异常: {0}",
 	"agent.toolExecutionFailed": "Error: 工具执行异常: {0}",
-	"agent.toolNotAvailable": "Error: 工具 '{0}' 在当前 Agent/阶段不可用。\n原因：该工具不在当前白名单中。\n当前可用工具: {1}\n这是确定性配置错误，不要重复调用该工具。\n请改用当前可用工具继续；如果任务无法在当前 Agent 完成，",
+	"agent.toolNotAvailable": "[BLOCKED] 工具 '{0}' 在当前 Agent/阶段不可用。\n原因：该工具不在当前白名单中。\n当前可用工具: {1}\n这是确定性配置错误，不要重复调用该工具。\n请改用当前可用工具继续；如果任务无法在当前 Agent 完成，",
 	"agent.toolNotAvailableExplain": "请直接说明无法完成的原因。",
 	"agent.toolNotAvailableHandoff": "请立即调用 request_handoff 移交给合适的 Agent。",
 	"agent.toolNotAvailableTerminate": "\n再次发生白名单外工具调用将终止本轮工具循环。",

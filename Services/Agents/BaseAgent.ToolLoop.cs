@@ -1279,7 +1279,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         string summaryToolCallId = i < toolCalls.Count
                             ? toolCalls[i].Id ?? string.Empty
                             : string.Empty;
-                        bool summarySuccess = toolResults[i]?.StartsWith("Error:", StringComparison.Ordinal) != true;
+                        // 与 ToolExecutionOutcome.Classify 统一口径：
+                        // [BLOCKED] / Timeout: / Error: 均非成功，白名单拒绝不能被算成成功。
+                        bool summarySuccess = ToolExecutionOutcome.Classify(toolResults[i]) == ToolResultKind.Success;
                         roundSummaries.Add(new ToolExecutionSummary(
                             summaryToolCallId, summaryToolName, summarySuccess, truncated: false, elapsedMs: 0,
                             resultDigest: BuildResultDigest(toolResults[i])));

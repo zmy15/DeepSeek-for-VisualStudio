@@ -711,19 +711,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             if (!hasToolEdits)
             {
 
+                // 被白名单拦截的调用不算「调用过」：它没有真的执行。
+                // 否则下一步会进入「构建失败 / 测试失败」的摘要分支，
+                // 把「没权限」渲染成「构建失败」。
                 bool hasBuildCall = stepMessages.Any(m =>
                     m.ToolCalls != null &&
                     m.ToolCalls.Any(tc => string.Equals(
                         tc.Function?.Name,
                         "build_solution",
-                        StringComparison.OrdinalIgnoreCase)));
+                        StringComparison.OrdinalIgnoreCase)
+                        && !IsBlockedToolCall(stepMessages, tc.Id)));
 
                 bool hasTestCall = stepMessages.Any(m =>
                     m.ToolCalls != null &&
                     m.ToolCalls.Any(tc => string.Equals(
                         tc.Function?.Name,
                         "run_tests",
-                        StringComparison.OrdinalIgnoreCase)));
+                        StringComparison.OrdinalIgnoreCase)
+                        && !IsBlockedToolCall(stepMessages, tc.Id)));
 
                 step.AiResponse = BuildToolStepContent(
                     result,
@@ -1625,6 +1630,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     if (!string.IsNullOrEmpty(toolCall.Id))
                         toolResults.TryGetValue(toolCall.Id, out toolResult);
 
+                    // 白名单拦截属于「硬拒绝」，并不代表真的执行过构建/测试。
+                    // 若把它计入 _didAttemptBuild / _didAttemptTests，后续会把「没权限」
+                    // 误判成「构建失败」，进而触发移交给 Build Agent 的逻辑。
+                    if (ToolExecutionOutcome.Classify(toolResult) == ToolResultKind.Blocked)
+                    {
+                        Logger.Info($"[EditAgent] {toolName} 被白名单拦截，不计入验证尝试");
+                        continue;
+                    }
+
                     if (isBuild)
                     {
                         _didAttemptBuild = true;
@@ -1683,6 +1697,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 or "multi_replace_string_in_file"
                 or "apply_patch"
                 or "create_directory";
+        }
+
+        /// <summary>
+        /// 判断某次工具调用的结果是否被白名单硬拒绝（<c>[BLOCKED] </c> 前缀）。
+        /// <para>
+        /// 用于把「没权限」与「执行后失败」区分开：被拦截的调用没有真的执行，
+        /// 不应计入验证尝试，也不应渲染成「构建失败 / 测试失败」。
+        /// </para>
+        /// </summary>
+        /// <param name="messages">本步骤工具循环的消息列表。</param>
+        /// <param name="toolCallId">要检查的工具调用 ID。</param>
+        /// <returns>能找到对应结果且被硬拒绝时返回 true；找不到结果时返回 false（维持原判定）。</returns>
+        private static bool IsBlockedToolCall(List<ChatApiMessage> messages, string? toolCallId)
+        {
+            if (messages == null || string.IsNullOrEmpty(toolCallId))
+                return false;
+
+            var result = messages
+                .LastOrDefault(m => m.Role == "tool"
+                    && string.Equals(m.ToolCallId, toolCallId, StringComparison.Ordinal))
+                ?.Content;
+
+            return ToolExecutionOutcome.Classify(result) == ToolResultKind.Blocked;
         }
 
         #endregion

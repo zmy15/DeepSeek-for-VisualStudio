@@ -544,7 +544,7 @@
 	"agent.thinkingLoopStopped": "> A repeating reasoning loop was detected, so this round was stopped automatically. Please ask again or narrow the task scope.",
 	"agent.toolExecutionError": "Error: Tool execution error: {0}",
 	"agent.toolExecutionFailed": "Error: Tool execution failed: {0}",
-	"agent.toolNotAvailable": "Error: Tool '{0}' is not available for the current Agent/phase.\nReason: this tool is not in the current whitelist.\nCurrently available tools: {1}\nThis is a deterministic configuration error; do not call this tool again.\nContinue with the tools currently available; if the task cannot be completed in the current Agent, ",
+	"agent.toolNotAvailable": "[BLOCKED] Tool '{0}' is not available for the current Agent/phase.\nReason: this tool is not in the current whitelist.\nCurrently available tools: {1}\nThis is a deterministic configuration error; do not call this tool again.\nContinue with the tools currently available; if the task cannot be completed in the current Agent, ",
 	"agent.toolNotAvailableExplain": "state directly why it cannot be completed.",
 	"agent.toolNotAvailableHandoff": "call request_handoff immediately to hand off to a suitable Agent.",
 	"agent.toolNotAvailableTerminate": "\nCalling a non-whitelisted tool again will terminate this tool loop.",
