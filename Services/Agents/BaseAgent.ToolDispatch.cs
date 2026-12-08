@@ -69,11 +69,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
                     try
                     {
-                        // ──  子Agent缓存优化：消费父Agent保存的ForwardedMessages，
-                        //     使ExploreAgent复用父Agent的API缓存前缀。──
-                        ctx.ForwardedMessages = Context?.ForwardedMessages;
+                        // ── Explore 子代理只消费「共享 system 前缀 + 本次探索目标」，不转发父级消息快照。
+                        //    父级的整段对话历史（含身份边界、历史 user、工具链）会稀释检索任务，
+                        //    使子代理误把父对话上下文当成本轮目标，而检索本身并不需要该前缀。
+                        //    仍保留清空动作：ForwardedMessages 是一次性快照（由 ToolLoop 写入），
+                        //    父级派发子代理后即视为已消费，留存在父 Context 上可能被后续 Handoff 误用。
                         if (Context != null)
-                            Context.ForwardedMessages = null; // 消费后清空
+                            Context.ForwardedMessages = null;
 
                         // 每次子代理执行使用独立实例，避免并行任务共享 ExploreAgent.Context。
                         var exploreAgent = new ExploreAgent(_apiService)
@@ -105,11 +107,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                             ContextManager = new ConversationContextManager(),
                             ExecutionDepth = (Context?.ExecutionDepth ?? 0) + 1,
                             FileReadCache = exploreFileCache,
-                            //  子Agent缓存优化：继承父Agent当前消息列表作为前缀，
-                            //    使ExploreAgent的首轮API调用可复用父Agent的缓存前缀。
-                            ForwardedMessages = ctx.ForwardedMessages,
-                            //  子Agent派发属于跨 Agent 边界，允许复用移交前缀。
-                            AllowForwardedMessageReuse = ctx.ForwardedMessages is { Count: > 0 },
                         };
                         exploreAgent.Context = exploreCtx;
 

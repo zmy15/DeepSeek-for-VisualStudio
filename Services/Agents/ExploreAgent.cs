@@ -102,10 +102,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             {
                 var ct = context.CancellationToken;
 
-                // ── 构建消息列表（含对话历史，保持前缀缓存稳定）──
+                // ── 构建消息列表：仅「共享 system 前缀 + Explore 专属提示词 + 本次探索目标」──
+                //   maxRecentTurns: 0 显式关闭历史注入。检索任务自包含于探索目标中，
+                //   注入父级历史轮次只会稀释任务焦点；同时该方法内易变块固化与
+                //   历史选取均以 maxRecentTurns > 0 为前提，传 0 一并跳过。
                 var messages = BuildContextAwareMessages(
                     Definition.SystemPrompt,
-                    BuildExplorePrompt(userMessage, context));
+                    BuildExplorePrompt(userMessage, context),
+                    maxRecentTurns: 0);
 
                 // ── 解析工作区根目录 ──
                 // 对 .sln 文件取目录；对文件夹项目保持目录原样。
