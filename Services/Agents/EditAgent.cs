@@ -1351,7 +1351,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             foreach (var item in update.Items)
             {
                 var step = ResolveStepForUpdate(plan, item);
-                if (step == null || item.Status != AgentStepStatus.InProgress) continue;
+
+                // 目标不存在必须拒绝而不是静默忽略：应用层遇到 null 会 continue，
+                // 整批可能一个都没改却仍按「已同步 N 项」返回，模型会误以为更新成功、
+                // 不再修正自己的 stepId，面板与实际状态从此长期分叉。
+                // index 越界同样走这里：ResolveStepForUpdate 对两者都返回 null。
+                if (step == null)
+                    return LocalizationService.Instance.Format(
+                        "tool.updateTaskProgress.opRejected.notFound",
+                        string.IsNullOrEmpty(item.StepId) ? item.Index.ToString() : item.StepId);
+
+                if (item.Status != AgentStepStatus.InProgress) continue;
 
                 requestedInProgress++;
                 if (step.Status == AgentStepStatus.InProgress) projectedInProgress--;
