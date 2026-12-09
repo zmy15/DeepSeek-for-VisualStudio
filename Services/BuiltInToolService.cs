@@ -649,6 +649,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     or "get_current_time" or "fetch_webpage" or "web_search" or "capture_window" or "capture_webpage" or "build_solution" or "run_tests"
                     or "replace_string_in_file" or "multi_replace_string_in_file" or "create_file" or "delete_file"
                     or "apply_patch" or "create_directory"
+                    // 任务面板进度同步：工具已在构造时注册进 _tools，漏在此名单会让
+                    // BaseAgent 分派时判定为非内置工具，直接返回「未知工具」而永远调不到。
+                    or "update_task_progress"
                     or "list_skills" or "load_skill" or "read_skill_resource"
                     or "run_in_terminal" or "get_terminal_output" or "VisualStudio_askQuestions" or "askQuestions"
                     or "runSubagent" or "request_handoff" or "memory" or "git" => true,
