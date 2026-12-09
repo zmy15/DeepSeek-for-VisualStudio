@@ -2764,7 +2764,9 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
         public static string BuildAgentTaskPanelCompleteJs(AgentTaskPlan plan)
         {
             string pid = plan.PlanId;
-            int completed = plan.Steps.Count(s => s.Status == AgentStepStatus.Completed);
+            // 与 BuildAgentTaskPanelUpdateJs 的口径保持一致：跳过也算已处理，
+            // 否则动态删减步骤后两处进度数字会互相矛盾。
+            int completed = plan.Steps.Count(s => s.Status is AgentStepStatus.Completed or AgentStepStatus.Skipped);
             int failed = plan.Steps.Count(s => s.Status == AgentStepStatus.Failed);
             int total = plan.Steps.Count;
             string statusIcon = plan.IsCancelled ? "⚠️" : (failed > 0 ? "⚠️" : "✅");

@@ -2270,6 +2270,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             shouldCreate = _createdPlanIds.Add(pid);
                         }
 
+                        // 结构变更（增删步骤）后计划与 DOM 节点数不一致，增量 JS 补不出新节点，
+                        // 必须整块重建；CreateJs 对已存在面板是幂等覆盖，可安全重复调用。
+                        if (plan.StructureDirty)
+                        {
+                            shouldCreate = true;
+                            plan.StructureDirty = false;
+                        }
+
                         if (shouldCreate)
                         {
                             string createJs = ChatHtmlService.BuildAgentTaskPanelCreateJs(plan);
@@ -2284,9 +2292,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
 
                     // ── 输出步骤状态变更到思考气泡 ──
-                    if (plan.CurrentStepIndex > 0 && plan.CurrentStepIndex <= plan.Steps.Count)
+                    // Index 与列表位置在运行时增删后可能脱钩：优先按执行中状态定位，
+                    // 退回按 Index 精确匹配，避免取错步骤导致思考气泡输出别人的标题。
+                    var currentStep = plan.Steps.FirstOrDefault(s => s.Status == AgentStepStatus.InProgress)
+                        ?? plan.Steps.FirstOrDefault(s => s.Index == plan.CurrentStepIndex);
+
+                    if (currentStep != null)
                     {
-                        var step = plan.Steps[plan.CurrentStepIndex - 1];
+                        var step = currentStep;
                         string statusKey = $"{step.Index}:{step.Status}";
                         if (step.Index != _lastReportedStepIndex || statusKey != _lastReportedStepStatus)
                         {

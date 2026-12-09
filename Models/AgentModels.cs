@@ -68,7 +68,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
     /// </summary>
     public class AgentStep
     {
-        /// <summary>步骤序号（从 1 开始）</summary>
+        /// <summary>
+        /// 步骤稳定标识（创建时分配，永不复用）。
+        /// 供工具、构建许可、记忆文件定位；Index 会随重排变化，不可作为身份。
+        /// </summary>
+        public string StepId { get; set; } = Guid.NewGuid().ToString("N").Substring(0, 8);
+
+        /// <summary>显示序号（1 基），由列表位置派生，结构变更后由 EditAgent.ReindexSteps 重算。</summary>
         public int Index { get; set; }
 
         /// <summary>步骤标题（简短描述）</summary>
@@ -112,8 +118,51 @@ namespace DeepSeek_v4_for_VisualStudio.Models
     /// </summary>
     public class TaskProgressUpdate
     {
-        /// <summary>要更新的步骤项列表（按 index 定位，允许一次同步多个步骤）。</summary>
+        /// <summary>要更新的步骤项列表（按 index 或 stepId 定位，允许一次同步多个步骤）。</summary>
         public List<TaskProgressItem> Items { get; set; } = new();
+
+        /// <summary>结构操作列表（新增/删除步骤），按数组顺序依次执行。</summary>
+        public List<TaskStepStructureOp> Ops { get; set; } = new();
+
+        /// <summary>是否含结构操作；UI 据此决定重建面板而非增量更新。</summary>
+        public bool StructureChanged => Ops.Count > 0;
+
+        /// <summary>应用成功后由 Edit Agent 回填的最新步骤清单表格，供工具拼进返回体。</summary>
+        public string? StepsTable { get; set; }
+    }
+
+    /// <summary>步骤结构操作类型。</summary>
+    public enum TaskStepOpKind
+    {
+        /// <summary>在指定锚点之后新增一个步骤（缺省追加末尾）。</summary>
+        Add,
+
+        /// <summary>按 StepId 删除一个步骤。</summary>
+        Remove,
+    }
+
+    /// <summary>
+    /// 单个步骤结构操作：新增或删除。
+    /// </summary>
+    public class TaskStepStructureOp
+    {
+        /// <summary>操作类型。</summary>
+        public TaskStepOpKind Kind { get; set; }
+
+        /// <summary>目标步骤稳定标识；remove 时必填，add 时可作为插入锚点。</summary>
+        public string? StepId { get; set; }
+
+        /// <summary>新增步骤的标题（add 必填）。</summary>
+        public string? Title { get; set; }
+
+        /// <summary>新增步骤的描述（add 可选；无 plan.md 章节时作为步骤提示的唯一细节来源）。</summary>
+        public string? Description { get; set; }
+
+        /// <summary>插入锚点：插到该 StepId 之后；缺省追加末尾。</summary>
+        public string? AfterStepId { get; set; }
+
+        /// <summary>新增步骤的初始状态；默认 Pending（会被主循环执行），skipped 表示仅记录不执行。</summary>
+        public AgentStepStatus Status { get; set; } = AgentStepStatus.Pending;
     }
 
     /// <summary>
@@ -121,6 +170,9 @@ namespace DeepSeek_v4_for_VisualStudio.Models
     /// </summary>
     public class TaskProgressItem
     {
+        /// <summary>目标步骤稳定标识；提供时优先于 Index 定位。</summary>
+        public string? StepId { get; set; }
+
         /// <summary>步骤序号（1 基，对应 <see cref="AgentStep.Index"/>）。</summary>
         public int Index { get; set; }
 
@@ -141,6 +193,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
     {
         /// <summary>计划唯一 ID（用于 WebView DOM 元素 ID 前缀，避免多计划冲突）</summary>
         public string PlanId { get; set; } = Guid.NewGuid().ToString("N").Substring(0, 8);
+
+        /// <summary>
+        /// 结构变更标记：步骤被增删后置 true，UI 读到后强制重建任务面板并清零。
+        /// 不参与序列化——重启恢复走的是整块重建路径，无需该标记。
+        /// </summary>
+        [JsonIgnore]
+        public bool StructureDirty { get; set; }
 
         /// <summary>用户请求的意图类型</summary>
         public AgentIntent Intent { get; set; } = AgentIntent.QandA;

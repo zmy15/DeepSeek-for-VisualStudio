@@ -617,6 +617,8 @@ public class EditAgentTests
     {
         // 进度推进算法必须保留（原在 DetectAndAutoCompleteLaterSteps 内部），
         // 供 update_task_progress 与主循环共用，否则顶栏进度会停在旧值。
+        // 签名已改为只接收计划（不再有 fromIndex）：进度从列表开头按位置扫描，
+        // 因为运行时增删步骤后 Index 不再等于位置，把 Index 当偏移会从错位起算。
         var method = typeof(EditAgent).GetMethod("AdvanceCurrentStepIndexToLastFinished",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
         method.Should().NotBeNull("进度推进算法不得随声明式自动完成一起被删掉");
@@ -627,7 +629,7 @@ public class EditAgentTests
         plan.Steps[0].Status = AgentStepStatus.Completed;
         plan.Steps[1].Status = AgentStepStatus.Completed;
 
-        method!.Invoke(null, new object[] { plan, 1 });
+        EditAgent.AdvanceCurrentStepIndexToLastFinished(plan);
 
         plan.CurrentStepIndex.Should().Be(2, "只推进到连续完成段的末尾，遇到未完成步骤即停");
     }
