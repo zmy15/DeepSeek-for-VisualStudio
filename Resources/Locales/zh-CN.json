@@ -1229,6 +1229,7 @@
 	"agent.toolNotAvailableWhere": "\n可用位置：{0}。",
 	"agent.toolNotAvailableWhereUnknown": "无内置 Agent 声明可用（可能是 MCP 工具或未注册工具）",
 	"agent.toolNotAvailableLaterSteps": "请先继续当前步骤：该工具的使用许可是按步骤判定的，你在后续步骤中仍可能获准调用，届时再调用即可",
+	"agent.toolNotAvailableNoRoute": "当前 Agent 不支持该工具，也没有移交手段；请不要重复调用，也不要改用其他工具绕过——请直接用当前可用的工具完成本步骤，或说明无法完成的原因后结束。",
 	"agent.toolTimeoutSkipped": "Timeout: 工具 {0} 执行超时（{1}s），已跳过。",
 	"agent.unknownError": "未知错误",
 	"agent.unknownTool": "Error: 未知工具: {0}",

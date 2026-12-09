@@ -872,14 +872,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                                     + L["agent.toolNotAvailableTerminate"]);
                             }
 
-                            // 其余情况仍给出可用位置，便于模型决定是否移交；查不到（MCP 工具等）也要明确说明。
+                            if (!canHandoff)
+                            {
+                                // 既无法移交、自身也从未声明该工具：模型没有任何可行路径。
+                                // 此前会指向别的 Agent，但当前 Agent 没有 request_handoff，模型根本到不了，等于死路。
+                                return Task.FromResult(
+                                    L.Format("agent.toolNotAvailable", tc.Function.Name, allowedList)
+                                    + L["agent.toolNotAvailableNoRoute"]
+                                    + L["agent.toolNotAvailableTerminate"]);
+                            }
+
+                            // 能移交时才给可用位置，便于模型选定目标；查不到（MCP 工具等）也要明确说明。
                             string availabilityText = DescribeToolAvailability(tc.Function.Name, Definition.Name)
                                 ?? L["agent.toolNotAvailableWhereUnknown"];
                             return Task.FromResult(
                                 L.Format("agent.toolNotAvailable", tc.Function.Name, allowedList)
-                                + (canHandoff
-                                    ? L["agent.toolNotAvailableHandoff"]
-                                    : L["agent.toolNotAvailableExplain"])
+                                + L["agent.toolNotAvailableHandoff"]
                                 + L.Format("agent.toolNotAvailableWhere", availabilityText)
                                 + L["agent.toolNotAvailableTerminate"]);
                         }
