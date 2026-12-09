@@ -454,6 +454,30 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 调用当前模型生成会话标题。
+        /// <para>
+        /// 标题是纯文本摘要任务，请求中必须完全省略 <c>tools</c> 和 <c>tool_choice</c>。
+        /// 自定义 OpenAI 兼容端点会原样转发工具定义；只设置 <c>toolChoice:"none"</c>
+        /// 仍会携带整套工具 schema，既浪费 token，也可能让服务端把请求识别为工具调用。
+        /// </para>
+        /// </summary>
+        internal static Task<string> CallSessionTitleCompletionAsync(
+            BaseAgent titleAgent,
+            List<ChatApiMessage> messages,
+            CancellationToken cancellationToken,
+            string model)
+        {
+            return titleAgent.CallAiWithMessagesAsync(
+                messages,
+                cancellationToken,
+                maxTokens: 128,
+                temperature: 0.3,
+                model: model,
+                thinkingEnabled: false,
+                includeTools: false);
+        }
+
+        /// <summary>
         /// 使用独立 AI 请求为自定义端点生成会话标题。
         /// 官方 DeepSeek 端点不使用此路径。
         /// </summary>
@@ -503,7 +527,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     FallbackAutoTitle(targetSession, firstUserMessage);
                     return;
                 }
-                string rawTitle = await titleAgent.CallAiWithMessagesAsync(messages, cts.Token, maxTokens: 128, temperature: 0.3, toolChoice: "none", model: titleModel, thinkingEnabled: false);
+                string rawTitle = await CallSessionTitleCompletionAsync(
+                    titleAgent,
+                    messages,
+                    cts.Token,
+                    titleModel);
 
                 if (string.IsNullOrWhiteSpace(rawTitle))
                 {
