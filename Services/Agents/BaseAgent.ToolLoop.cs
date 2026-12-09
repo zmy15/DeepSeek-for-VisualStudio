@@ -856,11 +856,31 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                                 ? string.Join(", ", effectiveWhitelist)
                                 : LocalizationService.Instance["agent.none"];
                             var L = LocalizationService.Instance;
+                            // 能否移交：只有白名单含 request_handoff 时，告诉模型「可用位置」才有可执行路径。
+                            // Edit 的步骤循环不暴露 request_handoff，指向别的 Agent 只会让它无路可走。
+                            bool canHandoff = effectiveWhitelist!.Contains("request_handoff", StringComparer.OrdinalIgnoreCase);
+                            // 当前 Agent 自己是否声明过该工具：声明过说明只是被阶段规则临时收窄
+                            //（如 Edit 按步骤判定的验证许可），后续步骤可能恢复，此时应提示「先继续当前步骤」。
+                            bool selfDeclared = AgentDeclaresTool(Definition.Name, tc.Function.Name);
+                            if (!canHandoff && selfDeclared)
+                            {
+                                // 专用提示：让模型观察后续步骤，在获得许可后再调用，
+                                // 不要重复调用、不要用其他工具绕过、也不要中断计划。
+                                return Task.FromResult(
+                                    L.Format("agent.toolNotAvailable", tc.Function.Name, allowedList)
+                                    + L["agent.toolNotAvailableLaterSteps"]
+                                    + L["agent.toolNotAvailableTerminate"]);
+                            }
+
+                            // 其余情况仍给出可用位置，便于模型决定是否移交；查不到（MCP 工具等）也要明确说明。
+                            string availabilityText = DescribeToolAvailability(tc.Function.Name, Definition.Name)
+                                ?? L["agent.toolNotAvailableWhereUnknown"];
                             return Task.FromResult(
                                 L.Format("agent.toolNotAvailable", tc.Function.Name, allowedList)
-                                + (effectiveWhitelist!.Contains("request_handoff", StringComparer.OrdinalIgnoreCase)
+                                + (canHandoff
                                     ? L["agent.toolNotAvailableHandoff"]
                                     : L["agent.toolNotAvailableExplain"])
+                                + L.Format("agent.toolNotAvailableWhere", availabilityText)
                                 + L["agent.toolNotAvailableTerminate"]);
                         }
                         var timeout = GetToolTimeout(NormalizeToolName(tc.Function.Name));

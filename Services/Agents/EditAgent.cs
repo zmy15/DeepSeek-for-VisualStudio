@@ -108,8 +108,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// Edit Agent 统一步骤工具集。
         /// 所有步骤都使用同一工具循环，由模型根据步骤要求选择读取、编辑、终端、构建或 Git 工具。
         /// request_handoff 由系统统一决策，不暴露给步骤工具循环。
+        /// 可见性为 internal：白名单拦截提示需要反查「该工具在哪个 Agent 可用」，
+        /// 见 <see cref="BaseAgent.DescribeToolAvailability"/>。
         /// </summary>
-        private static readonly string[] StepTools = new[]
+        internal static readonly string[] StepTools = new[]
         {
             // 读取与探索工具
             "read_file",
