@@ -1224,6 +1224,8 @@
 	"agent.step.inProgressWithTitle": "Step {0}: {1}",
 	"agent.step.noDetail": "(none)",
 	"agent.step.planMdDetail": "##  plan.md step details (step {0})",
+	"agent.step.planStepsOverview": "This plan has {0} steps (use stepId with update_task_progress to locate a step precisely):",
+	"agent.step.planStepsOverviewItem": "{0}. {1} [{2}]",
 	"agent.step.reuseHistoryHint": "> Reuse file content already read in the conversation history: the read_file / grep_search tool results above are the latest content. Do not re-read files or line ranges that have not changed. Only re-read the relevant region when the file was modified after that read, or when you need to confirm a change you just made.",
 	"agent.summary.handoffUserPrompt": "Code changes are complete. Generate the final user-facing summary freely: no fixed structure is required, and you may use Markdown, lists, tables, Mermaid diagrams, static SVG diagrams, LaTeX formulas, or any other format that best serves the reader. Focus on outcomes, impact, and follow-up items.\n\n",
 	"agent.summaryOnlyNoMoreToolsAfterToolRound": "The tool result has been returned. Do not call any more tools and do not output DSML, XML, pseudo-tool calls, or tool-call syntax; output the final summary directly.",

@@ -1210,6 +1210,8 @@
 	"agent.step.inProgressWithTitle": "步骤 {0}: {1}",
 	"agent.step.noDetail": "(无)",
 	"agent.step.planMdDetail": "##  plan.md 步骤详情 (步骤 {0})",
+	"agent.step.planStepsOverview": "本计划共 {0} 步（stepId 可用于 update_task_progress 精确定位）：",
+	"agent.step.planStepsOverviewItem": "{0}. {1} [{2}]",
 	"agent.step.reuseHistoryHint": "> 优先复用对话历史中已读取的文件内容：上方消息里的 read_file / grep_search 工具结果即为最新内容，不要重复读取未变化的文件或行范围。仅当文件在上述读取后已被修改，或需要确认刚完成的改动时才重新读取相关区域。",
 	"agent.subagentNotStarted": "启动前",
 	"agent.subagentWatchdogRetry": "Timeout: {0}。请缩小探索范围后重试。",

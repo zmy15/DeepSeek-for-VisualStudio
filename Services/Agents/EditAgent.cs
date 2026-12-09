@@ -67,6 +67,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         // plan.ChangedFiles 误判为"前序步骤已代劳"。
         private DateTime _planStartedUtc;
 
+        // ── 是否已注入过全量步骤清单（每个计划只注入一次）──
+        // 步骤提示只承载当前步骤，模型看不到后续步骤标题与 stepId；
+        // 首个执行步骤补一条独立 user 消息，之后不再重复，避免历史膨胀与前缀缓存失效。
+        private bool _planStepsOverviewInjected;
+
         // ── Agent 多步编辑 Workspace ──
         private Editing.StagedEditWorkspace? _stagedWorkspace;
 
@@ -291,6 +296,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // ── 把 update_task_progress 工具桥接到本次计划 ──
             // 工具实例由 BuiltInToolService 长期持有，不在每次执行时重绑则可能写回旧计划。
             InstallTaskProgressHandler(context);
+
+            // 新计划开始：允许在首个执行步骤注入一次全量步骤清单
+            _planStepsOverviewInjected = false;
 
             // ── 计划开始时由模型批量判定各步骤是否需要构建/测试验证 ──
             // 一次请求覆盖全部步骤，避免逐步骤调用的累积延迟。
@@ -564,6 +572,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // ── AI 工具循环：编辑必须通过真实工具调用完成 ──
             var messages = BuildContextAwareMessages(Definition.SystemPrompt, stepPrompt);
+
+            // ── 首次执行步骤时注入一次全量步骤清单（独立 user 消息）──
+            // 步骤提示只承载当前步骤，模型既看不到后续步骤标题，也拿不到 stepId：
+            // 无法判断「顺带完成了哪些后续步骤」，调用 update_task_progress 只能猜 index。
+            // 这里补一条独立 user 消息而非拼进步骤提示，是为了不破坏 IsHandoffStepPrompt
+            // 对「[当前任务目标] 」前缀的 StartsWith 判定。
+            if (!_planStepsOverviewInjected)
+            {
+                _planStepsOverviewInjected = true;
+                string stepsOverview = BuildPlanStepsOverview(plan);
+                if (!string.IsNullOrEmpty(stepsOverview))
+                {
+                    // 插在「当前步骤」消息之前：当前目标仍保持为最后一条 user
+                    int insertAt = messages.FindLastIndex(m => m.Role == "user");
+                    if (insertAt < 0) insertAt = messages.Count;
+                    messages.Insert(insertAt, new ChatApiMessage { Role = "user", Content = stepsOverview });
+                    // 工具历史插入点随之右移，否则 assistant/tool 记录会插到清单之前
+                    if (Context != null && Context.ToolHistoryInsertIndex > insertAt)
+                        Context.ToolHistoryInsertIndex += 1;
+                }
+            }
             var thinkingBuilder = new StringBuilder();
             var stepToolWhitelist = new List<string>(StepTools);
 
@@ -2224,6 +2253,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 构建全量步骤清单文本（序号 + 标题 + stepId），作为独立 user 消息注入。
+        /// <para>
+        /// 模型在步骤提示里只能看到当前步，拿不到后续步骤标题与 stepId，
+        /// 这份清单让它能判断「顺带完成了哪些后续步骤」并用 stepId 精确定位。
+        /// 单步计划没有「后续步骤」概念，返回空字符串以免无谓占用上下文。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">当前计划。</param>
+        /// <returns>清单文本；计划为空或只有一步时返回空字符串。</returns>
+        private static string BuildPlanStepsOverview(AgentTaskPlan plan)
+        {
+            if (plan == null || plan.Steps.Count <= 1) return string.Empty;
+
+            var sb = new StringBuilder();
+            sb.AppendLine(string.Format(
+                LocalizationService.Instance["agent.step.planStepsOverview"], plan.Steps.Count));
+            foreach (var step in plan.Steps)
+            {
+                sb.AppendLine(string.Format(
+                    LocalizationService.Instance["agent.step.planStepsOverviewItem"],
+                    step.Index, step.Title, step.StepId));
+            }
+
+            return sb.ToString().TrimEnd();
         }
 
         private string BuildStepPrompt(AgentStep step, AgentTaskPlan plan,
