@@ -1,6 +1,7 @@
 *{box-sizing:border-box;margin:0;padding:0}
 body{background-color:#ffffff;color:#333333;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.6;padding:0;overflow-wrap:break-word;word-wrap:break-word;scroll-behavior:smooth}
-#chat-container{padding:12px 12px 30px 12px;max-width:100%;margin:0}
+/* 纵向 flex 容器：让任务面板可用 margin-top:auto 压到内容区底部，底部 padding 归零以消除贴底空隙 */
+#chat-container{display:flex;flex-direction:column;min-height:100vh;padding:12px 12px 0 12px;max-width:100%;margin:0}
 h1,h2,h3,h4,h5,h6{color:#1e1e1e;margin:16px 0 8px;font-weight:600}h1{font-size:1.3em}h2{font-size:1.15em}h3{font-size:1.05em}
 p{margin:6px 0}a{color:#0078d4;text-decoration:none}a:hover{text-decoration:underline}a.file-link,a.symbol-link{cursor:pointer;border-bottom:1px dashed #0078d4}a.file-link:hover,a.symbol-link:hover{border-bottom-style:solid}strong,b{color:#1a1a1a;font-weight:600}
 code{background:#f0f0f0;color:#c7254e;padding:1px 6px;border-radius:3px;font-family:'Cascadia Code','Fira Code',Consolas,monospace;font-size:0.9em}
@@ -90,7 +91,8 @@ ul,ol{padding-left:22px;margin:6px 0}li{margin:2px 0}blockquote{border-left:3px 
 .tool-call-section code{background:#e3f2fd;color:#106ebe;font-size:11px}
 .tool-call-section strong{color:#333}
 .tool-call-result{color:#6a6;font-size:11px;margin-left:4px}
-.agent-task-panel{position:sticky;bottom:0;z-index:10;margin:8px 0 0 0;border:1px solid #c0d0e0;border-radius:6px 6px 0 0;background:#f0f4f8;overflow:hidden;box-shadow:0 -2px 12px rgba(0,0,0,.1)}
+/* margin-top:auto 在 #chat-container 纵向 flex 中把面板压到内容区最底部；底部外边距清零以贴底 */
+.agent-task-panel{position:sticky;bottom:0;z-index:10;margin:auto 0 0 0;border:1px solid #c0d0e0;border-radius:6px 6px 0 0;background:#f0f4f8;overflow:hidden;box-shadow:0 -2px 12px rgba(0,0,0,.1)}
 .agent-task-panel.collapsed .agent-task-panel-body{display:none}
 .agent-task-panel-header{display:flex;align-items:center;gap:6px;padding:6px 10px;background:#e4ecf4;cursor:pointer;user-select:none;border-bottom:1px solid #d0dce8}
 .agent-task-panel-header:hover{background:#d8e4f0}
