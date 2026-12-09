@@ -49,6 +49,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         };
 
         /// <summary>
+        /// Plan Agent 的基白名单。
+        /// <para>
+        /// 从 <see cref="CreateDefinition"/> 的内联列表提取为静态字段，
+        /// 目的是让白名单拦截提示能反查「某个工具在哪个 Agent 可用」
+        /// （见 <see cref="BaseAgent.DescribeToolAvailability"/>）；
+        /// 内联 list 无法被外部按工具名检索。
+        /// </para>
+        /// Prefix Cache 优化：全会话统一工具集，所有阶段使用相同白名单。
+        /// 深度探索通过 runSubagent 委派给 ExploreAgent；快速查阅允许直接使用只读工具。
+        /// </summary>
+        internal static readonly string[] PlanTools =
+        {
+            "runSubagent",               // 调用 Explore 子代理进行代码库探索
+            "VisualStudio_askQuestions",  // 向用户提问澄清
+            "fetch_webpage",              // 用户提供 URL 时获取网页内容
+            "web_search",                 // 联网搜索（需在设置中开启）
+            "capture_window",             // 捕获窗口截图（仅视觉模型提供）
+            "capture_webpage",            // 离屏渲染 URL 截图（仅视觉模型提供）
+            "memory",                     // 记忆管理
+            "list_dir",                   // 列出目录（对齐阶段快速查阅）
+            "read_file",                  // 读取文件（对齐阶段快速查阅）
+            "grep_search",                // 文本搜索（对齐阶段快速查阅）
+            "file_search",                // 文件搜索（对齐阶段快速查阅）
+            "symbol_search",              // 符号搜索（查找类/方法/接口等定义）
+            "get_file_symbols",           // 单文件符号定义列表
+            "get_current_time",           // 获取当前日期、时间与时区
+        };
+
+        /// <summary>
         /// ExploreAgent 引用，由 AgentFactory 注入。
         /// 用于在发现阶段并行探索代码库。
         /// 设置时自动转发 ExploreAgent 的日志和文件变更事件。
@@ -80,23 +109,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 Name = "Plan",
                 //  Prefix Cache 优化：全会话统一工具集。所有阶段使用相同工具白名单。
                 // 深度探索通过 runSubagent 委派给 ExploreAgent；快速查阅允许直接使用只读工具。
-                AllowedTools = new List<string>
-                {
-                    "runSubagent",               // 调用 Explore 子代理进行代码库探索
-                    "VisualStudio_askQuestions",  // 向用户提问澄清
-                    "fetch_webpage",              // 用户提供 URL 时获取网页内容
-                    "web_search",                 // 联网搜索（需在设置中开启）
-                    "capture_window",             // 捕获窗口截图（仅视觉模型提供）
-                    "capture_webpage",            // 离屏渲染 URL 截图（仅视觉模型提供）
-                    "memory",                     // 记忆管理
-                    "list_dir",                   // 列出目录（对齐阶段快速查阅）
-                    "read_file",                  // 读取文件（对齐阶段快速查阅）
-                    "grep_search",                // 文本搜索（对齐阶段快速查阅）
-                    "file_search",                // 文件搜索（对齐阶段快速查阅）
-                    "symbol_search",              // 符号搜索（查找类/方法/接口等定义）
-                    "get_file_symbols",           // 单文件符号定义列表
-                    "get_current_time",           // 获取当前日期、时间与时区
-                },
+                // 具体条目见 PlanTools（提取为静态字段以便白名单拦截提示反查可用位置）。
+                AllowedTools = new List<string>(PlanTools),
                 SystemPrompt = BuildSystemPrompt(),
             };
         }

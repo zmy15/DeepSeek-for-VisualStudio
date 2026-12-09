@@ -1562,6 +1562,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 _webView2Environment ??= environment;
 
+                await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (_disposed)
+                    return false;
+
+                TryEnableWindowedWebViewForCaptureProtection();
+
                 // ── 捕获局部引用，避免 await 期间字段被换掉导致「撕裂读」──
                 // 上面的 environment 创建是真正的异步让出点；期间重建路径可能已把
                 // ChatWebView 字段换成一个新控件（甚至释放了旧控件）。

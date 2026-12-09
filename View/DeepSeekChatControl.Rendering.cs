@@ -3,6 +3,7 @@ using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Settings;
 using DeepSeek_v4_for_VisualStudio.Utils;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -140,7 +141,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 // 已从视觉树摘除的控件不再持有可用的浏览器实例。
                 // 该判据用于兜住「CoreWebView2 返回失效缓存实例而不抛异常」的情况。
-                if (webView.Parent == null)
+                if (ChatWebViewElement.Parent == null)
                 {
                     LogWebViewGoneOnce(webView, "控件已脱离视觉树 (Parent == null)");
                     return false;
@@ -175,7 +176,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         /// <param name="webView">失效的 WebView2 控件；可为 null。</param>
         /// <param name="reason">失效判据说明。</param>
-        private void LogWebViewGoneOnce(Microsoft.Web.WebView2.Wpf.WebView2CompositionControl? webView, string reason)
+        private void LogWebViewGoneOnce(IWebView2? webView, string reason)
         {
             int instanceId = webView == null ? 0 : webView.GetHashCode();
 
@@ -227,7 +228,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string parentState;
                 try
                 {
-                    parentState = ChatWebView?.Parent == null ? "null" : ChatWebView.Parent.GetHashCode().ToString();
+                    var element = ChatWebViewElement;
+                    parentState = element.Parent == null
+                        ? "null"
+                        : element.Parent.GetHashCode().ToString();
                 }
                 catch (Exception ex)
                 {
@@ -462,7 +466,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (!_webViewInitialized)
                 return false;
 
-            var webView = ChatWebView;
+            var webView = ChatWebViewElement;
             if (webView == null)
                 return true;
 
@@ -576,6 +580,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 if (_disposed) return;
 
+                // 窗口式 WebView2 使用独立的 Chromium 子 HWND，WPF 像素采样无法代表
+                // 实际显示结果，因此只对视觉托管控件执行合成健康检查。
+                if (ChatWebView is not WebView2CompositionControl)
+                    return;
+
                 // 控件不可见或未加载时不处理：隐藏期间本就不出帧，属正常状态
                 if (!IsVisible || !IsLoaded)
                 {
@@ -626,7 +635,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>采样渲染像素，返回覆盖率与可读细节。</summary>
         private (double Coverage, string Detail) SampleRenderedPixels()
         {
-            var webView = ChatWebView;
+            var webView = ChatWebViewElement;
             if (webView == null)
                 return (-1, "<无控件>");
 
@@ -708,7 +717,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (sampledCoverage < 0 || sampledCoverage >= RenderedCoverageThreshold)
                 return sampledCoverage;
 
-            var webView = ChatWebView;
+            var webView = ChatWebViewElement;
             if (webView == null)
                 return sampledCoverage;
 
@@ -820,7 +829,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (_disposed)
                 return -1;
 
-            var webView = ChatWebView;
+            var webView = ChatWebViewElement;
             if (webView == null)
                 return -1;
 
@@ -892,7 +901,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (_disposed)
                 return;
 
-            var webView = ChatWebView;
+            var webView = ChatWebViewElement;
             if (webView == null)
                 return;
 
@@ -943,13 +952,91 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (after >= 0 && after < RenderedCoverageThreshold)
                 {
                     Logger.Error($"[WebViewLifecycle] 重建合成链路后仍未恢复显示（coverage={after:F1}%），"
-                        + "需改用窗口式 WebView2");
+                        + "切换为窗口式 WebView2");
+                    await SwitchToWindowedWebViewFallbackAsync(
+                        $"composition surface stayed black after reattach (coverage={after:F1}%)");
                 }
             }
             catch (Exception ex)
             {
                 Logger.Error($"[WebViewLifecycle] 重挂控件恢复合成链路失败: {ex.GetType().Name}: {ex.Message}", ex);
             }
+        }
+
+        /// <summary>
+        /// Checks the host HWND before first WebView2 initialization. A display-affinity
+        /// exclusion means the composition control's capture-based renderer is expected
+        /// to produce a fully black surface, so select the HWND-hosted control up front.
+        /// </summary>
+        private bool TryEnableWindowedWebViewForCaptureProtection()
+        {
+            if (_disposed
+                || _useWindowedWebView
+                || _webViewInitialized
+                || ChatWebView is not WebView2CompositionControl)
+            {
+                return false;
+            }
+
+            if (!WindowCaptureProtectionDetector.IsCaptureProtected(Window.GetWindow(this)))
+                return false;
+
+            Logger.Warn("[WebViewLifecycle] host.captureProtected | "
+                + "检测到宿主窗口禁止截屏，改用窗口式 WebView2 以避开 Composition 取帧黑屏");
+
+            _isIntentionalWebViewReattach = true;
+            try
+            {
+                var stale = ChatWebView;
+                DetachChatWebViewEvents(stale);
+                ChatWebViewHost.Content = null;
+                stale.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug($"[WebViewLifecycle] 切换窗口式 WebView2 时释放旧控件失败: {ex.GetType().Name}");
+            }
+            finally
+            {
+                _isIntentionalWebViewReattach = false;
+            }
+
+            _useWindowedWebView = true;
+            _windowedFallbackAttempted = true;
+            _webViewReloadNeedsRestore = false;
+            _webViewInstanceStale = false;
+            InitializeChatWebView();
+            return true;
+        }
+
+        /// <summary>
+        /// Last-resort compatibility switch for endpoint-protection software that
+        /// blackens the composition surface without reporting a display affinity.
+        /// Runs at most once per control lifetime.
+        /// </summary>
+        private async Task<bool> SwitchToWindowedWebViewFallbackAsync(string reason)
+        {
+            await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+            if (_disposed || _useWindowedWebView || _windowedFallbackAttempted)
+                return false;
+
+            _windowedFallbackAttempted = true;
+            _useWindowedWebView = true;
+            _rebuildAttemptCount = 0;
+            _webViewGoneLoggedInstance = null;
+
+            Logger.Warn($"[WebViewLifecycle] webview.windowedFallback | reason={reason}");
+
+            bool success = await RebuildWebViewCoreAsync();
+            if (success)
+            {
+                _webViewCompositionReadyAtUtc = DateTime.UtcNow.AddMilliseconds(
+                    CompositionSettleAfterLoadMs);
+                Logger.Info("[WebViewLifecycle] 窗口式 WebView2 回退完成");
+            }
+
+            return success;
         }
 
         /// <summary>
@@ -1121,20 +1208,21 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// 用于控件重建与宿主释放场景，避免旧控件继续回调已失效的处理器。
         /// </summary>
         /// <param name="view">要解绑事件的 WebView2 控件；为 null 时直接返回。</param>
-        private void DetachChatWebViewEvents(Microsoft.Web.WebView2.Wpf.WebView2CompositionControl? view)
+        private void DetachChatWebViewEvents(IWebView2? view)
         {
             if (view == null)
                 return;
 
             try
             {
+                var element = (FrameworkElement)view;
                 view.CoreWebView2InitializationCompleted -= ChatWebView_CoreWebView2InitializationCompleted;
-                view.PreviewKeyDown -= ChatWebView_PreviewKeyDown;
-                view.KeyDown -= ChatWebView_PreviewKeyDown;
+                element.PreviewKeyDown -= ChatWebView_PreviewKeyDown;
+                element.KeyDown -= ChatWebView_PreviewKeyDown;
                 view.ZoomFactorChanged -= ChatWebView_ZoomFactorChanged;
-                view.Loaded -= ChatWebView_Loaded;
-                view.Unloaded -= ChatWebView_Unloaded;
-                view.IsVisibleChanged -= ChatWebView_IsVisibleChanged;
+                element.Loaded -= ChatWebView_Loaded;
+                element.Unloaded -= ChatWebView_Unloaded;
+                element.IsVisibleChanged -= ChatWebView_IsVisibleChanged;
             }
             catch (Exception ex)
             {
@@ -1237,17 +1325,25 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var stale = ChatWebView;
                 if (stale != null)
                 {
-                    DetachChatWebViewEvents(stale);
-                    ChatWebViewHost.Content = null;
-
+                    _isIntentionalWebViewReattach = true;
                     try
                     {
-                        stale.Dispose();
+                        DetachChatWebViewEvents(stale);
+                        ChatWebViewHost.Content = null;
+
+                        try
+                        {
+                            stale.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            // 失效控件释放失败无碍后续重建，仅记录调试信息
+                            Logger.Debug($"[Render] 释放失效 WebView2 控件时忽略异常: {ex.GetType().Name}");
+                        }
                     }
-                    catch (Exception ex)
+                    finally
                     {
-                        // 失效控件释放失败无碍后续重建，仅记录调试信息
-                        Logger.Debug($"[Render] 释放失效 WebView2 控件时忽略异常: {ex.GetType().Name}");
+                        _isIntentionalWebViewReattach = false;
                     }
                 }
 
@@ -1256,6 +1352,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 否则 InitializeWebViewAsync 会因幂等守卫而直接跳过初始化。
                 _webViewInitializationTask = null;
                 _webView2Environment = null;
+                _webViewReloadNeedsRestore = false;
+                _webViewRenderDirtyWhileDetached = false;
 
                 // ── 3. 重新创建控件与 CoreWebView2 环境 ──
                 // 抑制 InitializationCompleted 中的渲染：首次绘制由本方法末尾的全量刷新显式接管，
@@ -1834,8 +1932,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string browserVersion = "unknown";
 
             try { viewHash = ChatWebView?.GetHashCode() ?? 0; } catch { }
-            try { isLoaded = ChatWebView?.IsLoaded == true; } catch { }
-            try { isVisible = ChatWebView?.IsVisible == true; } catch { }
+            try { isLoaded = ChatWebViewElement.IsLoaded; } catch { }
+            try { isVisible = ChatWebViewElement.IsVisible; } catch { }
             try { browserVersion = core?.Environment?.BrowserVersionString ?? "unknown"; } catch { }
 
             return $"uiThread={Dispatcher.CheckAccess()}, disposed={_disposed}, "

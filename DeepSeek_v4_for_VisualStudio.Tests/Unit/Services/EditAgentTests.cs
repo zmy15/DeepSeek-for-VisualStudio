@@ -617,6 +617,8 @@ public class EditAgentTests
     {
         // 进度推进算法必须保留（原在 DetectAndAutoCompleteLaterSteps 内部），
         // 供 update_task_progress 与主循环共用，否则顶栏进度会停在旧值。
+        // 签名已改为只接收计划（不再有 fromIndex）：进度从列表开头按位置扫描，
+        // 因为运行时增删步骤后 Index 不再等于位置，把 Index 当偏移会从错位起算。
         var method = typeof(EditAgent).GetMethod("AdvanceCurrentStepIndexToLastFinished",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
         method.Should().NotBeNull("进度推进算法不得随声明式自动完成一起被删掉");
@@ -627,9 +629,67 @@ public class EditAgentTests
         plan.Steps[0].Status = AgentStepStatus.Completed;
         plan.Steps[1].Status = AgentStepStatus.Completed;
 
-        method!.Invoke(null, new object[] { plan, 1 });
+        EditAgent.AdvanceCurrentStepIndexToLastFinished(plan);
 
         plan.CurrentStepIndex.Should().Be(2, "只推进到连续完成段的末尾，遇到未完成步骤即停");
+    }
+
+    /// <summary>
+    /// 不存在的 stepId 必须被拒绝，而不是静默忽略后仍回「已同步 N 项」。
+    /// 历史缺陷：校验阶段只统计 InProgress 数量、不校验目标是否存在，应用层遇到 null
+    /// 直接 continue，工具层又按解析条数报成功，模型会误以为更新已生效而不再纠正。
+    /// </summary>
+    [Fact]
+    public void ValidateTaskProgressUpdate_UnknownStepId_ReturnsNotFound()
+    {
+        var agent = new EditAgent(_apiService);
+        var plan = BuildPlan((1, "步骤一", "描述"));
+
+        var update = new TaskProgressUpdate();
+        update.Items.Add(new TaskProgressItem
+        {
+            StepId = "nonexist",
+            Status = AgentStepStatus.Completed,
+        });
+
+        string? rejection = InvokeValidateTaskProgressUpdate(agent, plan, update);
+
+        rejection.Should().NotBeNull("目标不存在时不得放行");
+        rejection.Should().Contain("nonexist", "拒绝原因要带上模型传错的那个 stepId，便于它自行纠正");
+        rejection.Should().Contain("目标步骤不存在");
+    }
+
+    /// <summary>
+    /// 越界 index 与不存在的 stepId 走同一分支：ResolveStepForUpdate 对两者都返回 null。
+    /// </summary>
+    [Fact]
+    public void ValidateTaskProgressUpdate_OutOfRangeIndex_ReturnsNotFound()
+    {
+        var agent = new EditAgent(_apiService);
+        var plan = BuildPlan((1, "步骤一", "描述"));
+
+        var update = new TaskProgressUpdate();
+        update.Items.Add(new TaskProgressItem
+        {
+            Index = 9,
+            Status = AgentStepStatus.Completed,
+        });
+
+        string? rejection = InvokeValidateTaskProgressUpdate(agent, plan, update);
+
+        rejection.Should().NotBeNull("越界序号不得静默放过");
+        rejection.Should().Contain("9");
+        rejection.Should().Contain("目标步骤不存在");
+    }
+
+    /// <summary>反射调用私有的全量预校验，直接锁定「目标不存在即拒绝」这条契约。</summary>
+    private static string? InvokeValidateTaskProgressUpdate(
+        EditAgent agent, AgentTaskPlan plan, TaskProgressUpdate update)
+    {
+        var method = typeof(EditAgent).GetMethod(
+            "ValidateTaskProgressUpdate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        return (string?)method!.Invoke(agent, new object[] { plan, update });
     }
 
     #endregion

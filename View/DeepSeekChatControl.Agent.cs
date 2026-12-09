@@ -725,6 +725,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 lock (_lock)
                 {
                     _createdPlanIds.Clear();
+                    _renderedPlanRevisions.Clear();
                     _presentedQuestionRequests.Clear();
                     _pendingQuestionRequests.Clear();
                     _questionCardRenderInFlight.Clear();
@@ -963,7 +964,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _activeAgent.Context = context;
                     BindAgentEvents(_activeAgent);
                 }
-                if (_agentFactory.EditAgent is EditAgent editAgent)
+                // 仅当本轮真正执行的是 Edit 时才订阅：无条件订阅会在 handoff 到 Edit 时
+                // 再注册一次同一委托，一次计划通知触发两遍渲染（一遍创建、一遍增量，
+                // 两个 ExecuteScriptAsync 互不排序，增量可能先跑而全部落空）。
+                if (_activeAgent is EditAgent editAgent)
                     editAgent.PlanUpdated += OnAgentPlanUpdated;
 
                 AgentResult agentResult;
@@ -1046,7 +1050,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     SwitchActiveAgent(nextAgent, context);
                     context.Metrics?.SwitchAgent(incomingHandoff.TargetAgent.ToString());
                     if (_agentFactory.EditAgent is EditAgent ea2)
+                    {
+                        // 先退订再加：外层可能已经订阅过（首轮就是 Edit 的情形），
+                        // 直接加会让同一 handler 注册两次，造成重复渲染。
+                        ea2.PlanUpdated -= OnAgentPlanUpdated;
                         ea2.PlanUpdated += OnAgentPlanUpdated;
+                    }
                     context.IsChainBackContinuation = incomingHandoff.IsChainBackContinuation;
                     if (chainPrepWatch.ElapsedMilliseconds >= 20)
                     {
@@ -1123,6 +1132,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                                 // BuildAgentTaskPanelCreateJs 对已存在面板是幂等更新，可消除收尾竞态。
                                 string createJs = ChatHtmlService.BuildAgentTaskPanelCreateJs(plan);
                                 await ChatWebView.CoreWebView2.ExecuteScriptAsync(createJs);
+                                lock (_lock) { _renderedPlanRevisions[plan.PlanId] = plan.StructureRevision; }
                                 if (firstCreation)
                                     Logger.Info($"[Agent] 任务面板已创建: PlanId={plan.PlanId}, Source={plan.Source}, Steps={plan.Steps.Count}");
 
@@ -2260,14 +2270,29 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     string pid = plan.PlanId;
 
-                    // ── 有来源的计划面板（PlanAgent 或 EditAgent 自动拆分）──
-                    // 单步 Edit 的 Source=None，不创建面板。
-                    if (plan.Source != PlanSource.None)
+                    // ── 任务面板渲染入口 ──
+                    // 有来源的计划（PlanAgent 产出、或 handoff 携带多步的轻量 Edit 计划）照旧渲染；
+                    // 单步 Edit 计划由 CreateSingleStepPlan 构建、Source 为 None，但代码变更类任务
+                    // 同样需要让用户看到当前步进度，故按 Intent 一并纳入。
+                    // 只放开实时渲染：持久化重建（RebuildPersistedTaskPanelsAsync :2421）仍只认非 None
+                    // 来源，否则重启后每条历史单步消息都会重建面板、互相覆盖只剩最后一个。
+                    // 只读执行类单步任务 Intent 为 QandA，不在此列，保持无面板。
+                    if (plan.Source != PlanSource.None || plan.Intent == AgentIntent.CodeChange)
                     {
                         bool shouldCreate;
                         lock (_lock)
                         {
                             shouldCreate = _createdPlanIds.Add(pid);
+
+                            // 结构变更（增删步骤）后计划与 DOM 节点数不一致，增量 JS 补不出新节点，
+                            // 必须整块重建；CreateJs 对已存在面板是幂等覆盖，可安全重复调用。
+                            // 判定依据是修订号是否落后，而不是「读后清零的布尔标志」：
+                            // 清零会覆盖渲染期间新产生的结构变更，之后只走增量而彻底不更新。
+                            if (!_renderedPlanRevisions.TryGetValue(pid, out int renderedRevision)
+                                || renderedRevision != plan.StructureRevision)
+                            {
+                                shouldCreate = true;
+                            }
                         }
 
                         if (shouldCreate)
@@ -2281,12 +2306,32 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             string updateJs = ChatHtmlService.BuildAgentTaskPanelUpdateJs(plan);
                             await ChatWebView.CoreWebView2.ExecuteScriptAsync(updateJs);
                         }
+
+                        // CreateJs 会移除其它 PlanId 的任务面板（避免面板堆积），因此「已创建」
+                        // 与「已渲染修订号」两份记录必须同步裁剪到只剩当前计划：
+                        // 否则被移除面板的 PlanId 仍在集合里，后续通知只走增量更新，
+                        // 而节点早已不在 DOM，面板从此永久不再出现。
+                        lock (_lock)
+                        {
+                            if (shouldCreate)
+                            {
+                                _createdPlanIds.Clear();
+                                _renderedPlanRevisions.Clear();
+                                _createdPlanIds.Add(pid);
+                            }
+                            _renderedPlanRevisions[pid] = plan.StructureRevision;
+                        }
                     }
 
                     // ── 输出步骤状态变更到思考气泡 ──
-                    if (plan.CurrentStepIndex > 0 && plan.CurrentStepIndex <= plan.Steps.Count)
+                    // Index 与列表位置在运行时增删后可能脱钩：优先按执行中状态定位，
+                    // 退回按 Index 精确匹配，避免取错步骤导致思考气泡输出别人的标题。
+                    var currentStep = plan.Steps.FirstOrDefault(s => s.Status == AgentStepStatus.InProgress)
+                        ?? plan.Steps.FirstOrDefault(s => s.Index == plan.CurrentStepIndex);
+
+                    if (currentStep != null)
                     {
-                        var step = plan.Steps[plan.CurrentStepIndex - 1];
+                        var step = currentStep;
                         string statusKey = $"{step.Index}:{step.Status}";
                         if (step.Index != _lastReportedStepIndex || statusKey != _lastReportedStepStatus)
                         {
@@ -2386,7 +2431,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (stalePlanIdCount > 0 && !await HasAnyTaskPanelInDomAsync())
                 {
                     Logger.Warn($"[Panel] 页面已无可显示的任务面板但去重集合仍有 {stalePlanIdCount} 条记录，清空后重新重建");
-                    lock (_lock) { _createdPlanIds.Clear(); }
+                    lock (_lock) { _createdPlanIds.Clear(); _renderedPlanRevisions.Clear(); }
                 }
 
                 // ── 从锁中收集需要重建的计划（async 操作不能在锁内执行）──
@@ -2452,6 +2497,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     string pid = plan.PlanId;
                     string createJs = ChatHtmlService.BuildAgentTaskPanelCreateJs(plan);
                     await ChatWebView.CoreWebView2.ExecuteScriptAsync(createJs);
+
+                    // 持久化重建同样是「全量创建」，CreateJs 会清掉其它面板，
+                    // 因此这里直接把两份追踪集合收敛到当前计划，并记录已渲染修订号，
+                    // 使后续增量通知与 DOM 实际状态保持一致。
+                    lock (_lock)
+                    {
+                        _createdPlanIds.Clear();
+                        _renderedPlanRevisions.Clear();
+                        _createdPlanIds.Add(pid);
+                        _renderedPlanRevisions[pid] = plan.StructureRevision;
+                    }
 
                     bool isFinished = plan.IsCompleted || plan.IsCancelled
                         || plan.Steps.All(s => s.Status == AgentStepStatus.Completed || s.Status == AgentStepStatus.Skipped);

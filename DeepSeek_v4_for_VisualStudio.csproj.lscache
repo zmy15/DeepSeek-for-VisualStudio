@@ -352,6 +352,7 @@ Utils/
  MentionTokenizer.cs
  StringContainsComparisonShim.cs
  StringExtensions.cs
+ WindowCaptureProtectionDetector.cs
 View/
  Hosts/
   EditorDiffHost.cs

@@ -173,8 +173,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>
         /// UpdateTaskProgress 工具的处理委托（由 Edit Agent 在执行计划前注入）。
         /// 桥接 BuiltInToolService 与当前计划的步骤状态，使任务面板能随模型上报实时刷新。
+        /// 返回 null 表示已应用；非 null 为拒绝原因（直接作为工具结果回给模型）。
         /// </summary>
-        public Func<TaskProgressUpdate, Task>? TaskProgressHandler { get; set; }
+        public Func<TaskProgressUpdate, Task<string?>>? TaskProgressHandler { get; set; }
 
         /// <summary>
         /// 当前会话 ID，供 MemoryTool 等需要会话上下文的工具使用。
@@ -384,8 +385,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // Edit Agent 专属：任务面板进度同步
             Register(new UpdateTaskProgressTool(async (update) =>
             {
-                if (TaskProgressHandler != null)
-                    await TaskProgressHandler(update);
+                return TaskProgressHandler != null
+                    ? await TaskProgressHandler(update)
+                    : null;
             }));
         }
 
@@ -508,7 +510,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 子代理委派 + Agent 移交工具（仅用于显示，无需真实 handler）
                 new RunSubagentTool(_ => Task.FromResult(string.Empty)),
                 new RequestHandoffTool(_ => Task.CompletedTask),
-                new UpdateTaskProgressTool(_ => Task.CompletedTask),
+                new UpdateTaskProgressTool(_ => Task.FromResult<string?>(null)),
                 new GitTool(),
             };
         }
@@ -647,6 +649,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     or "get_current_time" or "fetch_webpage" or "web_search" or "capture_window" or "capture_webpage" or "build_solution" or "run_tests"
                     or "replace_string_in_file" or "multi_replace_string_in_file" or "create_file" or "delete_file"
                     or "apply_patch" or "create_directory"
+                    // 任务面板进度同步：工具已在构造时注册进 _tools，漏在此名单会让
+                    // BaseAgent 分派时判定为非内置工具，直接返回「未知工具」而永远调不到。
+                    or "update_task_progress"
                     or "list_skills" or "load_skill" or "read_skill_resource"
                     or "run_in_terminal" or "get_terminal_output" or "VisualStudio_askQuestions" or "askQuestions"
                     or "runSubagent" or "request_handoff" or "memory" or "git" => true,

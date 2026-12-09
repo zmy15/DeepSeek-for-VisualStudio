@@ -85,6 +85,84 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             };
         }
 
+        /// <summary>
+        /// 按工具名反查哪些 Agent 的基白名单包含它。
+        /// <para>
+        /// 白名单拦截提示需要告诉模型「该工具在哪里可用」；否则模型只看到「不可用」，
+        /// 不知道该移交给哪个 Agent，只能盲目重试或改用在手工具硬凑。
+        /// </para>
+        /// <para>
+        /// 只查各 Agent 的<b>基白名单</b>，不含运行时阶段性收窄（如文本生成阶段的只读白名单），
+        /// 因此结果表示「该工具在对应 Agent 中至少存在可用机会」，而不是「此刻一定可用」。
+        /// MCP 工具不在任何静态列表中，此时返回 null，由调用方给出回退说明。
+        /// </para>
+        /// </summary>
+        /// <param name="toolName">被拦截的工具名（大小写不敏感）。</param>
+        /// <param name="excludeAgent">
+        /// 当前 Agent 名称，用于从结果里剔除自身；传 null 表示不过滤。
+        /// 必须剔除：当前 Agent 正是拒绝该工具的一方，若结果里仍出现它，
+        /// 模型会看到「可用位置：当前 Agent」这种自相矛盾的提示而原地重试。
+        /// </param>
+        /// <returns>形如 "Build" 的可用位置文本；无任何 Agent 声明可用时返回 null。</returns>
+        internal static string? DescribeToolAvailability(string toolName, string? excludeAgent = null)
+        {
+            if (string.IsNullOrWhiteSpace(toolName))
+                return null;
+
+            // 当前 Agent 自身不算「可用位置」：它正是刚刚拒绝该工具的一方
+            bool NotSelf(string agent) => excludeAgent == null
+                || !string.Equals(agent, excludeAgent, StringComparison.OrdinalIgnoreCase);
+
+            // 按「移交优先顺序」排列：写类 Agent 在前，便于模型直接选定目标
+            var owners = new List<string>(5);
+            if (NotSelf("Edit") && ListContainsWhitelist(EditAgent.StepTools, toolName)) owners.Add("Edit");
+            if (NotSelf("Build") && ListContainsWhitelist(BuildAgent.BuildTools, toolName)) owners.Add("Build");
+            if (NotSelf("Plan") && ListContainsWhitelist(PlanAgent.PlanTools, toolName)) owners.Add("Plan");
+            if (NotSelf("Ask") && ListContainsWhitelist(AskAgent.AskTools, toolName)) owners.Add("Ask");
+            if (NotSelf("Explore") && ListContainsWhitelist(ExploreAgent.DefaultReadTools, toolName)) owners.Add("Explore");
+
+            return owners.Count > 0 ? string.Join(", ", owners) : null;
+        }
+
+        /// <summary>
+        /// 判断指定 Agent 的基白名单是否声明了某个工具。
+        /// <para>
+        /// 用于区分两种被拒原因：<b>当前 Agent 从未支持</b>该工具（只能交给其他 Agent），
+        /// 与<b>只是被阶段规则临时收窄</b>（如 Edit 的验证许可按步骤判定，后续步骤可能恢复）。
+        /// 后者不应提示「可用位置」：目标 Agent 未必能通过移交到达（Edit 步骤循环就没有 request_handoff）。
+        /// </para>
+        /// </summary>
+        /// <param name="agentName">Agent 名称，大小写不敏感（Edit / Build / Plan / Ask / Explore）。</param>
+        /// <param name="toolName">待查询的工具名。</param>
+        /// <returns>该 Agent 的基白名单声明了此工具时返回 true。</returns>
+        internal static bool AgentDeclaresTool(string agentName, string toolName)
+        {
+            if (string.IsNullOrWhiteSpace(agentName) || string.IsNullOrWhiteSpace(toolName))
+                return false;
+
+            // 与 DescribeToolAvailability 共用同一份「Agent → 基白名单」映射，避免两处判断分叉
+            IEnumerable<string>? tools = agentName switch
+            {
+                var a when string.Equals(a, "Edit", StringComparison.OrdinalIgnoreCase) => EditAgent.StepTools,
+                var a when string.Equals(a, "Build", StringComparison.OrdinalIgnoreCase) => BuildAgent.BuildTools,
+                var a when string.Equals(a, "Plan", StringComparison.OrdinalIgnoreCase) => PlanAgent.PlanTools,
+                var a when string.Equals(a, "Ask", StringComparison.OrdinalIgnoreCase) => AskAgent.AskTools,
+                var a when string.Equals(a, "Explore", StringComparison.OrdinalIgnoreCase) => ExploreAgent.DefaultReadTools,
+                _ => null,
+            };
+
+            return tools != null && ListContainsWhitelist(tools, toolName);
+        }
+
+        /// <summary>
+        /// 判断某个工具名集合是否包含指定工具（大小写不敏感）。
+        /// </summary>
+        /// <param name="tools">Agent 的基白名单。</param>
+        /// <param name="toolName">待查找的工具名。</param>
+        /// <returns>包含时返回 true。</returns>
+        private static bool ListContainsWhitelist(IEnumerable<string> tools, string toolName)
+            => tools.Any(t => string.Equals(t, toolName, StringComparison.OrdinalIgnoreCase));
+
         /// <summary>读类 MCP 工具名前缀/关键词（分配给 ExploreAgent）</summary>
         private static readonly string[] ReadMcpPatterns =
         {

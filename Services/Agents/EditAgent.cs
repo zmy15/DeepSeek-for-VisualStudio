@@ -50,11 +50,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         private bool? _lastTestsPassed;
         private string? _lastDirectTestResult;
 
+        // ── 步骤构建/测试许可的模型判定结果（键为 AgentStep.Index）──
+        // null 表示尚未判定或已置为失效；此时 ResolveBuildPermission 回退到
+        // IsBuildAllowedForStep 的关键词规则，保证任何情况下都能拿到确定的布尔值。
+        private Dictionary<int, bool>? _buildPermissionByStepIndex;
+
+        /// <summary>
+        /// 计划步骤数上限：主循环与 update_task_progress 的新增操作共用同一上限，
+        /// 防止模型无限追加步骤导致任务不收敛。
+        /// </summary>
+        private const int MaxPlanSteps = 50;
+
         // ── 本轮计划开始时刻（UTC）──
         // 用于判定"某步骤的目标文件是否在本轮被前序步骤修改过"：
         // 只有最后写入时间晚于该时刻的文件才算"本轮改的"，避免把上一轮残留的
         // plan.ChangedFiles 误判为"前序步骤已代劳"。
         private DateTime _planStartedUtc;
+
+        // ── 是否已注入过全量步骤清单（每个计划只注入一次）──
+        // 步骤提示只承载当前步骤，模型看不到后续步骤标题与 stepId；
+        // 首个执行步骤补一条独立 user 消息，之后不再重复，避免历史膨胀与前缀缓存失效。
+        private bool _planStepsOverviewInjected;
 
         // ── Agent 多步编辑 Workspace ──
         private Editing.StagedEditWorkspace? _stagedWorkspace;
@@ -92,8 +108,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// Edit Agent 统一步骤工具集。
         /// 所有步骤都使用同一工具循环，由模型根据步骤要求选择读取、编辑、终端、构建或 Git 工具。
         /// request_handoff 由系统统一决策，不暴露给步骤工具循环。
+        /// 可见性为 internal：白名单拦截提示需要反查「该工具在哪个 Agent 可用」，
+        /// 见 <see cref="BaseAgent.DescribeToolAvailability"/>。
         /// </summary>
-        private static readonly string[] StepTools = new[]
+        internal static readonly string[] StepTools = new[]
         {
             // 读取与探索工具
             "read_file",
@@ -128,6 +146,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             "memory",
             "VisualStudio_askQuestions",
         };
+
+        /// <summary>
+        /// 允许在「模型被拒后仍坚持调用」时一次性放行的验证工具。
+        /// <para>
+        /// 用途：阶段级白名单会按步骤条件移除 build_solution / run_tests，
+        /// 但模型有时坚持「不验证就没法继续」，反复重试直到撞满连续拒绝阈值。
+        /// 这份集合给它一个受控出口：第二次坚持时放行一次。
+        /// </para>
+        /// <para>
+        /// 仅在用户未明确要求跳过构建时启用（见 <see cref="UserPromptSaysSkipBuild"/>）。
+        /// </para>
+        /// </summary>
+        private static readonly string[] EditBuildEscapeTools = { "build_solution", "run_tests" };
 
         protected override AgentDefinition CreateDefinition(AgentType agentType)
         {
@@ -266,7 +297,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // ── 把 update_task_progress 工具桥接到本次计划 ──
             // 工具实例由 BuiltInToolService 长期持有，不在每次执行时重绑则可能写回旧计划。
-            InstallTaskProgressHandler(plan);
+            InstallTaskProgressHandler(context);
+
+            // 新计划开始：允许在首个执行步骤注入一次全量步骤清单
+            _planStepsOverviewInjected = false;
+
+            // ── 计划开始时由模型批量判定各步骤是否需要构建/测试验证 ──
+            // 一次请求覆盖全部步骤，避免逐步骤调用的累积延迟。
+            // 方法内部已含超时与异常回退：判定失败时结果等同关键词规则，不会中断任务。
+            _buildPermissionByStepIndex = await DecideBuildPermissionAsync(
+                plan, _agentCts?.Token ?? context.CancellationToken);
 
             // ── P0-6: 新计划开始，重置跨计划状态（防止前一个计划的累积上下文泄漏）──
             context.AccumulatedContext = null;
@@ -307,7 +347,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             try
             {
-                for (int i = 0; i < plan.Steps.Count; i++)
+                // 位置驱动无法承载运行时增删：i 与重编号后的 step.Index 会脱钩，
+                // 插入步骤后 i 会重复指向旧位置，删除步骤后尾部步骤永远执行不到。
+                // 改为按状态取下一个 Pending：新增步骤自然被后续轮次捡起，删除步骤自然消失。
+                // 计数器兜底防止模型无限追加步骤导致主循环不收敛。
+                int executedCount = 0;
+                while (executedCount++ < MaxPlanSteps)
                 {
                     if (_agentCts.IsCancellationRequested)
                     {
@@ -315,16 +360,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         break;
                     }
 
-                    var step = plan.Steps[i];
+                    // 只取 Pending：已完成/跳过/失败的步骤不再重试，交由 update_task_progress 显式回退
+                    var step = plan.Steps.FirstOrDefault(s => s.Status == AgentStepStatus.Pending);
+                    if (step == null)
+                        break;
 
-                    // ── 跳过已完成的步骤（防止计划被恢复后重复执行）──
-                    if (step.Status is AgentStepStatus.Completed or AgentStepStatus.Skipped)
-                    {
-                        AddLog("INFO", LocalizationService.Instance.Format("agent.log.editStepSkipped", step.Index, step.Title));
-                        continue;
-                    }
-
-                    plan.CurrentStepIndex = i + 1;
+                    plan.CurrentStepIndex = step.Index;
                     step.Status = AgentStepStatus.InProgress;
                     NotifyPlanUpdated();
 
@@ -338,7 +379,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         AddLog("INFO", string.Format(L["agent.log.editStepDone"], step.Index, step.ResultSummary ?? "OK"));
                         // 顶栏进度同步：模型可能已通过 update_task_progress 把后续步骤一并标完成，
                         // 若只依赖循环下一轮赋值，索引会停在旧值上。
-                        AdvanceCurrentStepIndexToLastFinished(plan, step.Index);
+                        AdvanceCurrentStepIndexToLastFinished(plan);
                     }
                     catch (OperationCanceledException)
                     {
@@ -533,15 +574,37 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // ── AI 工具循环：编辑必须通过真实工具调用完成 ──
             var messages = BuildContextAwareMessages(Definition.SystemPrompt, stepPrompt);
+
+            // ── 首次执行步骤时注入一次全量步骤清单（独立 user 消息）──
+            // 步骤提示只承载当前步骤，模型既看不到后续步骤标题，也拿不到 stepId：
+            // 无法判断「顺带完成了哪些后续步骤」，调用 update_task_progress 只能猜 index。
+            // 这里补一条独立 user 消息而非拼进步骤提示，是为了不破坏 IsHandoffStepPrompt
+            // 对「[当前任务目标] 」前缀的 StartsWith 判定。
+            if (!_planStepsOverviewInjected)
+            {
+                _planStepsOverviewInjected = true;
+                string stepsOverview = BuildPlanStepsOverview(plan);
+                if (!string.IsNullOrEmpty(stepsOverview))
+                {
+                    // 插在「当前步骤」消息之前：当前目标仍保持为最后一条 user
+                    int insertAt = messages.FindLastIndex(m => m.Role == "user");
+                    if (insertAt < 0) insertAt = messages.Count;
+                    messages.Insert(insertAt, new ChatApiMessage { Role = "user", Content = stepsOverview });
+                    // 工具历史插入点随之右移，否则 assistant/tool 记录会插到清单之前
+                    if (Context != null && Context.ToolHistoryInsertIndex > insertAt)
+                        Context.ToolHistoryInsertIndex += 1;
+                }
+            }
             var thinkingBuilder = new StringBuilder();
             var stepToolWhitelist = new List<string>(StepTools);
 
             // ── 保留步骤级验证许可 ──
             // 仅当用户明确要求跳过，或当前步骤未获验证许可时，临时从白名单移除
             // run_tests / build_solution。工具定义仍保持全集以稳定 Prefix Cache。
+            // 许可来自计划开始时的模型批量判定结果，缺失时回退关键词规则。
             bool skipVerificationByUser = UserPromptSaysSkipBuild(_lastUserMessage);
             if (skipVerificationByUser
-                || !IsBuildAllowedForStep(step, plan, out string? buildAllowedReason))
+                || !ResolveBuildPermission(step, plan, out string? buildAllowedReason))
             {
                 stepToolWhitelist.RemoveAll(t =>
                     string.Equals(t, "build_solution", StringComparison.OrdinalIgnoreCase) ||
@@ -578,6 +641,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     workspaceRoot,
                     ct,
                     toolWhitelist: stepToolWhitelist,
+                    // 一次性逃逸阀：模型被步骤级条件挡住构建/测试、却坚持要调时，第二次放行。
+                    // 用户明确要求跳过构建时传 null，避免逃逸阀绕过用户的显式意图。
+                    oneShotWhitelistEscape: skipVerificationByUser ? null : EditBuildEscapeTools,
                     onThinking: (thinking) =>
                     {
                         thinkingBuilder.Append(thinking);
@@ -683,19 +749,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             if (!hasToolEdits)
             {
 
+                // 被白名单拦截的调用不算「调用过」：它没有真的执行。
+                // 否则下一步会进入「构建失败 / 测试失败」的摘要分支，
+                // 把「没权限」渲染成「构建失败」。
                 bool hasBuildCall = stepMessages.Any(m =>
                     m.ToolCalls != null &&
                     m.ToolCalls.Any(tc => string.Equals(
                         tc.Function?.Name,
                         "build_solution",
-                        StringComparison.OrdinalIgnoreCase)));
+                        StringComparison.OrdinalIgnoreCase)
+                        && !IsBlockedToolCall(stepMessages, tc.Id)));
 
                 bool hasTestCall = stepMessages.Any(m =>
                     m.ToolCalls != null &&
                     m.ToolCalls.Any(tc => string.Equals(
                         tc.Function?.Name,
                         "run_tests",
-                        StringComparison.OrdinalIgnoreCase)));
+                        StringComparison.OrdinalIgnoreCase)
+                        && !IsBlockedToolCall(stepMessages, tc.Id)));
 
                 step.AiResponse = BuildToolStepContent(
                     result,
@@ -1083,6 +1154,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         #endregion
 
         /// <summary>
+        /// 按当前列表顺序重算所有步骤的 <see cref="AgentStep.Index"/>（1 基）。
+        /// <para>
+        /// 任何增删步骤之后必须调用：面板 DOM id、顶栏进度、构建许可字典都以 Index 为键，
+        /// 不重算就会互相漂移（新步骤与旧步骤撞 id、许可命中别人的步骤）。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">要重编号的计划。</param>
+        internal static void ReindexSteps(AgentTaskPlan plan)
+        {
+            if (plan == null) return;
+
+            for (int i = 0; i < plan.Steps.Count; i++)
+                plan.Steps[i].Index = i + 1;
+        }
+
+        /// <summary>
         /// 把 <see cref="AgentTaskPlan.CurrentStepIndex"/> 推进到最后一个已完成/跳过的连续步骤，
         /// 使任务面板顶栏进度（如 "6/10"）与真实状态保持同步。
         /// <para>
@@ -1091,17 +1178,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// </para>
         /// </summary>
         /// <param name="plan">要推进进度的计划。</param>
-        /// <param name="fromIndex">起点步骤序号（1 基）：从它的下一个步骤开始寻找连续完成项。</param>
-        private static void AdvanceCurrentStepIndexToLastFinished(AgentTaskPlan plan, int fromIndex)
+        internal static void AdvanceCurrentStepIndexToLastFinished(AgentTaskPlan plan)
         {
             if (plan == null || plan.Steps.Count == 0) return;
 
-            int advanced = Math.Max(fromIndex, 0);
-            for (int idx = fromIndex + 1; idx <= plan.Steps.Count; idx++)
+            // 纯位置遍历：不能拿 Index 当起始偏移，否则运行时增删导致 Index≠位置时会从
+            // 错误位置起算——这正是本方法此前的隐患（调用方传的是 step.Index）。
+            int advanced = 0;
+            foreach (var step in plan.Steps)
             {
-                var step = plan.Steps[idx - 1];
                 if (step.Status is AgentStepStatus.Completed or AgentStepStatus.Skipped)
-                    advanced = idx;
+                    advanced = step.Index;
                 else
                     break;
             }
@@ -1113,35 +1200,269 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 把任务面板进度同步请求应用到当前计划，并立即刷新 UI。
         /// <para>
         /// 由 update_task_progress 工具经 <c>BuiltInToolService.TaskProgressHandler</c> 回调。
-        /// 允许更新任意步骤（含后续步骤）：这是模型主动、可审计的声明，
-        /// 取代了此前无客观校验的正则推断。
+        /// 既支持状态/文本更新，也支持新增与删除步骤：结构变更后必须重编号并重建面板，
+        /// 否则 DOM id、构建许可字典与顶栏进度会各自指向不同步骤。
         /// </para>
         /// </summary>
-        /// <param name="update">工具解析出的更新项集合。</param>
-        private void ApplyTaskProgressUpdate(TaskProgressUpdate update)
+        /// <param name="update">工具解析出的更新项与结构操作集合。</param>
+        /// <param name="context">当前执行上下文（回退步骤时需要删对应的会话摘要文件）。</param>
+        /// <returns>null 表示已应用；非 null 为拒绝原因，由工具原样回给模型。</returns>
+        private async Task<string?> ApplyTaskProgressUpdate(TaskProgressUpdate update, AgentContext context)
         {
             var plan = CurrentPlan;
-            if (plan == null || update?.Items == null || update.Items.Count == 0) return;
+            if (plan == null || update == null) return null;
+            if (update.Items.Count == 0 && update.Ops.Count == 0) return null;
 
+            // ── 1. 全量预校验：通过后才动计划，避免「删了一半、改了一半」的半应用状态 ──
+            string? rejection = ValidateTaskProgressUpdate(plan, update);
+            if (rejection != null) return rejection;
+
+            bool structureChanged = false;
+            bool titleChanged = false;
             bool changed = false;
+
+            // ── 2. 结构操作先执行：按数组顺序，插入位置按锚点解析 ──
+            foreach (var op in update.Ops)
+            {
+                if (op.Kind == TaskStepOpKind.Remove)
+                {
+                    var target = plan.Steps.FirstOrDefault(s => s.StepId == op.StepId);
+                    if (target == null) continue;   // 预校验已覆盖，这里只是防御
+                    plan.Steps.Remove(target);
+                    structureChanged = true;
+                    continue;
+                }
+
+                int insertAt = plan.Steps.Count;
+                if (!string.IsNullOrEmpty(op.AfterStepId))
+                {
+                    int anchor = plan.Steps.FindIndex(s => s.StepId == op.AfterStepId);
+                    if (anchor >= 0) insertAt = anchor + 1;
+                }
+
+                plan.Steps.Insert(insertAt, new AgentStep
+                {
+                    Title = op.Title ?? string.Empty,
+                    Description = op.Description ?? string.Empty,
+                    Status = op.Status,
+                });
+                structureChanged = true;
+            }
+
+            if (structureChanged)
+            {
+                ReindexSteps(plan);
+                // 自增修订号而非置布尔标志：UI 只需与自己的「上次渲染修订号」比对即可判断是否重建，
+                // 不存在「读后清零」把后续结构变更覆盖掉的窗口
+                plan.StructureRevision++;
+            }
+
+            // ── 3. 状态与文本更新：stepId 优先于 index（增删后 index 已漂移）──
+            var revertedSteps = new List<(AgentStep Step, bool HasSummary)>();
             foreach (var item in update.Items)
             {
-                var step = plan.Steps.FirstOrDefault(s => s.Index == item.Index);
+                var step = ResolveStepForUpdate(plan, item);
                 if (step == null) continue;   // 越界序号静默忽略：模型可能误写计划外的编号
+
+                // 完成态回退为未完成：稍后必须清理该步的完成残留（摘要文件、结果文本）
+                if (step.Status is AgentStepStatus.Completed or AgentStepStatus.Skipped or AgentStepStatus.Failed
+                    && item.Status is AgentStepStatus.Pending or AgentStepStatus.InProgress)
+                {
+                    revertedSteps.Add((step, !string.IsNullOrWhiteSpace(item.Summary)));
+                }
 
                 step.Status = item.Status;
                 if (!string.IsNullOrWhiteSpace(item.Summary))
                     step.ResultSummary = item.Summary;
                 if (!string.IsNullOrWhiteSpace(item.Title))
+                {
+                    // 仅在实际发生变化时记录：模型常在每轮重复上报同一标题，
+                    // 无条件重算会让批量判定在长计划中被反复触发。
+                    if (!string.Equals(step.Title, item.Title, StringComparison.Ordinal))
+                        titleChanged = true;
                     step.Title = item.Title;
+                }
                 changed = true;
             }
 
-            if (!changed) return;
+            if (!changed && !structureChanged) return null;
+
+            // ── 4. 回退清理：完成态残留会让最终聚合摘要把已撤销的步骤仍算作完成 ──
+            foreach (var (step, hasSummary) in revertedSteps)
+            {
+                if (!hasSummary) step.ResultSummary = null;
+                step.AiResponse = null;   // 旧响应会被后续步骤当作既有成果复用
+                await DeleteStepSummaryMemoryAsync(step, context);
+            }
+
+            // 回退同样让「已构建成功」的结论失效：后续 ResolveHandoff 依据这些状态
+            // 判断是否还要移交 Build，残留旧值会跳过必要的重新验证。
+            if (revertedSteps.Count > 0)
+            {
+                _lastBuildSucceeded = null;
+                _lastDirectBuildResult = null;
+                _didAttemptBuild = false;
+                _didAttemptTests = false;
+                _lastTestsPassed = null;
+                _lastDirectTestResult = null;
+            }
+
+            // 结构或标题变更都会让批量判定失效：旧结论是按旧步骤集/旧标题得出的。
+            // 立即重算而非置空，是因为后续步骤的许可也依赖它，惰性重算会逐个查一次反而更贵。
+            if (structureChanged || titleChanged)
+            {
+                _buildPermissionByStepIndex = await DecideBuildPermissionAsync(
+                    plan, _agentCts?.Token ?? CancellationToken.None);
+            }
+
+            // 结构变更让完成度失真（补一步即应重新变为未完成），这里同步重算。
+            plan.IsCompleted = plan.Steps.Count > 0 && plan.Steps.All(s =>
+                s.Status is AgentStepStatus.Completed or AgentStepStatus.Skipped);
 
             // 顶栏进度必须随之推进，否则面板会显示「已完成 N 步」但进度仍停在旧值
-            AdvanceCurrentStepIndexToLastFinished(plan, 0);
+            AdvanceCurrentStepIndexToLastFinished(plan);
+
+            // 回填最新清单：模型默认看不到后续步骤标题，只有拿到这张表才能精确引用 stepId
+            update.StepsTable = BuildStepsTable(plan);
+
             NotifyPlanUpdated();
+            return null;
+        }
+
+        /// <summary>
+        /// 校验一次进度同步请求能否完整应用。
+        /// <para>
+        /// 全部校验前置的原因：结构操作与状态更新混在同一次调用里，若边应用边发现非法项，
+        /// 计划会停在「删了一半、改了一半」的状态，面板与模型认知都会错位。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">当前计划。</param>
+        /// <param name="update">待应用的请求。</param>
+        /// <returns>null 表示可应用；非空为拒绝原因。</returns>
+        private string? ValidateTaskProgressUpdate(AgentTaskPlan plan, TaskProgressUpdate update)
+        {
+            // ── 结构操作：目标存在、不能在执行中删除、标题必填、步数上限 ──
+            var removing = new HashSet<string>(StringComparer.Ordinal);
+            int projectedCount = plan.Steps.Count;
+            int projectedInProgress = plan.Steps.Count(s => s.Status == AgentStepStatus.InProgress);
+
+            foreach (var op in update.Ops)
+            {
+                if (op.Kind == TaskStepOpKind.Remove)
+                {
+                    var target = plan.Steps.FirstOrDefault(s => s.StepId == op.StepId);
+                    if (target == null)
+                        return LocalizationService.Instance.Format(
+                            "tool.updateTaskProgress.opRejected.notFound", op.StepId ?? string.Empty);
+                    if (target.Status == AgentStepStatus.InProgress)
+                        return LocalizationService.Instance["tool.updateTaskProgress.opRejected.inProgress"];
+
+                    // 同一目标重复删除按一次计数，避免影子计数把上限算错
+                    if (removing.Add(op.StepId!))
+                    {
+                        projectedCount--;
+                        if (target.Status == AgentStepStatus.InProgress) projectedInProgress--;
+                    }
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(op.Title))
+                    return LocalizationService.Instance["tool.updateTaskProgress.opRejected.missingTitle"];
+
+                projectedCount++;
+                if (op.Status == AgentStepStatus.InProgress) projectedInProgress++;
+            }
+
+            if (projectedCount > MaxPlanSteps)
+                return LocalizationService.Instance.Format(
+                    "tool.updateTaskProgress.opRejected.stepLimit", MaxPlanSteps);
+
+            // ── 状态更新：InProgress 全局唯一（否则面板与主循环都无法判定当前步）──
+            int requestedInProgress = 0;
+            foreach (var item in update.Items)
+            {
+                var step = ResolveStepForUpdate(plan, item);
+
+                // 目标不存在必须拒绝而不是静默忽略：应用层遇到 null 会 continue，
+                // 整批可能一个都没改却仍按「已同步 N 项」返回，模型会误以为更新成功、
+                // 不再修正自己的 stepId，面板与实际状态从此长期分叉。
+                // index 越界同样走这里：ResolveStepForUpdate 对两者都返回 null。
+                if (step == null)
+                    return LocalizationService.Instance.Format(
+                        "tool.updateTaskProgress.opRejected.notFound",
+                        string.IsNullOrEmpty(item.StepId) ? item.Index.ToString() : item.StepId);
+
+                if (item.Status != AgentStepStatus.InProgress) continue;
+
+                requestedInProgress++;
+                if (step.Status == AgentStepStatus.InProgress) projectedInProgress--;
+            }
+
+            if (requestedInProgress > 1 || projectedInProgress + requestedInProgress > 1)
+                return LocalizationService.Instance["tool.updateTaskProgress.opRejected.multipleInProgress"];
+
+            return null;
+        }
+
+        /// <summary>
+        /// 按 stepId 优先、index 兜底解析要更新的步骤。
+        /// </summary>
+        /// <param name="plan">当前计划。</param>
+        /// <param name="item">更新项。</param>
+        /// <returns>命中的步骤；两者都未命中时返回 null。</returns>
+        private static AgentStep? ResolveStepForUpdate(AgentTaskPlan plan, TaskProgressItem item)
+        {
+            if (!string.IsNullOrEmpty(item.StepId))
+                return plan.Steps.FirstOrDefault(s => s.StepId == item.StepId);
+
+            return item.Index > 0
+                ? plan.Steps.FirstOrDefault(s => s.Index == item.Index)
+                : null;
+        }
+
+        /// <summary>
+        /// 删除某步骤的会话摘要记忆文件（step-NN-summary.md）。
+        /// 步骤回退为未完成时必须删除：否则 plan-final-summary.md 仍会把它算作已完成。
+        /// </summary>
+        /// <param name="step">被回退的步骤。</param>
+        /// <param name="context">当前上下文，提供解决方案路径。</param>
+        private async Task DeleteStepSummaryMemoryAsync(AgentStep step, AgentContext context)
+        {
+            if (MemoryService == null || context == null) return;
+
+            string fileName = $"step-{step.Index:D2}-summary.md";
+            try
+            {
+                await MemoryService.DeleteAsync(
+                    MemoryScope.Session, fileName,
+                    BuiltInTools?.CurrentSessionId, context.SolutionPath);
+            }
+            catch (FileNotFoundException)
+            {
+                // 摘要尚未写入（步骤没执行完就被撤销），无需清理
+            }
+            catch (Exception ex)
+            {
+                AddLog("WARN", $"[Memory] 删除步骤摘要失败: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 生成 stepId / index / status / title 清单表，随工具返回体回给模型。
+        /// 模型默认看不到后续步骤标题（步骤提示只注入当前步），没有这张表它只能用 index 猜，
+        /// 而增删后 index 已漂移，猜错就会被应用层拒绝。
+        /// </summary>
+        /// <param name="plan">当前计划。</param>
+        /// <returns>每行一个步骤的纯文本清单；空计划返回空字符串。</returns>
+        private static string BuildStepsTable(AgentTaskPlan plan)
+        {
+            if (plan == null || plan.Steps.Count == 0) return string.Empty;
+
+            var sb = new StringBuilder();
+            foreach (var step in plan.Steps)
+                sb.AppendLine($"{step.StepId} | {step.Index} | {step.Status} | {step.Title}");
+
+            return sb.ToString().TrimEnd();
         }
 
         /// <summary>
@@ -1149,16 +1470,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 在每次计划执行开始时调用：工具实例由 BuiltInToolService 持有，
         /// 不重绑则切换计划后仍会写回旧计划。
         /// </summary>
-        /// <param name="plan">本次要执行的计划。</param>
-        private void InstallTaskProgressHandler(AgentTaskPlan plan)
+        /// <param name="context">本次执行上下文；回退步骤时用于定位会话摘要文件。</param>
+        private void InstallTaskProgressHandler(AgentContext context)
         {
             if (BuiltInTools == null) return;
 
-            BuiltInTools.TaskProgressHandler = update =>
-            {
-                ApplyTaskProgressUpdate(update);
-                return Task.CompletedTask;
-            };
+            // 直接返回应用结果：非 null 即拒绝原因，由工具原样回给模型
+            BuiltInTools.TaskProgressHandler = update => ApplyTaskProgressUpdate(update, context);
         }
 
         /// <summary>
@@ -1581,6 +1899,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     if (!string.IsNullOrEmpty(toolCall.Id))
                         toolResults.TryGetValue(toolCall.Id, out toolResult);
 
+                    // 白名单拦截属于「硬拒绝」，并不代表真的执行过构建/测试。
+                    // 若把它计入 _didAttemptBuild / _didAttemptTests，后续会把「没权限」
+                    // 误判成「构建失败」，进而触发移交给 Build Agent 的逻辑。
+                    if (ToolExecutionOutcome.Classify(toolResult) == ToolResultKind.Blocked)
+                    {
+                        Logger.Info($"[EditAgent] {toolName} 被白名单拦截，不计入验证尝试");
+                        continue;
+                    }
+
                     if (isBuild)
                     {
                         _didAttemptBuild = true;
@@ -1641,6 +1968,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 or "create_directory";
         }
 
+        /// <summary>
+        /// 判断某次工具调用的结果是否被白名单硬拒绝（<c>[BLOCKED] </c> 前缀）。
+        /// <para>
+        /// 用于把「没权限」与「执行后失败」区分开：被拦截的调用没有真的执行，
+        /// 不应计入验证尝试，也不应渲染成「构建失败 / 测试失败」。
+        /// </para>
+        /// </summary>
+        /// <param name="messages">本步骤工具循环的消息列表。</param>
+        /// <param name="toolCallId">要检查的工具调用 ID。</param>
+        /// <returns>能找到对应结果且被硬拒绝时返回 true；找不到结果时返回 false（维持原判定）。</returns>
+        private static bool IsBlockedToolCall(List<ChatApiMessage> messages, string? toolCallId)
+        {
+            if (messages == null || string.IsNullOrEmpty(toolCallId))
+                return false;
+
+            var result = messages
+                .LastOrDefault(m => m.Role == "tool"
+                    && string.Equals(m.ToolCallId, toolCallId, StringComparison.Ordinal))
+                ?.Content;
+
+            return ToolExecutionOutcome.Classify(result) == ToolResultKind.Blocked;
+        }
+
         #endregion
 
         #region Step Classification & Prompt
@@ -1698,6 +2048,187 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         }
 
         /// <summary>
+        /// 由模型批量判定各步骤是否需要构建/测试验证。
+        /// <para>
+        /// 在计划开始时调用一次：把全部步骤标题一次性发给模型，避免逐步骤调用造成的累积延迟。
+        /// 复用当前激活模型但关闭思考模式——这是轻量分类任务，不需要推理过程。
+        /// </para>
+        /// <para>
+        /// 判定结果先由关键词规则铺底，再用模型结论覆盖；模型调用失败、超时或漏判时
+        /// 保留兜底值，确保调用方任何情况下都能拿到确定的布尔值。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">待判定的计划。</param>
+        /// <param name="ct">取消令牌；被取消时抛出 <see cref="OperationCanceledException"/>。</param>
+        /// <returns>以 <see cref="AgentStep.Index"/> 为键的判定结果，覆盖计划内全部步骤。</returns>
+        private async Task<Dictionary<int, bool>> DecideBuildPermissionAsync(
+            AgentTaskPlan plan, CancellationToken ct)
+        {
+            var result = new Dictionary<int, bool>();
+            if (plan == null || plan.Steps.Count == 0)
+                return result;
+
+            // 先用关键词规则铺好底稿：模型不可用、超时或漏判某步时直接复用这份结果，
+            // 使降级路径与改造前行为完全一致。
+            foreach (var s in plan.Steps)
+                result[s.Index] = IsBuildAllowedForStep(s, plan, out _);
+
+            // 已取消时直接返回兜底结果：发起请求只会白等到超时，
+            // 且取消语义由主流程的步骤循环统一处理（标记 IsCancelled 并退出）。
+            if (ct.IsCancellationRequested)
+                return result;
+
+            try
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine("判断下列每个步骤标题在完成后是否需要执行构建或测试验证。");
+                sb.AppendLine("判据：标题明确要求构建/编译/测试/验证，或该步骤作为收尾需要确认改动是否可用时返回 true；");
+                sb.AppendLine("纯编辑、纯读取、纯输出类步骤返回 false。");
+                sb.AppendLine();
+                sb.AppendLine($"计划标题：{plan.Title}");
+                sb.AppendLine("步骤列表：");
+                foreach (var s in plan.Steps)
+                    sb.AppendLine($"{s.Index}: {s.Title}");
+                sb.AppendLine();
+                sb.AppendLine("只输出 JSON 对象，键为步骤序号，值为 true/false，不要附加任何解释。例如：");
+                sb.AppendLine("{\"1\":false,\"2\":true}");
+
+                var judgeMessages = new List<ChatApiMessage>
+                {
+                    new ChatApiMessage { Role = "user", Content = sb.ToString() }
+                };
+
+                // 独立超时：判定属于辅助决策，不能让它长时间占用任务主流程。
+                using var judgeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                judgeCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+                string reply = await CallAiWithMessagesAsync(
+                    judgeMessages,
+                    judgeCts.Token,
+                    maxTokens: 512,
+                    temperature: 0,
+                    thinkingEnabled: false,
+                    includeTools: false);
+
+                foreach (var (index, allowed) in ParseBuildPermissionJson(reply))
+                {
+                    // 只接受计划内真实存在的步骤序号，模型臆造的编号直接丢弃
+                    if (result.ContainsKey(index))
+                        result[index] = allowed;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 用户取消了整个任务：让取消信号继续向上传播，由主循环处理
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 判定失败不能中断任务：保留关键词规则结果继续执行。
+                Logger.Warn($"[EditAgent] 模型构建许可判定失败，回退关键词规则: {ex.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 解析模型返回的构建许可 JSON。
+        /// <para>
+        /// 容错要点：模型常违反「只输出 JSON」的要求，在结果外包裹 ```json 代码块
+        /// 或附加解释文字，因此先剥离围栏、再截取最外层花括号区间。
+        /// 解析失败返回空列表，由调用方保留关键词规则的兜底结果。
+        /// </para>
+        /// </summary>
+        /// <param name="reply">模型原始回复。</param>
+        /// <returns>成功解析出的 (步骤序号, 是否需要验证) 列表；无法解析时为空列表。</returns>
+        private static List<(int Index, bool Allowed)> ParseBuildPermissionJson(string? reply)
+        {
+            var parsed = new List<(int Index, bool Allowed)>();
+            if (string.IsNullOrWhiteSpace(reply))
+                return parsed;
+
+            string text = reply.Trim();
+
+            // 剥离 ```json ... ``` 围栏：保留围栏内的正文
+            if (text.StartsWith("```", StringComparison.Ordinal))
+            {
+                int firstNewline = text.IndexOf('\n');
+                if (firstNewline >= 0)
+                    text = text.Substring(firstNewline + 1);
+                text = text.TrimEnd('`', ' ', '\r', '\n');
+            }
+
+            // 只截取最外层花括号之间的内容，容忍 JSON 前后的解释性文字
+            int start = text.IndexOf('{');
+            int end = text.LastIndexOf('}');
+            if (start < 0 || end <= start)
+                return parsed;
+
+            System.Text.Json.JsonDocument doc;
+            try
+            {
+                doc = System.Text.Json.JsonDocument.Parse(text.Substring(start, end - start + 1));
+            }
+            catch
+            {
+                // 解析失败即视为「模型未给出可用结果」，交给兜底逻辑处理
+                return parsed;
+            }
+
+            using (doc)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (!int.TryParse(prop.Name, out int index))
+                        continue;
+
+                    bool allowed = prop.Value.ValueKind switch
+                    {
+                        System.Text.Json.JsonValueKind.True => true,
+                        System.Text.Json.JsonValueKind.False => false,
+                        // 少数模型会把布尔值写成字符串，这里一并兼容
+                        System.Text.Json.JsonValueKind.String =>
+                            bool.TryParse(prop.Value.GetString(), out bool b) && b,
+                        _ => false,
+                    };
+                    parsed.Add((index, allowed));
+                }
+            }
+
+            return parsed;
+        }
+
+        /// <summary>
+        /// 取指定步骤的构建/测试许可。
+        /// <para>
+        /// 优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
+        /// 或计划未经 <see cref="ExecutePlanAsync"/> 而直接调用步骤执行）时回退到关键词规则。
+        /// </para>
+        /// </summary>
+        /// <param name="step">当前步骤。</param>
+        /// <param name="plan">所属计划。</param>
+        /// <param name="reason">允许原因；不允许或回退失败时为 null。</param>
+        /// <returns>允许调用 build_solution / run_tests 时返回 true。</returns>
+        private bool ResolveBuildPermission(AgentStep step, AgentTaskPlan plan, out string? reason)
+        {
+            reason = null;
+            if (step == null || plan == null)
+                return false;
+
+            if (_buildPermissionByStepIndex != null
+                && _buildPermissionByStepIndex.TryGetValue(step.Index, out bool allowed))
+            {
+                if (!allowed)
+                    return false;
+
+                reason = LocalizationService.Instance["agent.step.buildAllowedReasonModel"];
+                return true;
+            }
+
+            return IsBuildAllowedForStep(step, plan, out reason);
+        }
+
+        /// <summary>
         /// 判断步骤标题是否表达验证意图。
         /// 中文按子串匹配；英文按词边界匹配。
         /// </summary>
@@ -1724,6 +2255,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 构建全量步骤清单文本（序号 + 标题 + stepId），作为独立 user 消息注入。
+        /// <para>
+        /// 模型在步骤提示里只能看到当前步，拿不到后续步骤标题与 stepId，
+        /// 这份清单让它能判断「顺带完成了哪些后续步骤」并用 stepId 精确定位。
+        /// 单步计划没有「后续步骤」概念，返回空字符串以免无谓占用上下文。
+        /// </para>
+        /// </summary>
+        /// <param name="plan">当前计划。</param>
+        /// <returns>清单文本；计划为空或只有一步时返回空字符串。</returns>
+        private static string BuildPlanStepsOverview(AgentTaskPlan plan)
+        {
+            if (plan == null || plan.Steps.Count <= 1) return string.Empty;
+
+            var sb = new StringBuilder();
+            sb.AppendLine(string.Format(
+                LocalizationService.Instance["agent.step.planStepsOverview"], plan.Steps.Count));
+            foreach (var step in plan.Steps)
+            {
+                sb.AppendLine(string.Format(
+                    LocalizationService.Instance["agent.step.planStepsOverviewItem"],
+                    step.Index, step.Title, step.StepId));
+            }
+
+            return sb.ToString().TrimEnd();
         }
 
         private string BuildStepPrompt(AgentStep step, AgentTaskPlan plan,
@@ -1758,6 +2316,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             sb.AppendLine();
 
             // 第3层：plan.md 中当前步骤对应的章节详情
+            bool sectionInjected = false;
             string? planFilePath = context.PlanFilePath ?? plan.PlanFilePath;
             if (!string.IsNullOrEmpty(planFilePath) && File.Exists(planFilePath))
             {
@@ -1773,6 +2332,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                                 LocalizationService.Instance["agent.step.planMdDetail"], step.Index));
                             sb.AppendLine(stepSection);
                             sb.AppendLine();
+                            sectionInjected = true;
                         }
                     }
                 }
@@ -1782,18 +2342,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 }
             }
 
+            // 运行时新增的步骤没有 plan.md 章节，Description 是其唯一细节来源：
+            // 不注入的话模型只看得到一行标题，等于让它自己编实现细节。
+            if (!sectionInjected && !string.IsNullOrWhiteSpace(step.Description))
+            {
+                sb.AppendLine(LocalizationService.Instance["agent.step.descriptionDetail"]);
+                sb.AppendLine(step.Description);
+                sb.AppendLine();
+            }
+
             // 第4层：复用对话历史的约束（每步恒定，置于尾部不影响前缀缓存）
             // 代码记忆功能移除后，跨步骤的文件内容只能靠对话历史中的 read_file 结果承接，
             // 显式提示模型优先复用，避免它重新读取未变化的文件。
             sb.AppendLine(LocalizationService.Instance["agent.step.reuseHistoryHint"]);
             sb.AppendLine();
 
-            // 第5层：把是否验证交给模型根据上下文和实际变更自行判断。
+            // 第5层：是否验证由计划开始时模型批量判定的许可 + 用户跳过意图共同决定。
             if (UserPromptSaysSkipBuild(_lastUserMessage))
             {
                 sb.AppendLine(LocalizationService.Instance["agent.step.buildSkippedByUserHint"]);
             }
-            else if (IsBuildAllowedForStep(step, plan, out string? buildReason))
+            else if (ResolveBuildPermission(step, plan, out string? buildReason))
             {
                 sb.AppendLine(string.Format(
                     LocalizationService.Instance["agent.step.buildAllowedHint"],
@@ -1825,13 +2394,30 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             };
 
             int startIdx = -1;
-            foreach (var pattern in patterns)
+
+            // ── 1. 标题优先：运行时增删步骤会让 Index 重排，而 plan.md 里的编号仍是旧顺序，
+            //    按编号匹配会读到别人的章节；标题比编号稳定，命中就直接用。
+            if (!string.IsNullOrWhiteSpace(step.Title))
             {
-                int idx = planMd.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
-                if (idx >= 0)
+                var titleHeading = System.Text.RegularExpressions.Regex.Match(
+                    planMd,
+                    @"^#{2,4}\s.*" + System.Text.RegularExpressions.Regex.Escape(step.Title.Trim()),
+                    System.Text.RegularExpressions.RegexOptions.Multiline);
+                if (titleHeading.Success)
+                    startIdx = titleHeading.Index;
+            }
+
+            // ── 2. 退回按编号匹配 ──
+            if (startIdx < 0)
+            {
+                foreach (var pattern in patterns)
                 {
-                    startIdx = idx;
-                    break;
+                    int idx = planMd.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0)
+                    {
+                        startIdx = idx;
+                        break;
+                    }
                 }
             }
 
@@ -2032,7 +2618,63 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         private void NotifyPlanUpdated()
         {
-            try { PlanUpdated?.Invoke(CurrentPlan!); } catch { }
+            try
+            {
+                var plan = CurrentPlan;
+                if (plan == null) return;
+
+                // 传快照而非活对象：订阅方（UI）是 fire-and-forget 地切到主线程后才读取步骤，
+                // 那一刻后台线程可能仍在增删步骤，共享同一个 List<AgentStep> 会并发读写抛异常，
+                // 而 UI 侧的 catch 只记一条警告，最终表现为任务面板静默停更。
+                PlanUpdated?.Invoke(CreatePlanSnapshot(plan));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 创建当前计划的渲染快照，供订阅方跨线程安全读取。
+        /// </summary>
+        /// <param name="plan">要复制的计划（后台线程正在修改的活对象）。</param>
+        /// <returns>字段已复制、与后续后台写入互不影响的新计划对象。</returns>
+        private static AgentTaskPlan CreatePlanSnapshot(AgentTaskPlan plan)
+        {
+            return new AgentTaskPlan
+            {
+                PlanId = plan.PlanId,
+                // 修订号必须原样带出，否则 UI 无法判断结构是否已变化
+                StructureRevision = plan.StructureRevision,
+                Intent = plan.Intent,
+                Title = plan.Title,
+                TaskDescription = plan.TaskDescription,
+                CurrentStepIndex = plan.CurrentStepIndex,
+                IsCompleted = plan.IsCompleted,
+                FinalBuildSucceeded = plan.FinalBuildSucceeded,
+                IsCancelled = plan.IsCancelled,
+                PlanFilePath = plan.PlanFilePath,
+                Source = plan.Source,
+                // 步骤与文件变更逐项新建：UI 会遍历这两个列表，共享元素引用等于跨线程读可变状态
+                Steps = plan.Steps.Select(s => new AgentStep
+                {
+                    StepId = s.StepId,
+                    Index = s.Index,
+                    Title = s.Title,
+                    Description = s.Description,
+                    Status = s.Status,
+                    ResultSummary = s.ResultSummary,
+                    RequiresApproval = s.RequiresApproval,
+                    PendingCommand = s.PendingCommand,
+                    AiResponse = s.AiResponse,
+                }).ToList(),
+                ChangedFiles = plan.ChangedFiles.Select(f => new FileChangeSummary
+                {
+                    FilePath = f.FilePath,
+                    LinesAdded = f.LinesAdded,
+                    LinesRemoved = f.LinesRemoved,
+                    BriefDescription = f.BriefDescription,
+                    NewContent = f.NewContent,
+                    OriginalContent = f.OriginalContent,
+                }).ToList(),
+            };
         }
 
         /// <summary>
