@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Threading;
 using System.Windows.Input;
 using DeepSeek_v4_for_VisualStudio.View;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.View;
 
@@ -36,6 +37,19 @@ public class WebViewReloadRecoveryTests
                     binding => binding.Command == ApplicationCommands.Paste,
                     "宿主级 Paste 命令会把 WebView2 textarea 的原生文本粘贴吞掉");
         });
+    }
+
+    [Fact]
+    public void ChatWebView_ShouldUseCommonInterfaceForRendererFallback()
+    {
+        var field = typeof(DeepSeekChatControl).GetField(
+            "ChatWebView",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        field.Should().NotBeNull();
+        field!.FieldType.Should().Be(
+            typeof(IWebView2),
+            "辅助功能禁截屏环境需要同时承载 Composition 与窗口式 WebView2");
     }
 
     /// <summary>

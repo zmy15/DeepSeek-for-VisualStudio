@@ -558,7 +558,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// 参与 VS Shell 的正常 z-order，其他面板可正确覆盖聊天窗口。
         /// </para>
         /// </summary>
-        internal Microsoft.Web.WebView2.Wpf.WebView2CompositionControl ChatWebView = null!;
+        internal IWebView2 ChatWebView = null!;
+        /// <summary>
+        /// 窗口禁截屏环境兼容模式。该模式下改用 HWND 托管的窗口式 WebView2，
+        /// 避免 CompositionControl 依赖 Windows Graphics Capture 而得到全黑画面。
+        /// 代价是恢复 Win32 空域限制：其他 VS 浮动面板可能无法覆盖聊天内容。
+        /// </summary>
+        private bool _useWindowedWebView;
+        /// <summary>是否已经尝试过窗口式回退；每个控件生命周期最多一次，避免反复重建。</summary>
+        private bool _windowedFallbackAttempted;
+
+        private FrameworkElement ChatWebViewElement =>
+            (FrameworkElement)ChatWebView;
         /// <summary>抑制 CoreWebView2InitializationCompleted 中的 UpdateBrowser（由 LoadAndShowAsync 显式接管）</summary>
         private bool _suppressWebViewUpdate;
         private int _lastRenderedMessagesLength;
@@ -914,7 +925,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 2. 创建 WebView2 控件并放入占位符 ──
                 // 视觉托管（Composition）：无子 HWND，浏览器画面合成进 WPF 视觉树并参与
                 // 正常 z-order，消除聊天内容覆盖其他 VS 面板的问题 (issue #31)。
-                ChatWebView = new Microsoft.Web.WebView2.Wpf.WebView2CompositionControl();
+                // 窗口禁截屏环境下退回 HWND 托管：Composition 依赖 Windows Graphics
+                // Capture，加密/DLP 策略会把它裁剪成全黑；窗口式控件不经过该链路。
+                ChatWebView = _useWindowedWebView
+                    ? (IWebView2)new WebView2()
+                    : new WebView2CompositionControl();
 
                 // ── 清除「实例已失效」标记：新控件拥有全新的浏览器实例 ──
                 // 该标记由 ChatWebView_Unloaded 置位（卸载后旧实例导航无效）。
@@ -930,8 +945,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // (MediaContext.RenderMessageHandler) 中抛出，不在任何 try/catch 范围内，
                 // 表现为「未经处理的异常」崩溃，托管代码无法捕获（上游 issue #5485）。
                 // 除 XAML 中宿主的 MinWidth/MinHeight 外，这里在控件自身再兜一层下限。
-                ChatWebView.MinWidth = 1;
-                ChatWebView.MinHeight = 1;
+                ChatWebViewElement.MinWidth = 1;
+                ChatWebViewElement.MinHeight = 1;
 
                 ChatWebViewHost.Content = ChatWebView;
 
@@ -939,19 +954,19 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 ChatWebView.CoreWebView2InitializationCompleted += ChatWebView_CoreWebView2InitializationCompleted;
 
                 // ── 4. 拦截 WebView2 的 F5，避免聊天页面刷新和状态重置 ──
-                ChatWebView.PreviewKeyDown += ChatWebView_PreviewKeyDown;
-                ChatWebView.KeyDown += ChatWebView_PreviewKeyDown;
+                ChatWebViewElement.PreviewKeyDown += ChatWebView_PreviewKeyDown;
+                ChatWebViewElement.KeyDown += ChatWebView_PreviewKeyDown;
 
                 // ── 5. 订阅控件自身的视觉树生命周期 ──
                 // 控件被卸出视觉树时 WebView2 会释放底层 CoreWebView2（HRESULT 0x8007139F），
                 // 这里是定位「谁卸载了控件」的关键日志点。
                 // 订阅放在此处而非构造函数：ChatWebView 每次重建都会新建实例，旧实例由
                 // DetachChatWebViewEvents 解绑，避免同一实例重复订阅。
-                ChatWebView.Loaded += ChatWebView_Loaded;
-                ChatWebView.Unloaded += ChatWebView_Unloaded;
-                ChatWebView.IsVisibleChanged += ChatWebView_IsVisibleChanged;
+                ChatWebViewElement.Loaded += ChatWebView_Loaded;
+                ChatWebViewElement.Unloaded += ChatWebView_Unloaded;
+                ChatWebViewElement.IsVisibleChanged += ChatWebView_IsVisibleChanged;
 
-                Logger.Info("[ChatWebView] WebView2CompositionControl (visual hosting) created and placed in ChatWebViewHost");
+                Logger.Info($"[ChatWebView] {(_useWindowedWebView ? "WebView2 (windowed fallback)" : "WebView2CompositionControl (visual hosting)")} created and placed in ChatWebViewHost");
                 Logger.Info($"[WebViewLifecycle] webview.created | view={ChatWebView.GetHashCode()} | Host.Content={ChatWebViewHost.Content?.GetHashCode()}");
             }
             catch (Exception ex)

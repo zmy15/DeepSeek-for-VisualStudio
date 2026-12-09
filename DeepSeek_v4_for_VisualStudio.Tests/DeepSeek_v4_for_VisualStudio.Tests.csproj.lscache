@@ -242,6 +242,7 @@ Unit/
   LineEndingHelperTests.cs
   MentionTokenizerTests.cs
   StringExtensionsTests.cs
+  WindowCaptureProtectionDetectorTests.cs
  View/
   AttachedFilePathComparisonTests.cs
   ClipboardPasteTextTests.cs
