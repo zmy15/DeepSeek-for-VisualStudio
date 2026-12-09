@@ -2270,9 +2270,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     string pid = plan.PlanId;
 
-                    // ── 有来源的计划面板（PlanAgent 或 EditAgent 自动拆分）──
-                    // 单步 Edit 的 Source=None，不创建面板。
-                    if (plan.Source != PlanSource.None)
+                    // ── 任务面板渲染入口 ──
+                    // 有来源的计划（PlanAgent 产出、或 handoff 携带多步的轻量 Edit 计划）照旧渲染；
+                    // 单步 Edit 计划由 CreateSingleStepPlan 构建、Source 为 None，但代码变更类任务
+                    // 同样需要让用户看到当前步进度，故按 Intent 一并纳入。
+                    // 只放开实时渲染：持久化重建（RebuildPersistedTaskPanelsAsync :2421）仍只认非 None
+                    // 来源，否则重启后每条历史单步消息都会重建面板、互相覆盖只剩最后一个。
+                    // 只读执行类单步任务 Intent 为 QandA，不在此列，保持无面板。
+                    if (plan.Source != PlanSource.None || plan.Intent == AgentIntent.CodeChange)
                     {
                         bool shouldCreate;
                         lock (_lock)
