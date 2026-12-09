@@ -195,11 +195,17 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string PlanId { get; set; } = Guid.NewGuid().ToString("N").Substring(0, 8);
 
         /// <summary>
-        /// 结构变更标记：步骤被增删后置 true，UI 读到后强制重建任务面板并清零。
+        /// 结构修订号：每次增删步骤后自增，UI 与「上次渲染时的修订号」比对，
+        /// 不相等即强制重建任务面板。
+        /// <para>
+        /// 用递增版本号而非布尔标志，是因为写入发生在 Agent 后台线程、读取发生在 UI 主线程：
+        /// 布尔标志「读后清零」会覆盖掉读取期间的新一轮置位，导致结构变更被静默丢弃，
+        /// 面板此后只走增量更新而找不到新增节点。
+        /// </para>
         /// 不参与序列化——重启恢复走的是整块重建路径，无需该标记。
         /// </summary>
         [JsonIgnore]
-        public bool StructureDirty { get; set; }
+        public int StructureRevision { get; set; }
 
         /// <summary>用户请求的意图类型</summary>
         public AgentIntent Intent { get; set; } = AgentIntent.QandA;

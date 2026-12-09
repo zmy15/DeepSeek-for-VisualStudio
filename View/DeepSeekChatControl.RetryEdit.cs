@@ -368,7 +368,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var handoffTargetAgent = _agentFactory.GetAgent(_pendingHandoff.TargetAgent);
                 SwitchActiveAgent(handoffTargetAgent, context);
                 if (handoffTargetAgent is EditAgent targetEditAgent)
+                {
+                    // 先退订再加：活跃 Agent 本身就可能是同一个 Edit 实例（已订阅过），
+                    // 直接加会重复注册，使一次计划通知触发两遍渲染。
+                    targetEditAgent.PlanUpdated -= OnAgentPlanUpdated;
                     targetEditAgent.PlanUpdated += OnAgentPlanUpdated;
+                }
 
                 AgentResult agentResult;
                 try
@@ -536,7 +541,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             bool anyStepExecuted = plan.Steps.Any(s => s.Status != AgentStepStatus.Pending);
                             if (plan.Source != PlanSource.None)
                             {
-                                lock (_lock) { _createdPlanIds.Add(plan.PlanId); }
+                                // CreateJs 会移除其它 PlanId 的面板，因此把两份追踪集合收敛到当前计划，
+                                // 并记录已渲染修订号；否则残留旧 PlanId 后续只会走增量更新，
+                                // 节点已不存在，面板从此不再出现。
+                                lock (_lock)
+                                {
+                                    _createdPlanIds.Clear();
+                                    _renderedPlanRevisions.Clear();
+                                    _createdPlanIds.Add(plan.PlanId);
+                                    _renderedPlanRevisions[plan.PlanId] = plan.StructureRevision;
+                                }
 
                                 // 始终幂等创建/更新，确保 Edit 自动拆分计划也能生成面板。
                                 string createJs = ChatHtmlService.BuildAgentTaskPanelCreateJs(plan);

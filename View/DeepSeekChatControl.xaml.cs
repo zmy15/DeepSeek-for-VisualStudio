@@ -662,6 +662,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         // ── 已创建的计划 ID 集合（防止重复创建计划消息）──
         private readonly HashSet<string> _createdPlanIds = new();
+
+        /// <summary>
+        /// 各计划 ID 上次渲染时对应的 <see cref="Models.AgentTaskPlan.StructureRevision"/>，
+        /// 与 <see cref="_createdPlanIds"/> 同受 <c>_lock</c> 保护。
+        /// <para>
+        /// 用修订号比对代替「布尔标志读后清零」：结构变更可能发生在 UI 渲染过程中，
+        /// 清零动作会把期间新产生的变更覆盖掉，之后面板只走增量更新，
+        /// 而增量按新的步骤序号找旧 DOM 节点必然落空，表现为面板完全不再更新。
+        /// </para>
+        /// </summary>
+        private readonly Dictionary<string, int> _renderedPlanRevisions = new(StringComparer.Ordinal);
         private readonly HashSet<string> _presentedQuestionRequests = new();
         private readonly Dictionary<string, AgentQuestionRequest> _pendingQuestionRequests = new(StringComparer.Ordinal);
         private readonly HashSet<string> _questionCardRenderInFlight = new(StringComparer.Ordinal);

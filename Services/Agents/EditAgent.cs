@@ -1221,7 +1221,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             if (structureChanged)
             {
                 ReindexSteps(plan);
-                plan.StructureDirty = true;
+                // 自增修订号而非置布尔标志：UI 只需与自己的「上次渲染修订号」比对即可判断是否重建，
+                // 不存在「读后清零」把后续结构变更覆盖掉的窗口
+                plan.StructureRevision++;
             }
 
             // ── 3. 状态与文本更新：stepId 优先于 index（增删后 index 已漂移）──
@@ -2548,7 +2550,63 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         private void NotifyPlanUpdated()
         {
-            try { PlanUpdated?.Invoke(CurrentPlan!); } catch { }
+            try
+            {
+                var plan = CurrentPlan;
+                if (plan == null) return;
+
+                // 传快照而非活对象：订阅方（UI）是 fire-and-forget 地切到主线程后才读取步骤，
+                // 那一刻后台线程可能仍在增删步骤，共享同一个 List<AgentStep> 会并发读写抛异常，
+                // 而 UI 侧的 catch 只记一条警告，最终表现为任务面板静默停更。
+                PlanUpdated?.Invoke(CreatePlanSnapshot(plan));
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 创建当前计划的渲染快照，供订阅方跨线程安全读取。
+        /// </summary>
+        /// <param name="plan">要复制的计划（后台线程正在修改的活对象）。</param>
+        /// <returns>字段已复制、与后续后台写入互不影响的新计划对象。</returns>
+        private static AgentTaskPlan CreatePlanSnapshot(AgentTaskPlan plan)
+        {
+            return new AgentTaskPlan
+            {
+                PlanId = plan.PlanId,
+                // 修订号必须原样带出，否则 UI 无法判断结构是否已变化
+                StructureRevision = plan.StructureRevision,
+                Intent = plan.Intent,
+                Title = plan.Title,
+                TaskDescription = plan.TaskDescription,
+                CurrentStepIndex = plan.CurrentStepIndex,
+                IsCompleted = plan.IsCompleted,
+                FinalBuildSucceeded = plan.FinalBuildSucceeded,
+                IsCancelled = plan.IsCancelled,
+                PlanFilePath = plan.PlanFilePath,
+                Source = plan.Source,
+                // 步骤与文件变更逐项新建：UI 会遍历这两个列表，共享元素引用等于跨线程读可变状态
+                Steps = plan.Steps.Select(s => new AgentStep
+                {
+                    StepId = s.StepId,
+                    Index = s.Index,
+                    Title = s.Title,
+                    Description = s.Description,
+                    Status = s.Status,
+                    ResultSummary = s.ResultSummary,
+                    RequiresApproval = s.RequiresApproval,
+                    PendingCommand = s.PendingCommand,
+                    AiResponse = s.AiResponse,
+                }).ToList(),
+                ChangedFiles = plan.ChangedFiles.Select(f => new FileChangeSummary
+                {
+                    FilePath = f.FilePath,
+                    LinesAdded = f.LinesAdded,
+                    LinesRemoved = f.LinesRemoved,
+                    BriefDescription = f.BriefDescription,
+                    NewContent = f.NewContent,
+                    OriginalContent = f.OriginalContent,
+                }).ToList(),
+            };
         }
 
         /// <summary>
