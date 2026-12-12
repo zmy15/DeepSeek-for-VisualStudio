@@ -115,7 +115,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             nameof(LblTestTip), nameof(LblDelete), nameof(LblDeleteTip),
             nameof(LblCommand), nameof(LblArgs), nameof(LblUrl), nameof(LblUrlTip),
             nameof(LblEnvironment), nameof(LblEnvFormatTip), nameof(LblTransport),
-            nameof(LblPasteJsonTip),
+            nameof(LblPasteJsonTip), nameof(LblToolAccess), nameof(LblToolAccessHint),
+            nameof(LblAllowedAgents), nameof(LblAllowedTools), nameof(LblAllowedToolsHint),
+            nameof(LblBlockedTools), nameof(LblBlockedToolsHint),
         };
 
         /// <summary>实现属性变更通知，供模板内绑定刷新（本窗口仅用于本地化标签）。</summary>
@@ -140,6 +142,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
         public string LblEnvFormatTip => LocalizationService.Instance["mcp.envFormatTip"];
         public string LblTransport => LocalizationService.Instance["mcp.transport"];
         public string LblPasteJsonTip => LocalizationService.Instance["mcp.pasteJsonTip"];
+        public string LblToolAccess => LocalizationService.Instance["mcp.toolAccess.title"];
+        public string LblToolAccessHint => LocalizationService.Instance["mcp.toolAccess.hint"];
+        public string LblAllowedAgents => LocalizationService.Instance["mcp.toolAccess.allowedAgents"];
+        public string LblAllowedTools => LocalizationService.Instance["mcp.toolAccess.allowedTools"];
+        public string LblAllowedToolsHint => LocalizationService.Instance["mcp.toolAccess.allowedToolsHint"];
+        public string LblBlockedTools => LocalizationService.Instance["mcp.toolAccess.blockedTools"];
+        public string LblBlockedToolsHint => LocalizationService.Instance["mcp.toolAccess.blockedToolsHint"];
 
         /// <summary>
         /// 克隆配置并确保环境变量在 UI 的 Environment 文本框中可见。
@@ -156,6 +165,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Url = src.Url,
                 Enabled = src.Enabled,
                 Env = src.Env != null ? new Dictionary<string, string>(src.Env) : null,
+                AllowedAgents = src.AllowedAgents != null ? new List<string>(src.AllowedAgents) : null,
+                AllowedTools = src.AllowedTools != null ? new List<string>(src.AllowedTools) : null,
+                BlockedTools = src.BlockedTools != null ? new List<string>(src.BlockedTools) : null,
             };
 
             // 将 Env 字典展开为 Environment 字符串（用于 UI 文本框显示）
@@ -215,7 +227,30 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Enabled = src.Enabled,
                 Env = envDict.Count > 0 ? envDict : null,
                 Environment = string.Empty, // 清空扁平格式，统一用 Env 字典
+                AllowedAgents = NormalizeAgentsForSave(src.AllowedAgents),
+                AllowedTools = NormalizeToolPatternsForSave(src.AllowedTools, src.AllowedToolsText),
+                BlockedTools = NormalizeToolPatternsForSave(src.BlockedTools, src.BlockedToolsText),
             };
+        }
+
+        private static List<string>? NormalizeAgentsForSave(List<string>? agents)
+        {
+            if (agents == null)
+                return null;
+
+            var normalized = McpToolAccessPolicy.NormalizeAgentList(agents).ToList();
+            return normalized.Count == McpToolAccessPolicy.AgentNames.Count
+                ? null
+                : normalized;
+        }
+
+        private static List<string>? NormalizeToolPatternsForSave(List<string>? existing, string text)
+        {
+            if (existing == null)
+                return null;
+
+            var normalized = McpToolAccessPolicy.ParsePatternList(text).ToList();
+            return normalized.Count > 0 ? normalized : null;
         }
 
         #region Event Handlers
@@ -254,6 +289,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         existing.Args = server.Args;
                         existing.Transport = server.Transport;
                         existing.Url = server.Url;
+                        existing.AllowedAgents = server.AllowedAgents != null
+                            ? new List<string>(server.AllowedAgents)
+                            : null;
+                        existing.AllowedTools = server.AllowedTools != null
+                            ? new List<string>(server.AllowedTools)
+                            : null;
+                        existing.BlockedTools = server.BlockedTools != null
+                            ? new List<string>(server.BlockedTools)
+                            : null;
                         // 合并 env：将新解析的 Env 也显示到 Environment 文本框
                         existing.Env = server.Env;
                         existing.Environment = CloneForDisplay(server).Environment;
@@ -270,6 +314,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 ParseStatusLabel.Text = string.Format(LocalizationService.Instance["mcp.dialog.detectSuccess"], string.Format(LocalizationService.Instance["mcp.dialog.detectDetail"], added, updated));
                 ParseStatusLabel.Foreground = new System.Windows.Media.SolidColorBrush(
                     System.Windows.Media.Color.FromRgb(0x4E, 0xC9, 0xB0));
+
+                // Imported settings mutate existing instances directly, so rebuild the
+                // item containers to refresh bindings that are not observable.
+                ServersItemsControl.Items.Refresh();
 
                 // 更新 JSON 预览
                 JsonPasteTextBox.Text = McpConfigParser.SerializeToClaudeFormat(_servers.ToList());

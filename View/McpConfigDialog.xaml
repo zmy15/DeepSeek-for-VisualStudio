@@ -198,6 +198,7 @@
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="Auto"/>
                                             <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
                                         </Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
@@ -337,6 +338,52 @@
                                                 <ComboBoxItem Content="http"/>
                                             </ComboBox>
                                         </Grid>
+
+                                        <!-- 工具权限：默认全部 Agent、全部工具 -->
+                                        <Expander Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="3"
+                                                  Margin="20,8,0,0"
+                                                  Header="{Binding LblToolAccess, RelativeSource={RelativeSource AncestorType={x:Type Window}}}">
+                                            <StackPanel Margin="0,6,0,0">
+                                                <TextBlock Text="{Binding LblToolAccessHint, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="11"
+                                                           TextWrapping="Wrap" Margin="0,0,0,6"/>
+
+                                                <TextBlock Text="{Binding LblAllowedAgents, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="12"
+                                                           Margin="0,0,0,4"/>
+                                                <WrapPanel Margin="0,0,0,6">
+                                                    <CheckBox Content="Ask" IsChecked="{Binding AllowAskAgent}" Margin="0,0,14,4"/>
+                                                    <CheckBox Content="Plan" IsChecked="{Binding AllowPlanAgent}" Margin="0,0,14,4"/>
+                                                    <CheckBox Content="Explore" IsChecked="{Binding AllowExploreAgent}" Margin="0,0,14,4"/>
+                                                    <CheckBox Content="Edit" IsChecked="{Binding AllowEditAgent}" Margin="0,0,14,4"/>
+                                                    <CheckBox Content="Build" IsChecked="{Binding AllowBuildAgent}" Margin="0,0,14,4"/>
+                                                </WrapPanel>
+
+                                                <TextBlock Text="{Binding LblAllowedTools, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="12"
+                                                           Margin="0,0,0,4"/>
+                                                <TextBox Text="{Binding AllowedToolsText, UpdateSourceTrigger=PropertyChanged}"
+                                                         AcceptsReturn="True" MinHeight="42" MaxHeight="90"
+                                                         VerticalScrollBarVisibility="Auto"
+                                                         FontFamily="Consolas" FontSize="12"
+                                                         ToolTip="{Binding LblAllowedToolsHint, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"/>
+                                                <TextBlock Text="{Binding LblAllowedToolsHint, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="11"
+                                                           TextWrapping="Wrap" Margin="0,3,0,6"/>
+
+                                                <TextBlock Text="{Binding LblBlockedTools, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="12"
+                                                           Margin="0,0,0,4"/>
+                                                <TextBox Text="{Binding BlockedToolsText, UpdateSourceTrigger=PropertyChanged}"
+                                                         AcceptsReturn="True" MinHeight="42" MaxHeight="90"
+                                                         VerticalScrollBarVisibility="Auto"
+                                                         FontFamily="Consolas" FontSize="12"
+                                                         ToolTip="{Binding LblBlockedToolsHint, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"/>
+                                                <TextBlock Text="{Binding LblBlockedToolsHint, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                           Foreground="#888888" FontSize="11"
+                                                           TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                            </StackPanel>
+                                        </Expander>
                                     </Grid>
                                 </Border>
                             </DataTemplate>

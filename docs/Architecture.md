@@ -183,6 +183,8 @@ defends that property deliberately:
 - Tool schemas are **sorted by name** before serialization so registration order cannot perturb the prefix.
 - **The full toolset is always sent** (built-in + MCP) with client-side whitelist enforcement, instead of
   filtering the `tools` array per agent — filtering would change the prefix on every handoff.
+- MCP tools are open to every agent by default. Each server can optionally restrict allowed agents, allow-list
+  tool names/globs, and deny-list patterns; these rules only affect the runtime whitelist.
 - Agent handoffs forward the source agent's final message list as the new prefix, keeping the cache warm across
   the Plan → Edit → Build boundary.
 
@@ -489,6 +491,8 @@ DeepSeek 的前缀缓存只有在消息前缀跨请求保持字节级稳定时�
 - 工具 schema 在序列化前**按名称排序**，使注册顺序无法扰动前缀。
 - **始终发送完整工具集**（内置 + MCP），在客户端执行白名单拦截，而不是按 Agent 过滤 `tools` 数组 ——
   过滤会导致每次移交都改变前缀。
+- MCP 工具默认对所有 Agent 开放。每个服务器可额外限制允许的 Agent、工具白名单与排除规则；
+  这些规则只影响运行时白名单。
 - Agent 移交时会把源 Agent 的最终消息列表作为新前缀转发，使缓存在 Plan → Edit → Build 边界上保持命中。
 
 `PrefixCacheManager` 对系统提示词加规范化工具目录计算 SHA-256 指纹，并区分两种漂移严重程度：

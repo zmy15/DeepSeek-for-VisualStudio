@@ -13,6 +13,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     {
         IReadOnlyList<McpTool> AllTools { get; }
 
+        IReadOnlyList<string> GetToolNamesForAgent(AgentType agentType);
         List<ToolDefinition> GetToolDefinitions();
         List<ToolDefinition> GetFilteredToolDefinitions(List<string>? allowedTools);
         Task InitializeAsync(List<McpServerConfig> configs, CancellationToken cancellationToken = default);

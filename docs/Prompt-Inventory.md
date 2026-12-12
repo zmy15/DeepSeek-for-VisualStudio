@@ -2382,14 +2382,14 @@ Title:
 - **简单直接的代码修改/修复小 bug/添加小功能/单文件重构**  移交给 `Edit` Agent
 - **Git 写操作（commit/push/分支切换/stash 等）**  移交给 `Edit` Agent
 - **执行终端命令（dotnet build/npm install 等）**  移交给 `Edit` Agent
-- **需要 MCP 写工具（如部署、数据库写入等）**  移交给 `Edit` 或 `Build` Agent
+- **MCP 工具**遵循服务器配置的 Agent 与工具白名单，不再按工具名前缀自动要求移交
 
 ### 优先级 3：报错修复  Build Agent
 - **遇到编译错误/构建失败/链接报错需要修复（含代码修改）**  移交给 `Build` Agent（Build 可以修改代码来修复编译问题）
 - **用户明确要求'修复报错'/'fix errors'/'解决编译问题'**  直接移交给 `Build` Agent，不要用 Explore 探索
 
 ### 底线：深度探索  使用 runSubagent 委派 Explore（不要移交！）
-- **需要跨文件多步骤系统化探索 / Git 只读查询 / MCP 只读工具**  不要移交！使用 `runSubagent` 委派给 Explore 子代理
+- **需要跨文件多步骤系统化探索 / Git 只读查询**  不要移交！使用 `runSubagent` 委派给 Explore 子代理；MCP 工具按当前服务器的访问策略使用
 - Explore 子代理**仅服务于你的问答操作**——它是你的深度探索引擎，不是独立的执行者
 -  **关键规则**：如果任务本身是复杂/多步骤的（如"实现X功能"/"完成Y模块"/"修复Z系统"），**直接移交 Plan Agent**，不要自己先探索代码库。Plan Agent 有自己的 Explore 子代理，会自行研究。你探索完再移交是浪费时间和 token。
 
@@ -2456,14 +2456,14 @@ When user requests exceed your scope (Q&A only), use `request_handoff` in this p
 - **Simple direct code changes/fix small bugs/add small features/single-file refactor**  handoff to `Edit` Agent
 - **Git write operations (commit/push/branch/switch/stash etc.)**  handoff to `Edit` Agent
 - **Execute terminal commands (dotnet build/npm install etc.)**  handoff to `Edit` Agent
-- **Need MCP write tools (deploy, DB writes etc.)**  handoff to `Edit` or `Build` Agent
+- **MCP tools** follow the server's configured Agent/tool policy; name prefixes no longer force a handoff
 
 ### Priority 3: Error Fixes  Build Agent
 - **Build errors/compilation failures/linker errors needing code fixes**  handoff to `Build` Agent (Build can modify code to fix compilation)
 - **User explicitly asks 'fix errors'/'resolve build issues'**  handoff directly to `Build` Agent, don't explore first
 
 ### Bottom Line: Deep Exploration  use runSubagent (do NOT handoff!)
-- **Need cross-file multi-step systematic exploration / Git read-only / MCP read-only tools**  do NOT handoff! Use `runSubagent` to delegate to Explore sub-agent
+- **Need cross-file multi-step systematic exploration / Git read-only queries**  do NOT handoff! Use `runSubagent` to delegate to Explore; MCP tools follow the current server policy
 - Explore sub-agent **serves only your Q&A operations** — it's your deep exploration engine, not an independent executor
 -  **Critical rule**: If the task itself is complex/multi-step (e.g. "implement feature X"/"complete module Y"/"fix system Z"), **handoff directly to Plan Agent** — do NOT explore the codebase first yourself. Plan Agent has its own Explore sub-agent and will research on its own. Exploring before handoff wastes time and tokens.
 
@@ -3095,7 +3095,7 @@ Respond in English. Write code comments in English.
 
 
 ##  MCP 外部工具
-你可能需要访问 MCP 外部工具（如数据库查询、API 文档检索等）。Plan Agent 不直接持有这些工具——请通过 `runSubagent` 委派 Explore 子代理来访问 MCP 只读工具。
+你可能需要访问 MCP 外部工具（如数据库查询、API 文档检索等）。Plan Agent 按当前服务器的访问策略直接使用白名单内的 MCP 工具。
 `````
 
 **en**
@@ -3104,7 +3104,7 @@ Respond in English. Write code comments in English.
 
 
 ##  MCP External Tools
-You may need access to MCP external tools (e.g. database queries, API documentation lookups). Plan Agent does not directly hold these tools — use `runSubagent` to delegate Explore sub-agent for accessing MCP read-only tools.
+You may need access to MCP external tools (e.g. database queries, API documentation lookups). Plan Agent may use any MCP tool in its current whitelist according to the server policy.
 `````
 
 ### `system.agent.conclusionStopRule`

@@ -18,6 +18,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     public class McpManagerService : IMcpManagerService
     {
         private readonly List<IMcpClient> _clients = new();
+        private readonly Dictionary<IMcpClient, McpServerConfig> _clientConfigs = new();
         private readonly object _lock = new();
         private bool _isInitialized;
 
@@ -52,6 +53,28 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public List<ToolDefinition> GetToolDefinitions()
         {
             return GetFilteredToolDefinitions(null);
+        }
+
+        /// <summary>
+        /// Returns tool names exposed to the specified Agent after applying each
+        /// server's Agent and tool restrictions. Empty policy lists expose everything.
+        /// </summary>
+        public IReadOnlyList<string> GetToolNamesForAgent(AgentType agentType)
+        {
+            string agentName = agentType.ToString();
+            lock (_lock)
+            {
+                return _clients
+                    .SelectMany(client =>
+                    {
+                        _clientConfigs.TryGetValue(client, out McpServerConfig? config);
+                        return client.Tools
+                            .Where(tool => McpToolAccessPolicy.IsAllowed(config, agentName, tool.Name))
+                            .Select(tool => tool.Name);
+                    })
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
         }
 
         /// <summary>
@@ -143,7 +166,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         : new McpStdioClient(config);
 
                     await client.ConnectAsync(cancellationToken);
-                    lock (_lock) { _clients.Add(client); }
+                    lock (_lock)
+                    {
+                        _clients.Add(client);
+                        _clientConfigs[client] = config;
+                    }
                     Logger.Info($"[MCP] 服务器 '{config.Name}' ({client.Transport}) 连接成功, {client.Tools.Count} 个工具");
                 }
                 catch (Exception ex)
@@ -282,6 +309,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     catch (Exception ex) { Logger.Info($"[MCP] 清理客户端异常: {ex.Message}"); }
                 }
                 _clients.Clear();
+                _clientConfigs.Clear();
             }
             _isInitialized = false;
         }
