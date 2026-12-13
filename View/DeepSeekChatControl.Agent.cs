@@ -885,6 +885,40 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     AddMessagesHtml("assistant", LocalizationService.Instance["agent.status.analyzing"]);
                 }
+                // ── 注册本次执行的运行态（方案 A 的核心接入点）──
+                // 必须在设置流式回调之前注册：SetAgentStreamingTarget 依赖注册表把流式写入绑定到 run，
+                // 否则切走会话时既无法转存缓冲，也无法按会话定位落盘目标（所有写入会退回旧路径）。
+                ChatMessage? runMessage = null;
+                lock (_lock)
+                {
+                    int runIndex = _agentStreamingMsgIndex;
+                    if (runIndex >= 0 && runIndex < _messages.Count)
+                        runMessage = _messages[runIndex];
+                }
+
+                if (runMessage != null && _activeSession != null)
+                {
+                    var newRun = new AgentRun(
+                        _activeSession.Id,
+                        _activeSession,
+                        runMessage,
+                        routing?.TargetAgent ?? _activeAgent?.Definition.Type ?? AgentType.Ask);
+
+                    if (!TryRegisterRun(newRun))
+                    {
+                        // A 阶段单任务上限的防御性兜底：入口处已拦截，这里防止并发路径绕过。
+                        // 必须复位生成状态，否则界面会永久停在「生成中」且按钮不可用。
+                        StatusLabel.Text = LocalizationService.Instance["agent.status.otherSessionBusy"];
+                        lock (_lock) { _isGenerating = false; }
+                        UpdateButtonsState();
+                        Logger.Warn("[AgentRun] 已有任务在执行，拒绝启动第二个任务");
+                        return;
+                    }
+
+                    // 重新绑定流式目标：此时注册表已有该 run，锚点才能绑定到它。
+                    SetAgentStreamingTarget(_agentStreamingMsgIndex);
+                }
+
                 var streamingTarget = new AgentStreamingTarget
                 {
                     MessageIndex = _agentStreamingMsgIndex,
@@ -925,6 +959,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     int messageIndex;
                     lock (_lock)
                     {
+                        // 后台执行（run 已不属于当前会话）时只累积到运行态缓冲：
+                        // 切走后 _messages 已换成别的会话，按下标写入会污染别人的对话。
+                        if (!IsStreamingTargetForeground())
+                        {
+                            var backgroundRun = _streamingRun!;
+                            backgroundRun.StreamingReasoning.Append(chunk);
+                            backgroundRun.PendingReasoningDelta.Append(chunk);
+                            backgroundRun.NeedsUiSync = true;
+                            return;
+                        }
+
                         messageIndex = streamingTarget.MessageIndex;
                         _streamingReasoning.Append(chunk);
                         _pendingReasoningDelta.Append(chunk);
@@ -960,6 +1005,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     int messageIndex;
                     lock (_lock)
                     {
+                        // 后台执行只写模型：切走期间写当前 messages 会把别人的会话写脏，
+                        // 而且流式气泡根本不在页面上，推送也无处可去。
+                        if (!IsStreamingTargetForeground())
+                        {
+                            var backgroundRun = _streamingRun!;
+                            backgroundRun.StreamingContent.Append(chunk);
+                            backgroundRun.PendingContentDelta.Append(chunk);
+                            backgroundRun.NeedsUiSync = true;
+                            return;
+                        }
+
                         messageIndex = streamingTarget.MessageIndex;
                         if (messageIndex < 0 || messageIndex >= _messages.Count) return;
                         _streamingContent.Append(chunk);
@@ -1231,13 +1287,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     // ── 持久化任务计划 / Handoff JSON（重启后可重建任务面板与"开始执行"按钮）──
                     lock (_lock)
                     {
-                        if (_agentStreamingMsgIndex >= 0 && _agentStreamingMsgIndex < _messages.Count)
+                        // 写入目标优先取运行态持有的消息对象：会话切换会让下标失效，
+                        // 沿用旧下标会把最终计划写到别人的消息上，或直接丢弃。
+                        var planTargetMsg = _streamingRun?.AssistantMessage;
+                        if (planTargetMsg == null
+                            && _agentStreamingMsgIndex >= 0 && _agentStreamingMsgIndex < _messages.Count)
                         {
-                            var msg = _messages[_agentStreamingMsgIndex];
-                            try { msg.PlanJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }); } catch { }
+                            planTargetMsg = _messages[_agentStreamingMsgIndex];
+                        }
+
+                        if (planTargetMsg != null)
+                        {
+                            try
+                            {
+                                string planJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                                planTargetMsg.PlanJson = planJson;
+                                // 同步节流快照，避免随后一次进度事件重复序列化同一份计划。
+                                if (_streamingRun != null) _streamingRun.LastPersistedPlanSnapshot = planJson;
+                            }
+                            catch { }
                             if (_pendingHandoff != null)
                             {
-                                try { msg.HandoffJson = JsonSerializer.Serialize(_pendingHandoff, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }); } catch { }
+                                try { planTargetMsg.HandoffJson = JsonSerializer.Serialize(_pendingHandoff, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }); } catch { }
                             }
                         }
                     }
@@ -2307,6 +2378,23 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 try
                 {
+                    // ── 先落模型、后刷 DOM ──
+                    // 进度必须先进数据模型（消息 PlanJson）：切走期间 DOM 不可用，
+                    // 若只刷页面，切回/重启后没有任何数据可供重建任务面板，进度会整体丢失。
+                    var run = GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun();
+                    if (run != null)
+                    {
+                        run.ActivePlan = plan;
+                        PersistRunPlanSnapshot(run, plan);
+
+                        // 后台任务（run 属于其它会话）不得改写当前页面：只更新模型后退出。
+                        if (!IsRunBelongsToActiveSession(run))
+                        {
+                            run.NeedsUiSync = true;
+                            return;
+                        }
+                    }
+
                     string pid = plan.PlanId;
 
                     // ── 任务面板渲染入口 ──
@@ -2392,6 +2480,47 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     Logger.Warn($"[Agent] UI 更新失败: {ex.Message}");
                 }
             });
+        }
+
+        /// <summary>
+        /// 把最新计划序列化写入运行态所属消息的 <c>PlanJson</c>，并按内容变化节流。
+        /// <para>
+        /// 为什么必须写模型：切走会话后页面不可用，进度若只刷 DOM，切回/重启时
+        /// <see cref="RebuildPersistedTaskPanelsAsync"/> 没有 PlanJson 可读，任务面板会整体丢失。
+        /// </para>
+        /// <para>
+        /// 为什么节流：进度事件可能每秒触发多次，每次都序列化整份计划会明显拖慢执行；
+        /// 计划内容未变时跳过写入即可，面板更新仍走 DOM 增量。
+        /// </para>
+        /// </summary>
+        /// <param name="run">目标运行态，为 null 时直接返回。</param>
+        /// <param name="plan">最新计划对象，为 null 时直接返回。</param>
+        private void PersistRunPlanSnapshot(AgentRun run, AgentTaskPlan plan)
+        {
+            if (run == null || plan == null) return;
+
+            string json;
+            try
+            {
+                json = JsonSerializer.Serialize(plan, new JsonSerializerOptions
+                {
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[Agent] 计划序列化失败，本次不落模型: {ex.Message}");
+                return;
+            }
+
+            if (string.Equals(json, run.LastPersistedPlanSnapshot, StringComparison.Ordinal))
+                return;
+
+            run.LastPersistedPlanSnapshot = json;
+            lock (_lock)
+            {
+                run.AssistantMessage.PlanJson = json;
+            }
         }
 
         /// <summary>
@@ -2671,6 +2800,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string finalContent;
             lock (_lock)
             {
+                // 后台执行时只写运行态缓冲：_agentTimelineContent 是「当前页面」的临时载体，
+                // 切走期间往这里写会串到别的会话，且切回后无法归属到正确的消息。
+                if (!IsStreamingTargetForeground())
+                {
+                    var backgroundRun = _streamingRun!;
+                    if (backgroundRun.TimelineContent.Length > 0)
+                        backgroundRun.TimelineContent.Append('\n');
+                    backgroundRun.TimelineContent.Append(line.Trim());
+                    backgroundRun.NeedsUiSync = true;
+                    return;
+                }
+
                 msgIndex = ResolveAgentStreamingIndex();
                 if (msgIndex < 0)
                     return;
@@ -2798,6 +2939,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private void QueueAgentDisplayUpdate(int messageIndex, string timelineContent, string? finalContent = null)
         {
+            // 后台执行时不入队：messageIndex 指向的可能是其它会话的消息，
+            // 入队会把内容刷到当前页面。内容已写入运行态缓冲，切回时统一重建。
+            if (!IsStreamingTargetForeground())
+            {
+                if (_streamingRun != null) _streamingRun.NeedsUiSync = true;
+                return;
+            }
+
             _ = ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();

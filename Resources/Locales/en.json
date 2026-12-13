@@ -1452,6 +1452,7 @@
 	"agent.status.busyConfirm": "AI is generating a response, please wait before confirming edit",
 	"agent.status.busyEdit": "AI is generating a response, please wait before editing",
 	"agent.status.busyRetry": "AI is generating a response, please wait before retrying",
+	"agent.status.otherSessionBusy": "A task is running in another conversation. Wait for it to finish or stop it first.",
 	"agent.status.errorWithMsg": "Error: Agent error: {0}",
 	"agent.status.regenerating": "Regenerating…",
 	"agent.status.switchingTo": "Switching to {0} Agent...",

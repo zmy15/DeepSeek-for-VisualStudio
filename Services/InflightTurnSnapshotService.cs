@@ -35,6 +35,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>已接收到的推理内容。</summary>
         public string ReasoningContent { get; set; } = string.Empty;
 
+        /// <summary>
+        /// 任务面板的计划 JSON（与 <c>ChatMessage.PlanJson</c> 同构）。
+        /// <para>
+        /// 为 null 表示快照时尚未产生计划。旧快照文件没有该字段，反序列化后同样为 null，
+        /// 恢复端必须容忍缺失（仅少一个面板，不影响正文恢复）。
+        /// </para>
+        /// </summary>
+        public string? PlanJson { get; set; }
+
         /// <summary>快照时间。</summary>
         public DateTime CapturedAt { get; set; } = DateTime.Now;
     }
@@ -94,6 +103,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     Content = Cap(snapshot.Content),
                     TimelineContent = Cap(snapshot.TimelineContent),
                     ReasoningContent = Cap(snapshot.ReasoningContent),
+                    // 计划 JSON 同样截断：它可能随步骤增多膨胀，但绝不能无限写盘。
+                    PlanJson = snapshot.PlanJson == null ? null : Cap(snapshot.PlanJson),
                     CapturedAt = snapshot.CapturedAt,
                 };
 

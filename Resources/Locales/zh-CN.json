@@ -1452,6 +1452,7 @@
 	"agent.status.busyConfirm": "AI 正在生成回复，请等待完成后再确认编辑",
 	"agent.status.busyEdit": "AI 正在生成回复，请等待完成后再编辑",
 	"agent.status.busyRetry": "AI 正在生成回复，请等待完成后再重试",
+	"agent.status.otherSessionBusy": "另一个会话中有任务正在执行，请等待完成或先停止那个任务",
 	"agent.status.errorWithMsg": "Error: Agent 错误: {0}",
 	"agent.status.regenerating": "正在重新生成…",
 	"agent.status.switchingTo": "切换到 {0} Agent...",

@@ -196,11 +196,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 线程安全地取消当前流式操作。
         /// 取消会让仍在等待的审批请求失效（TCS 立即置位），因此同时清空审批显示队列。
+        /// <para>
+        /// 取消范围按会话收敛：优先取消当前显示会话的运行态；当前会话没有运行态时，
+        /// 兜底取消唯一的活跃 run（A 阶段两者等价；方案 B 放开并发后语义自然正确，
+        /// 不会因为误取消而杀掉别的会话正在跑的任务）。
+        /// </para>
         /// </summary>
         private void CancelStreaming()
         {
+            var run = GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun();
+
             lock (_lock)
             {
+                if (run != null)
+                {
+                    try { run.Cts.Cancel(); }
+                    catch (ObjectDisposedException)
+                    {
+                        // 该 run 已收尾并释放，视为已取消，无需再处理。
+                    }
+                }
+
+                // 旧路径仍依赖控件级 CTS（非 Agent 的普通流式请求）：保留一次取消，避免漏取消。
                 _currentStreamingCts?.Cancel();
             }
 
@@ -260,6 +277,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     (index >= 0 && index < _messages.Count) ? _messages[index] : null;
                 _agentStreamingTurnId = _agentStreamingMessage?.TurnId;
                 _currentStreamingMsgIndex = index;
+
+                // 绑定该消息所属会话的运行态，后续流式写入据此判断「前台展示还是后台执行」。
+                // 取不到 run（未注册运行态的旧路径）时保持 null，行为与改造前一致。
+                _streamingRun = GetRunBySessionId(_activeSession?.Id);
             }
         }
 
@@ -271,6 +292,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _agentStreamingMsgIndex = -1;
                 _agentStreamingMessage = null;
                 _agentStreamingTurnId = null;
+                // 只解绑「页面锚点」，运行态自身的执行与内部缓冲不受影响。
+                _streamingRun = null;
             }
         }
 
@@ -304,8 +327,22 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         }
                     }
 
-                    Logger.Warn(
-                        $"[AgentStream] 流式气泡已脱离当前消息列表 (turn={_agentStreamingTurnId ?? "null"}), 跳过本次写回");
+                    // 锚点脱离消息列表（会话切换/解决方案重载导致列表整体替换）：
+                    // 不再静默丢弃内容，而是把控件缓冲转存进运行态并标记待同步，
+                    // 由切回会话时的重绑定路径整页重建带回。
+                    if (_streamingRun != null)
+                    {
+                        PreserveStreamingBuffersToRun();
+                        _streamingRun.NeedsUiSync = true;
+                        Logger.Warn(
+                            $"[AgentStream] 流式气泡脱离当前消息列表，内容已转入运行态缓冲 (session={_streamingRun.SessionId})");
+                    }
+                    else
+                    {
+                        Logger.Warn(
+                            $"[AgentStream] 流式气泡已脱离当前消息列表 (turn={_agentStreamingTurnId ?? "null"}), 跳过本次写回");
+                    }
+
                     _agentStreamingMsgIndex = -1;
                     _agentStreamingMessage = null;
                     return -1;
@@ -316,6 +353,71 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     return _agentStreamingMsgIndex;
 
                 return -1;
+            }
+        }
+
+        /// <summary>
+        /// 判定当前流式写入是否可以安全触达页面（即运行态属于当前显示会话）。
+        /// <para>
+        /// 没有关联运行态的旧路径返回 true，保持改造前行为；
+        /// 方案 B 多会话并发时，这里就是「写页面还是只写模型」的唯一开关。
+        /// </para>
+        /// </summary>
+        /// <returns>可以直接更新 DOM 时返回 true。</returns>
+        private bool IsStreamingTargetForeground()
+        {
+            var run = _streamingRun;
+            if (run == null) return true;
+
+            var active = _activeSession;
+            return active != null && string.Equals(run.SessionId, active.Id, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 把控件级流式缓冲转存进当前运行态，避免锚点失效或会话切换时内容被丢弃。
+        /// <para>
+        /// 转存后必须清空控件缓冲：它们只代表「当前页面正在流的内容」，转存后页面侧已无对应气泡，
+        /// 继续保留会在切回时被当作仍在流的内容重复追加。
+        /// </para>
+        /// <para>调用方需持有 <see cref="_lock"/>。</para>
+        /// </summary>
+        private void PreserveStreamingBuffersToRun()
+        {
+            var run = _streamingRun;
+            if (run == null) return;
+
+            if (_streamingContent.Length > 0)
+            {
+                run.StreamingContent.Append(_streamingContent);
+                _streamingContent.Clear();
+            }
+
+            if (_agentTimelineContent.Length > 0)
+            {
+                run.TimelineContent.Append(_agentTimelineContent);
+                _agentTimelineContent.Clear();
+            }
+
+            if (_streamingReasoning.Length > 0)
+            {
+                run.StreamingReasoning.Append(_streamingReasoning);
+                _streamingReasoning.Clear();
+
+                // 整页重建会重新推送完整推理，把游标归零才不会只推尾部。
+                run.ReasoningFlushedLength = 0;
+            }
+
+            // 尚未推送的尾部增量也要转存，否则切回后会比真实输出少最后一段。
+            if (_pendingContentDelta.Length > 0)
+            {
+                run.StreamingContent.Append(_pendingContentDelta);
+                _pendingContentDelta.Clear();
+            }
+
+            if (_pendingReasoningDelta.Length > 0)
+            {
+                run.StreamingReasoning.Append(_pendingReasoningDelta);
+                _pendingReasoningDelta.Clear();
             }
         }
 
@@ -351,6 +453,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private ContextCompressorService? _compressorService;
         private MemoryService? _memoryService;
         private bool _isGenerating;
+
+        // ── Agent 运行态注册表（方案 A：会话切换不中断任务）──
+        /// <summary>
+        /// 按会话 Id 索引的活跃运行态。
+        /// A 阶段最多一项（并发上限由 <see cref="TryRegisterRun"/> 控制）；
+        /// 方案 B 放开并发后本表天然支持多项并存，无需改造结构。
+        /// </summary>
+        private readonly Dictionary<string, AgentRun> _runs = new(StringComparer.Ordinal);
+
+        /// <summary>保护 <see cref="_runs"/> 的锁：流式回调可能来自后台线程，注册与移除必须串行。</summary>
+        private readonly object _runsLock = new();
         private bool _discardContextOnNextSend;
         private string? _statusBeforeCompression;
 
@@ -592,6 +705,140 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>第一条用户消息内容（用于 AI 摘要的输入）</summary>
         private string? _firstUserMessageForTitle;
 
+        // ── Agent 运行态注册表辅助 ──
+
+        /// <summary>
+        /// 注册一个新的运行态。
+        /// <para>
+        /// A 阶段在此强制「同时只允许一个任务在跑」：已有活跃 run 时返回失败，
+        /// 由调用方提示用户并放弃启动，避免出现两个任务并发改写同一批文件。
+        /// 方案 B 放开并发时只需删除这段校验，注册表与后续链路均无需改动。
+        /// </para>
+        /// </summary>
+        /// <param name="run">待注册的运行态，不能为 null。</param>
+        /// <returns>注册成功返回 true；已存在其他活跃 run 时返回 false。</returns>
+        private bool TryRegisterRun(AgentRun run)
+        {
+            if (run == null) return false;
+
+            lock (_runsLock)
+            {
+                foreach (var existing in _runs.Values)
+                {
+                    if (existing != null && existing.IsActive)
+                        return false;
+                }
+
+                _runs[run.SessionId] = run;
+            }
+
+            Logger.Info($"[AgentRun] 已注册运行态: session={run.SessionId}, agent={run.AgentType}");
+            return true;
+        }
+
+        /// <summary>
+        /// 按会话 Id 取运行态。
+        /// </summary>
+        /// <param name="sessionId">会话 Id，为 null 或空时返回 null。</param>
+        /// <returns>存在则返回运行态，否则返回 null。</returns>
+        private AgentRun? GetRunBySessionId(string? sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return null;
+
+            lock (_runsLock)
+            {
+                return _runs.TryGetValue(sessionId!, out var run) ? run : null;
+            }
+        }
+
+        /// <summary>
+        /// 移除指定会话的运行态。
+        /// </summary>
+        /// <param name="sessionId">会话 Id，为 null 或空时直接返回 false。</param>
+        /// <param name="run">被移除的运行态，便于调用方在移除后继续完成落盘等收尾动作。</param>
+        /// <returns>成功移除返回 true；会话不存在对应运行态时返回 false。</returns>
+        private bool TryRemoveRun(string? sessionId, out AgentRun? run)
+        {
+            run = null;
+            if (string.IsNullOrEmpty(sessionId)) return false;
+
+            try
+            {
+                lock (_runsLock)
+                {
+                    if (!_runs.TryGetValue(sessionId!, out run)) return false;
+                    _runs.Remove(sessionId!);
+                }
+
+                // 取消源已无使用者（任务收尾后才会走到这里），释放失败不影响正确性，
+                // 仅记录日志以免异常冒泡打断收尾链路。
+                try { run?.Cts.Dispose(); }
+                catch (Exception ex) { Logger.Warn($"[AgentRun] 释放取消源失败: {ex.Message}"); }
+
+                Logger.Info($"[AgentRun] 已移除运行态: session={sessionId}");
+                return true;
+            }
+            finally
+            {
+                // 任务结束后必须立即消掉角标，否则用户会以为后台还在跑。
+                RefreshSessionListRunBadges();
+            }
+        }
+
+        /// <summary>
+        /// 取当前活跃的运行态（A 阶段至多一个）。
+        /// </summary>
+        /// <returns>存在活跃 run 时返回它，否则返回 null。</returns>
+        private AgentRun? GetAnyActiveRun()
+        {
+            lock (_runsLock)
+            {
+                foreach (var run in _runs.Values)
+                {
+                    if (run != null && run.IsActive) return run;
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 全局是否存在活跃 run，用于「另起任务」的上限校验。
+        /// </summary>
+        private bool HasAnyActiveRun() => GetAnyActiveRun() != null;
+
+        /// <summary>
+        /// 当前显示会话是否正在执行任务。
+        /// <para>
+        /// 与 <see cref="HasAnyActiveRun"/> 的区别：本方法是「停止按钮可见性、清空按钮可用性、
+        /// 发送重入保护」的正确判据——后台在别的会话里跑任务时，当前会话仍应可正常操作。
+        /// </para>
+        /// </summary>
+        private bool IsActiveSessionGenerating()
+        {
+            var run = GetRunBySessionId(_activeSession?.Id);
+            return run != null && run.IsActive;
+        }
+
+        /// <summary>
+        /// 判定运行态是否属于当前显示会话，作为所有 DOM 写入的守卫条件。
+        /// <para>
+        /// 后台任务（run 属于别的会话）只能更新数据模型，绝不能把内容注入当前页面，
+        /// 否则切到无关会话时会看到别人的流式输出。
+        /// </para>
+        /// </summary>
+        /// <param name="run">待判定的运行态，可为 null。</param>
+        /// <returns>属于当前会话且页面就绪时返回 true。</returns>
+        private bool IsRunBelongsToActiveSession(AgentRun? run)
+        {
+            if (run == null) return false;
+
+            var active = _activeSession;
+            if (active == null) return false;
+
+            return string.Equals(run.SessionId, active.Id, StringComparison.Ordinal) && _pageReady;
+        }
+
         // ── 树状结构辅助 ──
 
         /// <summary>
@@ -690,6 +937,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         // ── 待回放的 Agent 日志条目（面板因全量刷新被销毁时用于恢复）──
         private readonly List<AgentLogEntry> _pendingLogEntries = new();
+
+        // ── Agent 运行态绑定（方案 A）──
+        /// <summary>
+        /// 当前流式写入关联的运行态。
+        /// <para>
+        /// 有了它，「消息锚点失效」不再意味着内容必须丢弃：可把增量转存回运行态缓冲，
+        /// 切回会话时由重绑定路径整页重建带回。也为方案 B（多会话并发）提供写入归属依据。
+        /// </para>
+        /// </summary>
+        private AgentRun? _streamingRun;
 
         // ── Agent 实时思考气泡 ──
         private int _agentStreamingMsgIndex = -1;

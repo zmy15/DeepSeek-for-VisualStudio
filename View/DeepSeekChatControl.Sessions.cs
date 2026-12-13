@@ -92,73 +92,164 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </param>
         private void SaveCurrentSession(bool persist = true)
         {
-            if (_activeSession == null || _sessionsContainer == null) return;
+            SaveSession(_activeSession, persist);
+        }
 
-            // ── 树状结构序列化 ──
-            //     树仍由 _tree 独立持有与序列化，这里只把结果作为快照的一部分，
-            //     避免「树写入成功、历史写入失败」造成双源不一致。
-            string? treeJson = null;
-            if (_tree != null)
+        /// <summary>
+        /// 把指定会话的内存状态写入其 <c>History</c> 并按需后台持久化。
+        /// <para>
+        /// 与「只认当前会话」的旧实现不同：后台任务收尾时传入 run 所属会话，
+        /// 保证内容落到它真正属于的会话上，而不是当前正在显示的那个。
+        /// </para>
+        /// </summary>
+        /// <param name="session">目标会话；为 null 时直接返回。</param>
+        /// <param name="persist">
+        /// 是否立即提交落盘。调用方若紧接着还会再保存一次（例如新建对话会登记新会话并统一提交），
+        /// 传 false 可省掉一次对整个容器的完整序列化与写盘请求。
+        /// </param>
+        private void SaveSession(ChatSession? session, bool persist = true)
+        {
+            if (session == null || _sessionsContainer == null) return;
+
+            // 只有当前显示会话的状态由控件字段（_tree / _contextManager / 累计统计）权威持有。
+            bool isActive = ReferenceEquals(session, _activeSession);
+
+            if (isActive)
             {
-                try
+                // ── 树状结构序列化 ──
+                //     树仍由 _tree 独立持有与序列化，这里只把结果作为快照的一部分，
+                //     避免「树写入成功、历史写入失败」造成双源不一致。
+                string? treeJson = null;
+                if (_tree != null)
                 {
-                    var treeData = _tree.Serialize();
-                    // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
-                    // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
-                    treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
-                        new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                    try
+                    {
+                        var treeData = _tree.Serialize();
+                        // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
+                        // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
+                        treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
+                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
 
-                    // ── 诊断日志：记录树状态 ──
-                    var activePath = _tree.GetActivePath();
-                    int userMsgCount = activePath.Count(n => n.Message?.Role == "user");
-                    int assistantMsgCount = activePath.Count(n => n.Message?.Role == "assistant");
-                    Logger.Info($"[Tree] 保存: 总节点={_tree.TotalNodeCount}, 活跃路径={activePath.Count}节点 (用户={userMsgCount}, 助手={assistantMsgCount}), JSON长度={treeJson.Length}");
+                        // ── 诊断日志：记录树状态 ──
+                        var activePath = _tree.GetActivePath();
+                        int userMsgCount = activePath.Count(n => n.Message?.Role == "user");
+                        int assistantMsgCount = activePath.Count(n => n.Message?.Role == "assistant");
+                        Logger.Info($"[Tree] 保存: 总节点={_tree.TotalNodeCount}, 活跃路径={activePath.Count}节点 (用户={userMsgCount}, 助手={assistantMsgCount}), JSON长度={treeJson.Length}");
+                    }
+                    catch (Exception ex)
+                    {
+                        // 序列化失败时快照仍提交历史部分，只是本轮不携带树数据
+                        Logger.Error($"[Tree] 序列化失败: {ex.Message}", ex);
+                    }
                 }
-                catch (Exception ex)
+                else
                 {
-                    // 序列化失败时快照仍提交历史部分，只是本轮不携带树数据
-                    Logger.Error($"[Tree] 序列化失败: {ex.Message}", ex);
+                    Logger.Warn("[Tree] 保存时 _tree 为 null，快照将不包含树数据");
                 }
+
+                // ── 历史、摘要、游标与用量：一次导出、一次赋值 ──
+                session.History = _contextManager.ExportSnapshot(treeDataJson: treeJson);
+
+                // ── 持久化累计 Cache 统计（重启后恢复显示）──
+                if (_apiService != null)
+                {
+                    session.CumulativeCacheHitTokens = _apiService.TotalCacheHitTokens;
+                    session.CumulativeCacheMissTokens = _apiService.TotalCacheMissTokens;
+                    session.CumulativePromptTokens = _apiService.TotalPromptTokens;
+                    session.CumulativeCompletionTokens = _apiService.TotalCompletionTokens;
+                    session.CumulativeCostYuan = _apiService.TotalSessionCostYuan;
+                    session.CumulativeCostUsd = _apiService.TotalSessionCostUsd;
+                }
+
+                // ── 持久化官方 Search / Fetch 调用次数（按会话，重启后恢复显示）──
+                if (_webSearchService != null)
+                {
+                    session.CumulativeOfficialSearchCount = _webSearchService.OfficialSearchSuccessCount;
+                    session.CumulativeOfficialFetchCount = _webSearchService.OfficialFetchSuccessCount;
+                }
+
+                // ── 持久化官方 OCR 成功页数（按页计费，重启后恢复费用）──
+                session.CumulativeOfficialOcrPageCount = OcrService.OfficialOcrSuccessPageCount;
             }
             else
             {
-                Logger.Warn("[Tree] 保存时 _tree 为 null，快照将不包含树数据");
+                // ── 后台会话：绝不能复用当前会话的树/上下文/累计统计 ──
+                // _tree、_contextManager 与 _apiService 的累计值都属于「当前显示会话」，
+                // 直接导出等于把当前会话的状态写到别人的会话上（会话内容互相串台）。
+                // 这里只做增量补充：保留其既有快照（含树），把后台任务的助手消息补进条目列表。
+                session.History ??= new SessionHistorySnapshot();
+                AppendRunResultToSessionHistory(session);
             }
 
-            // ── 历史、摘要、游标与用量：一次导出、一次赋值 ──
-            _activeSession.History = _contextManager.ExportSnapshot(treeDataJson: treeJson);
-
-            // ── 持久化累计 Cache 统计（重启后恢复显示）──
-            if (_apiService != null)
-            {
-                _activeSession.CumulativeCacheHitTokens = _apiService.TotalCacheHitTokens;
-                _activeSession.CumulativeCacheMissTokens = _apiService.TotalCacheMissTokens;
-                _activeSession.CumulativePromptTokens = _apiService.TotalPromptTokens;
-                _activeSession.CumulativeCompletionTokens = _apiService.TotalCompletionTokens;
-                _activeSession.CumulativeCostYuan = _apiService.TotalSessionCostYuan;
-                _activeSession.CumulativeCostUsd = _apiService.TotalSessionCostUsd;
-            }
-
-            // ── 持久化官方 Search / Fetch 调用次数（按会话，重启后恢复显示）──
-            if (_webSearchService != null)
-            {
-                _activeSession.CumulativeOfficialSearchCount = _webSearchService.OfficialSearchSuccessCount;
-                _activeSession.CumulativeOfficialFetchCount = _webSearchService.OfficialFetchSuccessCount;
-            }
-
-            // ── 持久化官方 OCR 成功页数（按页计费，重启后恢复费用）──
-            _activeSession.CumulativeOfficialOcrPageCount = OcrService.OfficialOcrSuccessPageCount;
-
-            // 防御性保证：活跃会话必须属于当前容器。
+            // 防御性保证：目标会话必须属于当前容器。
             // 历史上解决方案切换时可残留上一个容器的会话，导致 SaveSessions 写出 0 个会话。
-            EnsureSessionTracked(_sessionsContainer, _activeSession);
-            _sessionsContainer.ActiveSessionId = _activeSession.Id;
+            EnsureSessionTracked(_sessionsContainer, session);
+
+            // 只有当前会话才代表「下次启动恢复到哪个会话」，后台会话不得改写该指针。
+            if (isActive)
+                _sessionsContainer.ActiveSessionId = session.Id;
 
             // persist:false 用于「紧接着还会再保存一次」的路径（如新建对话）：
             // 树/历史/统计已经写回会话对象，落盘延后由调用方合并成一次，
             // 避免同一份容器状态被完整序列化并写盘两遍。
             if (persist)
                 ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+        }
+
+        /// <summary>
+        /// 按会话 Id 在会话容器中重新解析会话对象。
+        /// <para>
+        /// 后台任务不能在启动时缓存会话对象直接落盘：切换/重载可能替换容器内实例，
+        /// 用过期引用保存会写到一份已经不在容器里的会话上（用户看不到结果）。
+        /// </para>
+        /// </summary>
+        /// <param name="sessionId">会话 Id。</param>
+        /// <returns>找到则返回会话对象，否则返回 null。</returns>
+        private ChatSession? FindSessionById(string? sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId) || _sessionsContainer == null) return null;
+
+            return _sessionsContainer.Sessions
+                .FirstOrDefault(s => s != null && string.Equals(s.Id, sessionId, StringComparison.Ordinal));
+        }
+
+        /// <summary>
+        /// 把该会话后台任务产出的助手消息增量补进其 <c>History</c> 快照。
+        /// <para>
+        /// 只补条目、不改树：树快照由控件 <c>_tree</c> 在切换时序列化，后台执行期间控件树属于
+        /// 另一个会话，无法安全地往别人的树 JSON 里插节点。用户切回该会话时重绑定会把消息挂回树，
+        /// 随后的正常保存再一并补齐树结构。
+        /// </para>
+        /// </summary>
+        /// <param name="session">目标会话，其 <c>History</c> 不能为 null。</param>
+        private void AppendRunResultToSessionHistory(ChatSession session)
+        {
+            var history = session.History;
+            var run = GetRunBySessionId(session.Id);
+            if (history == null || run == null) return;
+
+            var msg = run.AssistantMessage;
+            if (msg == null || string.IsNullOrEmpty(msg.Content)) return;
+
+            // 收尾可能被多次触发（取消 + finally），用内容比对避免重复条目。
+            if (history.Entries != null
+                && history.Entries.Any(e => e != null
+                    && string.Equals(e.Role, "assistant", StringComparison.Ordinal)
+                    && string.Equals(e.Content, msg.Content, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            history.Entries ??= new List<ContextEntryDto>();
+            history.Entries.Add(new ContextEntryDto
+            {
+                EntryId = history.NextEntryId++,
+                Role = "assistant",
+                Content = msg.Content,
+                ReasoningContent = msg.ReasoningContent,
+                TurnIndex = history.CurrentTurnIndex,
+                Replay = true,
+            });
         }
 
         /// <summary>
@@ -171,20 +262,35 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private void BeginActiveRunMarker()
         {
-            if (_activeSession == null) return;
-            if (_activeSession.ActiveRun != null) return;
+            BeginActiveRunMarker(null);
+        }
 
-            _activeSession.ActiveRun = new SessionActiveRun
+        /// <summary>
+        /// 在任务所属会话上写入「执行中」标记并落盘。
+        /// <para>
+        /// 与旧实现的关键区别：目标会话按 run 的 SessionId 定位，而不是 <see cref="_activeSession"/>。
+        /// 后台执行期间用户可能已切到别的会话，标记必须写在真正跑任务的会话上，
+        /// 否则下次加载会误报「当前会话上次执行被中断」。
+        /// </para>
+        /// </summary>
+        /// <param name="run">本次执行的运行态；为 null 时回退到当前显示会话（旧调用路径）。</param>
+        private void BeginActiveRunMarker(AgentRun? run)
+        {
+            var session = FindSessionById(run?.SessionId) ?? _activeSession;
+            if (session == null) return;
+            if (session.ActiveRun != null) return;  // Handoff 链共用同一次任务
+
+            session.ActiveRun = new SessionActiveRun
             {
                 TurnId = _currentAgentTurnId ?? string.Empty,
                 AgentType = (_activeAgent?.Definition.Type ?? AgentType.Ask).ToString(),
                 StartedAt = DateTime.Now,
             };
 
-            SaveCurrentSession();
+            SaveSession(session);
             StartInflightSnapshotTimer();
-            Logger.Info($"[任务标记] 已写入执行中标记: agent={_activeSession.ActiveRun.AgentType}, " +
-                $"turn={_activeSession.ActiveRun.TurnId}");
+            Logger.Info($"[任务标记] 已写入执行中标记: session={session.Id}, " +
+                $"agent={session.ActiveRun.AgentType}, turn={session.ActiveRun.TurnId}");
         }
 
         /// <summary>
@@ -198,23 +304,44 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private void CompleteActiveRunMarker()
         {
+            CompleteActiveRunMarker(null);
+        }
+
+        /// <summary>
+        /// 清除任务所属会话的「执行中」标记并落盘。
+        /// <para>
+        /// 先按 run 的会话 Id 定向清理，再对容器内其余会话做残留兜底：
+        /// 后台任务收尾时 <see cref="_activeSession"/> 可能已经是别的会话，只清当前会话会留下永久标记，
+        /// 而只清 run 所属会话又会漏掉历史异常路径遗留的标记，两者必须同时做。
+        /// </para>
+        /// </summary>
+        /// <param name="run">本次执行的运行态；为 null 时按容器全量清理。</param>
+        private void CompleteActiveRunMarker(AgentRun? run)
+        {
             StopInflightSnapshotTimer();
 
             bool changed = false;
             var solutionPath = _solutionPath;
 
-            if (_activeSession?.ActiveRun != null)
+            // run 启动时缓存的会话对象可能已被替代，优先按 Id 重新解析。
+            var ownerSession = FindSessionById(run?.SessionId) ?? run?.Session;
+            if (ownerSession != null)
             {
-                _activeSession.ActiveRun = null;
-                changed = true;
+                if (ownerSession.ActiveRun != null)
+                {
+                    ownerSession.ActiveRun = null;
+                    changed = true;
+                }
+
+                // 快照与标记同生命周期：任务正常收尾后快照不应残留，
+                // 否则下次加载会把一轮已完成的输出误报成「被中断」。
+                InflightTurnSnapshotService.Delete(solutionPath, ownerSession.Id);
             }
 
             if (_sessionsContainer != null)
             {
                 foreach (var session in _sessionsContainer.Sessions)
                 {
-                    // 快照与标记同生命周期：任务正常收尾后快照不应残留，
-                    // 否则下次加载会把一轮已完成的输出误报成「被中断」。
                     if (session != null)
                         InflightTurnSnapshotService.Delete(solutionPath, session.Id);
 
@@ -226,8 +353,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             if (!changed) return;
 
-            SaveCurrentSession();
-            Logger.Info("[任务标记] 已清除执行中标记");
+            // 落盘回到标记真正所属的会话，后台任务不得写到当前显示会话上。
+            SaveSession(ownerSession ?? _activeSession);
+            Logger.Info($"[任务标记] 已清除执行中标记: session={ownerSession?.Id ?? _activeSession?.Id}");
         }
 
         /// <summary>
@@ -346,6 +474,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     Content = content,
                     TimelineContent = timeline,
                     ReasoningContent = reasoning,
+                    // 计划 JSON 一并落快照：任务面板是用户判断「任务做到哪一步」的主要依据，
+                    // 只恢复正文而不恢复计划，重启后看起来就像「任务从未在跑」。
+                    PlanJson = _streamingRun?.AssistantMessage.PlanJson ?? msg.PlanJson,
                     CapturedAt = DateTime.Now,
                 };
             }
@@ -390,6 +521,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 IsRendered = true,
                 // 未完成标记：复用既有重试/编辑路径，让用户可以直接续做而不是重新描述任务
                 IsIncomplete = true,
+                // 计划 JSON 写回消息，使 RebuildPersistedTaskPanelsAsync 能重建任务面板；
+                // 旧快照缺该字段时为 null，仅少一个面板，不影响正文恢复。
+                PlanJson = string.IsNullOrWhiteSpace(snapshot.PlanJson) ? null : snapshot.PlanJson,
                 TurnId = string.IsNullOrWhiteSpace(snapshot.TurnId) ? null : snapshot.TurnId,
                 AgentType = Enum.TryParse<AgentType>(snapshot.AgentType, out var agentType)
                     ? agentType
@@ -668,6 +802,148 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 把运行态与页面解绑：保留其内部缓冲与执行线程，只清除控件侧的流式锚点与临时缓冲，
+        /// 使后续流式回调不再写入当前页面。切换/新建会话时调用，替代原先的取消操作。
+        /// </summary>
+        /// <param name="run">需要解绑的运行态；为 null 时直接返回。</param>
+        private void DetachRunFromUi(AgentRun? run)
+        {
+            if (run == null) return;
+
+            lock (_lock)
+            {
+                // 先把暂存增量并入 run 缓冲：这些尾部内容尚未合并，
+                // 若直接解绑，切回时回填的文字会比真实输出少一截。
+                run.MergePendingDeltas();
+
+                // 控件级缓冲只代表「当前页面正在流的内容」，不属于任何会话。
+                // 切走后必须清空，否则切到其它会话时会被误当成仍在流的内容重复追加。
+                _streamingContent.Clear();
+                _agentTimelineContent.Clear();
+                _streamingReasoning.Clear();
+                _pendingContentDelta.Clear();
+                _pendingReasoningDelta.Clear();
+                _reasoningFlushedLength = 0;
+
+                // 仅当锚点确实指向该 run 的消息时才清除，
+                // 避免误清另一个正在前台执行的 run 的锚点（方案 B 场景）。
+                if (ReferenceEquals(_agentStreamingMessage, run.AssistantMessage))
+                    ClearAgentStreamingTarget();
+            }
+
+            Logger.Info($"[AgentRun] 已解除页面绑定（任务继续执行）: session={run.SessionId}, active={run.IsActive}");
+        }
+
+        /// <summary>
+        /// 会话恢复后把该会话的运行态重新绑定到当前消息树。
+        /// <para>
+        /// 会话快照恢复会重建整棵树（消息对象全换），run 持有的旧消息引用随之脱离列表；
+        /// 而执行中的助手消息在收尾前并未入树，因而也不在快照里。两种情况都要在这里处理，
+        /// 否则切回后要么写不回数据，要么看不到切走期间的任何内容。
+        /// </para>
+        /// </summary>
+        /// <param name="run">需要重绑定的运行态；为 null 时直接返回。</param>
+        /// <returns>完成重绑定返回 true；无运行态时返回 false。</returns>
+        private bool RebindRunToActiveTree(AgentRun? run)
+        {
+            if (run == null) return false;
+
+            lock (_lock)
+            {
+                // ① 消息已有树节点：树是从快照反序列化的新对象，
+                //    必须按 NodeId 取回该节点自己的消息实例，run 的旧引用已不在列表里。
+                if (!string.IsNullOrEmpty(run.AssistantMessage.NodeId))
+                {
+                    var node = _tree?.FindNode(run.AssistantMessage.NodeId);
+                    if (node?.Message != null)
+                    {
+                        run.AssistantMessage = node.Message;
+                        return true;
+                    }
+                }
+
+                // ② 引用仍在当前列表里（同会话重复进入，或列表尚未重建）：无需处理。
+                if (_messages.Any(m => ReferenceEquals(m, run.AssistantMessage)))
+                    return true;
+
+                // ③ 切走期间该消息从未入树，因此不在快照里：补回消息列表与树，
+                //    保证用户切回后能看到切走期间产生的全部文字。
+                var msg = run.AssistantMessage;
+                if (_tree != null)
+                {
+                    _tree.AddChildMessage(msg);
+                    SyncMessagesFromTree();
+                }
+                else
+                {
+                    _messages.Add(msg);
+                }
+
+                Logger.Info($"[AgentRun] 已把后台消息补回当前会话: session={run.SessionId}, nodeId={msg.NodeId}");
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// 把运行态缓冲写回其助手消息对象（仅更新数据模型，不触达页面）。
+        /// <para>
+        /// 供会话切换路径在整页重建之前调用，使随后的一次 RebuildMessagesHtml 自然带出最新内容，
+        /// 避免「先重建一次再补写一次」的双重渲染。
+        /// </para>
+        /// </summary>
+        /// <param name="run">需要写回的运行态；为 null 时直接返回。</param>
+        private void ApplyRunBuffersToMessage(AgentRun? run)
+        {
+            if (run == null) return;
+
+            lock (_lock)
+            {
+                run.MergePendingDeltas();
+
+                var msg = run.AssistantMessage;
+                // 缓冲为空时不覆盖消息：收尾后消息可能已持有更长/最终的正文。
+                if (run.StreamingContent.Length > 0)
+                    msg.Content = run.StreamingContent.ToString();
+                if (run.TimelineContent.Length > 0)
+                    msg.TimelineContent = run.TimelineContent.ToString();
+                if (run.StreamingReasoning.Length > 0)
+                    msg.ReasoningContent = run.StreamingReasoning.ToString();
+
+                // 仍在执行的保持流式样式，否则切回后气泡状态与停止按钮会互相矛盾。
+                msg.IsStreaming = run.IsActive;
+                msg.IsRendered = true;
+            }
+        }
+
+        /// <summary>
+        /// 把运行态中已累积但未推送的内容补齐到页面：正文气泡、思考时间线、任务面板。
+        /// <para>
+        /// 采用整页重建而非逐条脚本追加：切回时页面刚刚重灌，逐条追加依赖 DOM 已就绪的时序，
+        /// 失败时会静默丢内容；而用户明确要求「切回能看到切走期间的全部文字」，必须保证完整。
+        /// </para>
+        /// </summary>
+        /// <param name="run">需要同步的运行态；为 null 或控件已释放时直接返回。</param>
+        /// <returns>同步完成的任务。</returns>
+        private async Task SyncRunToUiAsync(AgentRun? run)
+        {
+            if (run == null || _disposed) return;
+
+            await Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            if (_disposed) return;
+
+            ApplyRunBuffersToMessage(run);
+
+            RebuildMessagesHtml();
+            _browserInitialized = false;
+            _pageReady = false;  // 页面将重灌，面板重建必须等新的 pageReady 事件
+            UpdateBrowser();
+            _ = RebuildPanelsWhenPageReadyAsync();
+
+            run.NeedsUiSync = false;
+            Logger.Info($"[AgentRun] 已补齐后台期间内容到页面: session={run.SessionId}");
+        }
+
+        /// <summary>
         /// 切换到指定会话。
         /// </summary>
         #pragma warning disable VSTHRD100 // async void 用于会话切换（从事件处理程序调用），异常已在方法内处理
@@ -680,14 +956,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 if (session == null || session == _activeSession) return;
 
-                lock (_lock)
-                {
-                    if (_isGenerating)
-                    {
-                        CancelStreaming();
-                        _isGenerating = false;
-                    }
-                }
+                // ── 切换会话不等于放弃任务：只解除页面绑定，任务继续在后台执行 ──
+                // 历史上此处直接 CancelStreaming()，导致「切走即被杀」，用户切回只能看到旧历史。
+                // 取消必须由用户显式点停止按钮触发，否则后台任务会被误杀。
+                var outgoingRun = GetRunBySessionId(_activeSession?.Id);
+                DetachRunFromUi(outgoingRun);
 
                 _pendingAppendMessages.Clear();
                 RefreshAppendQueuePanel();
@@ -783,6 +1056,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 恢复系统级上下文（RestoreFullContext/Clear 会清空 system prompt / memory / skill）──
                 await RestoreSystemContextAsync();
 
+                // ── 若切回的会话有运行态，把它重新绑定到刚恢复的消息树 ──
+                // 必须放在欢迎语判定与 RebuildMessagesHtml 之前：
+                // ① 重绑定可能把切走期间的消息补回列表，先补才不会误加欢迎语；
+                // ② 随后的整页重建会直接渲染出最新内容（含切走期间的全文）。
+                var resumedRun = GetRunBySessionId(_activeSession?.Id);
+                if (resumedRun != null)
+                {
+                    RebindRunToActiveTree(resumedRun);
+                    ApplyRunBuffersToMessage(resumedRun);
+                }
+
                 // ── 若无对话消息（新会话/空会话），补上欢迎语 ──
                 bool hasMessages;
                 lock (_lock) { hasMessages = _messages.Count > 0; }
@@ -816,6 +1100,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 页面刷新后重建持久化任务面板
                 _ = RebuildPanelsWhenPageReadyAsync();
+
+                // 切回时若后台期间产生过未推送内容，补一次全量同步
+                // （页面刚重建，逐条追加不可靠，必须走整页重建 + 面板重建）。
+                if (resumedRun != null && resumedRun.NeedsUiSync)
+                    await SyncRunToUiAsync(resumedRun);
 
                 // ── 持久化 ActiveSessionId：异常退出后重启仍恢复到刚切换的会话 ──
                 if (_sessionsContainer != null)
@@ -880,6 +1169,19 @@ namespace DeepSeek_v4_for_VisualStudio.View
             public bool IsCurrent { get; set; }
             public string DeleteVisibility => IsCurrent ? "Collapsed" : "Visible";
             public string ExportVisibility { get; set; } = "Collapsed";
+
+            /// <summary>该会话是否有任务在后台执行（决定列表项角标是否显示）。</summary>
+            public bool IsRunning { get; set; }
+
+            /// <summary>
+            /// 角标显示状态。直接导出 <c>Visibility</c> 字符串，避免 XAML 侧额外引入转换器。
+            /// </summary>
+            public string RunningBadgeVisibility => IsRunning ? "Visible" : "Collapsed";
+
+            /// <summary>
+            /// 角标提示文案。复用现有「生成中」文案，不新增本地化资源。
+            /// </summary>
+            public string RunningBadgeText => LocalizationService.Instance["chat.generating"];
         }
 
         /// <summary>
@@ -930,6 +1232,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         LastActiveText = FormatRelativeTime(s.LastActiveAt),
                         IsCurrent = _activeSession != null && s.Id == _activeSession.Id,
                         ExportVisibility = IsEvaluationExportEnabled() ? "Visible" : "Collapsed",
+                        // 后台执行中角标：不抢焦点，仅让用户知道「那个会话还在跑」。
+                        IsRunning = HasActiveRunForSession(s.Id),
                     })
                     .ToList();
 
@@ -953,6 +1257,43 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             RefreshHistoryUI();
             HistoryPopup.IsOpen = !HistoryPopup.IsOpen;
+        }
+
+        /// <summary>
+        /// 判断指定会话是否有任务在后台执行，作为「执行中」角标的显示依据。
+        /// </summary>
+        /// <param name="sessionId">会话 Id；为空时返回 false。</param>
+        /// <returns>存在属于该会话的活跃运行态时返回 true。</returns>
+        private bool HasActiveRunForSession(string? sessionId)
+        {
+            var run = GetRunBySessionId(sessionId);
+            return run != null && run.IsActive;
+        }
+
+        /// <summary>
+        /// 刷新会话列表渲染，使「后台执行中」角标与当前会话高亮保持一致。
+        /// <para>
+        /// 注册或移除运行态后调用。刻意不抢焦点、不弹通知：任务在后台跑时用户可能正在别的会话工作，
+        /// 角标只是让他知道「那个会话还在跑」，而不是把界面强行拉回去。
+        /// </para>
+        /// </summary>
+        private void RefreshSessionListRunBadges()
+        {
+            if (!Dispatcher.CheckAccess())
+            {
+                _ = Dispatcher.InvokeAsync(RefreshSessionListRunBadges);
+                return;
+            }
+
+            try
+            {
+                RefreshHistoryUI();
+            }
+            catch (Exception ex)
+            {
+                // 列表刷新失败不能影响任务本身：注册/移除运行态是执行链路的关键步骤。
+                Logger.Warn($"[AgentRun] 刷新会话列表角标失败: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -1033,15 +1374,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 _discardContextOnNextSend = false;
                 _contextManager.ClearConversationResetNotice();
-                lock (_lock)
-                {
-                    // 停止当前生成
-                    if (_isGenerating)
-                    {
-                        CancelStreaming();
-                        _isGenerating = false;
-                    }
-                }
+                // ── 新建对话同样不放弃后台任务：只解除页面绑定 ──
+                // 与 SwitchToSession 保持一致的口径：取消是显式动作，新建会话不应连带杀任务。
+                var outgoingRun = GetRunBySessionId(_activeSession?.Id);
+                DetachRunFromUi(outgoingRun);
 
                 _pendingAppendMessages.Clear();
                 RefreshAppendQueuePanel();
