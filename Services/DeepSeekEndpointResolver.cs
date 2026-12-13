@@ -11,7 +11,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     /// <see cref="DeepSeekEndpointConfig.IsVision"/> 由用户勾选的视觉模型名单权威判定。</summary>
     public sealed record DeepSeekEndpointConfig(
         string ApiKey, string Model, string? BaseUrl, bool IsCustom,
-        bool IsVision = false, string EndpointId = "", string EndpointName = "");
+        bool IsVision = false, string EndpointId = "", string EndpointName = "",
+        /// <summary>自定义端点所声明的线上协议；官方端点恒为 OpenAiChat。</summary>
+        ApiProtocol Protocol = ApiProtocol.OpenAiChat);
 
     /// <summary>
     /// 端点来源解析器 — DeepSeek 官方与一个或多个自定义端点配置分离：
@@ -100,7 +102,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     true,
                     isVision,
                     selection.Endpoint.Id,
-                    selection.Endpoint.Name);
+                    selection.Endpoint.Name,
+                    selection.Endpoint.Protocol);
             }
 
             var officialModel = CoalesceOfficialModel(
@@ -117,7 +120,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 officialModel,
                 null,
                 false,
-                officialIsVision);
+                officialIsVision,
+                // 官方 DeepSeek 端点恒走 OpenAI Chat 兼容协议，不随自定义端点协议变化。
+                Protocol: ApiProtocol.OpenAiChat);
         }
 
         /// <summary>

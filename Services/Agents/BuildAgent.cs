@@ -72,7 +72,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             "memory",
         };
 
-        public BuildAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Build) { }
+        public BuildAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Build) { }
 
         #region Agent Definition
 

@@ -175,10 +175,17 @@ OpenAI 兼容端点，自动识别各家的推理参数方言；通过 PaddleOCR
 1. **配置 API 密钥与端点。** 打开 `工具 → 选项 → DeepSeek Chat → General`，在 **模型设置** 分类下按接入方式二选一：
    - **DeepSeek 官方模型（默认）：** 只需在 `01. DeepSeek API 密钥` 填入密钥，`02. API 端点 (Base URL)` 留空即可；
      模型列表由官方目录自动获取，无需手工维护。
-   - **自定义 OpenAI 兼容端点：** 在 `02. API 端点 (Base URL)` 填入端点地址（如 `https://api.example.com/v1`），
-     再在 `03. API 密钥（自定义端点）` 填入该端点的密钥；随后在 `05. 模型设置` 点击 **+ 添加模型**
-     （**从端点获取…** 或手动填写模型名），并在 `06. 选择模型` 或聊天窗口下拉框中选中带 **（自定义端点）** 后缀的条目。
+   - **自定义端点（可选三种协议）：** 在 `02. API 端点 (Base URL)` 填入端点地址、在 `03. API 密钥（自定义端点）`
+     填入密钥，并在端点管理对话框的 **协议** 下拉中选择线上协议：
+     - **OpenAI Chat 兼容（默认）** —— `chat/completions`，如 `https://api.example.com/v1`；
+     - **Anthropic Messages** —— `messages`，如 `https://api.anthropic.com/v1`（`x-api-key` 认证，`max_tokens` 缺省 4096）；
+     - **OpenAI Responses** —— `responses`，如 `https://api.openai.com/v1`（system 消息合并为 `instructions`）。
+     随后在 `05. 模型设置` 点击 **+ 添加模型**（**从端点获取…** 或手动填写模型名），并在 `06. 选择模型`
+     或聊天窗口下拉框中选中带 **（自定义端点）** 后缀的条目。
      填写端点后默认启用自定义模式，请求只使用该端点的密钥与模型（仍可在聊天窗口下拉框切回官方模型）。
+
+     > 新协议的已知限制：不支持 DeepSeek 会话标题扩展；Responses 固定 `store: false`、不启用服务端会话状态；
+     > 余额与计价仅对 DeepSeek 官方端点提供（会话消耗仍显示 token 数）；内联补全（FIM）仍只走 OpenAI Chat 兼容端点。
 
    填好后用 `04. 测试连接` 验证当前生效的端点、模型与密钥。
    两种密钥都保存在 **Visual Studio 凭据存储**中，不会以明文写入设置存储。

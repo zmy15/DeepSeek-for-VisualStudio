@@ -52,6 +52,58 @@ public class ProviderArchitectureTests
         handler.HasDeepSeekClientHeader.Should().BeFalse();
     }
 
+    [Fact]
+    public void AnthropicAndResponsesProviders_ReportCorrectProtocol()
+    {
+        using var anthropic = new AnthropicProvider("test-key", "claude-test");
+        using var responses = new ResponsesProvider("test-key", "gpt-test");
+
+        anthropic.Should().BeAssignableTo<IChatCompletionProvider>();
+        anthropic.Protocol.Should().Be(ApiProtocol.AnthropicMessages);
+        anthropic.ProviderId.Should().Be("Anthropic");
+
+        responses.Should().BeAssignableTo<IChatCompletionProvider>();
+        responses.Protocol.Should().Be(ApiProtocol.OpenAiResponses);
+        responses.ProviderId.Should().Be("OpenAI-Responses");
+    }
+
+    [Fact]
+    public async Task ChatStreamAsync_IsDispatchableThroughInterface()
+    {
+        // 主调用路径持有 IChatCompletionProvider 引用，钩子分派必须在接口派发下依然生效
+        const string sse =
+            "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n" +
+            "event: message_stop\n" +
+            "data: {\"type\":\"message_stop\"}\n";
+
+        IChatCompletionProvider provider = new AnthropicProvider(new HttpClient(new SseHandler(sse)), "claude-test");
+        var chunks = new List<string>();
+        await foreach (var chunk in provider.ChatStreamAsync(new List<ChatApiMessage>
+        {
+            new() { Role = "user", Content = "hello" }
+        }))
+        {
+            chunks.Add(chunk);
+        }
+
+        chunks.Should().Contain("hi");
+    }
+
+    private sealed class SseHandler : HttpMessageHandler
+    {
+        private readonly string _sseText;
+
+        public SseHandler(string sseText) => _sseText = sseText;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(_sseText, Encoding.UTF8, "text/event-stream"),
+            });
+    }
+
     private sealed class RecordingHandler : HttpMessageHandler
     {
         private readonly string _responseJson;

@@ -36,6 +36,28 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>发现阶段工具循环的硬性上限，避免重复探索阻塞后续规划阶段。</summary>
         internal const int DiscoveryMaxToolRounds = 20;
 
+        /// <summary>
+        /// Plan 四个阶段共用的历史窗口轮数上限；取 <c>int.MaxValue</c> 表示<b>不设轮数上限</b>。
+        /// <para>
+        /// 实际窗口范围完全由 <see cref="AgentContext.HistoryWindowStartIndex"/> 决定：
+        /// 从本次 Plan 执行起点一直取到当前末尾，因此不会带入用户进入 Plan 之前的主会话轮次，
+        /// 也不会因阶段重试次数多而截断前面阶段的内容。
+        /// </para>
+        /// <para>
+        /// 不能用 0：<c>maxRecentTurns &gt; 0</c> 是「注入历史」的前置条件，
+        /// 传 0 会直接走只取 system 前缀的分支，等于关闭历史注入，
+        /// 与「取执行起点之后的全部历史」正好相反。
+        /// </para>
+        /// <para>仅 Plan 使用，其他 Agent 不受影响。</para>
+        /// </summary>
+        internal const int PlanStageRecentTurns = int.MaxValue;
+
+        /// <summary>
+        /// 阶段提示词落库时的字符上限。当前轮仍发送完整 prompt，
+        /// 历史中只保留足够让后续阶段理解「前一阶段要求了什么」的部分。
+        /// </summary>
+        internal const int StagePromptHistoryMaxChars = 8000;
+
         /// <summary>可跨 Handoff 复用的只读探索工具。</summary>
         private static readonly HashSet<string> ReusableExplorationTools = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -92,7 +114,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
         }
 
-        public PlanAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Plan)
+        public PlanAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Plan)
         {
             var explore = new ExploreAgent(apiService);
             RegisterExploreAgent(explore, ref _exploreAgent);
@@ -131,6 +153,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// Plan Agent 执行入口。
         /// 执行发现 → 对齐 → 设计循环，产出 AgentTaskPlan。
+        /// <para>
+        /// 上下文边界：四个阶段共用统一的历史窗口，窗口范围从本次 Plan 执行开始处
+        /// （<see cref="AgentContext.HistoryWindowStartIndex"/>）一直到当前末尾、<b>不设轮数上限</b>，
+        /// 因此后一阶段能看到前面阶段的提示词、assistant 结论与工具结果。
+        /// </para>
+        /// <para>
+        /// 与其他 Agent / 主会话仍不共享任何消息前缀：<see cref="AgentContext.ForwardedMessages"/>
+        /// 在入口处被阻断；用户进入 Plan 之前的主会话轮次也不在窗口内，
+        /// 需要的外部信息一律以字段显式携带
+        /// （<see cref="AgentContext.ExploredFindings"/>、
+        /// <see cref="AgentContext.PreviousTurnSummary"/>、
+        /// <see cref="AgentContext.FileContext"/>）。
+        /// </para>
         /// </summary>
         public override async Task<AgentResult> ExecuteAsync(string userMessage, AgentContext context)
         {
@@ -142,6 +177,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // 经 AddLog 会渲染进 UI，把内部提示词显示给用户。原文压缩后只写日志文件。
             Logger.Info(string.Format(L["agent.log.planStarted"], SummarizeForLog(userMessage)));
             AddLog("INFO", L["agent.log.planStartedShort"]);
+
+            // ── 阻断移交前缀复用 ──
+            //   BaseAgent.Messages 的 Handoff 分支在 ForwardedMessages 非空且允许复用时，
+            //   会直接拿源 Agent 的完整消息前缀并提前 return，全程不读取 maxRecentTurns，
+            //   使「Plan 只共享自身阶段间上下文」的约束在移交路径失效。
+            //   注意：这里阻断的是 ForwardedMessages 前缀复用，不是 _entries 历史窗口；
+            //   两者互不影响——历史窗口由下方 HistoryWindowStartIndex 单独约束。
+            if (context.ForwardedMessages != null)
+            {
+                context.ForwardedMessages = null;
+                AddLog("INFO", "[PlanAgent] " + L["agent.log.planHandoffPrefixCleared"]);
+            }
+            context.AllowForwardedMessageReuse = false;
+
+            // ── 历史窗口锚点在整个 Plan 执行期间只写一次 ──
+            //   四个阶段（含设计重试与 plan.md 重试）共用同一个起点：起点之后追加的消息只增不减，
+            //   因此后续阶段看到的是前面阶段的完整产物，而不是按阶段推进重算得到的一段前缀；
+            //   同时保证不会把用户进入 Plan 之前的主会话轮次带进 Plan 上下文。
+            context.HistoryWindowStartIndex = context.ContextManager?.GetFullContext()?.Count ?? 0;
+
+            // ── 调整模式早退：在写完历史窗口锚点之后、任何阶段提示构建之前分流 ──
+            //   IsPlanAdjustment 由 View 层在确认「调整意图命中 且 原计划可得」后置位；
+            //   这里再校验一次原计划确实非空，任一条件不满足都会落到下方四阶段全量重跑，
+            //   因此调整分支永远不可能在缺少基线的情况下启动。
+            if (context.IsPlanAdjustment
+                && (context.ExistingPlan != null || !string.IsNullOrWhiteSpace(context.ExistingPlanMarkdown)))
+            {
+                return await ExecuteAdjustmentAsync(context, context.CancellationToken);
+            }
 
             var result = new AgentResult
             {
@@ -156,12 +220,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 AddLog("INFO", L["agent.log.planPhaseDiscover"]);
                 var (discoveryContext, messages) = await RunDiscoveryAsync(userMessage, context);
 
-                // ── 阶段 2: 对齐 — 延续阶段 1 的对话，与用户澄清需求
-                //     新的阶段 system prompt 会显式结束发现阶段的 DONE-only 约束。
+                // ── 阶段 2: 对齐 — 基于阶段 1 的发现结论独立构建上下文，与用户澄清需求
+                //     不延续阶段 1 的消息列表：发现阶段的引导语与 DONE-only 约束随其 messages 一起丢弃，
+                //     本阶段行为边界由 alignmentSystemPrompt 自行声明。
                 AddLog("INFO", L["agent.log.planPhaseAlign"]);
                 var (alignmentSummary, _) = await RunAlignmentAsync(userMessage, context);
 
-                // ── 阶段 3: 设计 — 使用独立的当前阶段上下文，产出实现计划 ──
+                // ── 阶段 3: 设计 — 复用同一历史窗口，产出实现计划 ──
                 AddLog("INFO", L["agent.log.planPhaseDesign"]);
                 var (plan, _) = await CreatePlanAsync(
                     userMessage, discoveryContext, alignmentSummary, context);
@@ -250,28 +315,67 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             return result;
         }
 
+        /// <summary>
+        /// 把本阶段的 user 提示词写入上下文历史，供后续阶段通过历史窗口看到。
+        /// <para>
+        /// 不写库的后果：Plan 只落 assistant/tool 消息而缺 user 一侧，
+        /// 「最近 N 轮」按 user 条目切分时就会把窗口起点落到 assistant/tool 上，
+        /// 导致上游返回 HTTP 400。
+        /// </para>
+        /// <para>
+        /// 落库版本按 <see cref="StagePromptHistoryMaxChars"/> 截断：当前轮仍用完整 prompt 发射，
+        /// 历史中只需保留「前一阶段要求了什么」，截断只控制历史 token 增长，不影响本轮语义。
+        /// </para>
+        /// </summary>
+        /// <param name="context">持有上下文管理器的执行上下文。</param>
+        /// <param name="prompt">即将发射的阶段提示词全文。</param>
+        private void PersistStagePrompt(AgentContext context, string prompt)
+        {
+            if (context.ContextManager == null || string.IsNullOrWhiteSpace(prompt)) return;
+
+            try
+            {
+                string persisted = prompt.Length > StagePromptHistoryMaxChars
+                    ? prompt.Substring(0, StagePromptHistoryMaxChars)
+                    : prompt;
+                context.ContextManager.AddInternalStageMessage(persisted);
+            }
+            catch (Exception ex)
+            {
+                // 落库失败不影响当前请求：最坏情况是后续阶段看不到本阶段要求，而不是中断规划。
+                AddLog("WARN", string.Format(LocalizationService.Instance["agent.plan.stagePromptPersistFailed"], ex.Message));
+            }
+        }
+
         #endregion
 
         #region Discovery Phase
 
         /// <summary>
         /// 运行发现阶段：通过 runSubagent 工具在 PlanAgent 对话内探索代码库。
-        ///
-        ///  缓存关键：所有探索结果作为 tool 消息保留在 PlanAgent 的对话历史中，
-        /// 使后续对齐和设计阶段可复用整个发现对话前缀，DeepSeek Prefix Cache 持续命中。
+        /// <para>
+        /// 上下文边界：本阶段以独立上下文构建请求（<c>maxRecentTurns: 0</c>），不加载会话历史。
+        /// 与后续阶段共享的只有稳定的 system 前缀（利于 DeepSeek Prefix Cache 命中）；
+        /// 探索结果不靠「复用阶段 1 的整段对话」传递，而是由
+        /// <see cref="ExtractDiscoveryContextFromMessages"/> 抽取成文本交给下一阶段。
+        /// </para>
         /// AI 自主决定调用几次 runSubagent —— 先扫结构，再深入探索关键区域。
         /// </summary>
-        /// <returns>(发现上下文文本, 含发现历史的完整消息列表)</returns>
+        /// <returns>(发现上下文文本, 含本次发现阶段工具消息的列表；仅供调用方诊断，不参与跨阶段传递)</returns>
         private async Task<(string DiscoveryContext, List<ChatApiMessage> Messages)> RunDiscoveryAsync(
             string userMessage, AgentContext context)
         {
             var L = LocalizationService.Instance;
 
-            // ── 构建消息列表（含对话历史，保持前缀缓存稳定）──
+            // ── 构建消息列表：共享 system 前缀 + 历史窗口 + Plan 阶段提示词 ──
+            //   先落库再构建：Plan 只落 assistant/tool 时缺 user 一侧，会导致窗口切分落到非 user 边界；
+            //   窗口起点由 HistoryWindowStartIndex 约束，不会带入用户进入 Plan 之前的会话。
             string discoveryPrompt = BuildUnifiedDiscoveryPrompt(userMessage, context);
+            PersistStagePrompt(context, discoveryPrompt);
             var messages = BuildContextAwareMessages(
                 L["agent.plan.discoverySystemPrompt"],
-                discoveryPrompt);
+                discoveryPrompt,
+                maxRecentTurns: PlanStageRecentTurns);
 
             AddLog("INFO", L["agent.log.explorePhase1"]);
 
@@ -315,6 +419,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             sb.AppendLine(userMessage);
             sb.AppendLine();
 
+            // ── 上一轮对话已得出的结论（用户直接 @plan 时由 View 层从会话历史带入）──
+            //   单独成段而不并入下方「已探索事实」：两者可信来源不同（对话结论 vs 代码事实），
+            //   混在一起会让模型把结论当成代码证据引用，也容易把结论当成已核实过的实现细节。
+            bool hasPreviousTurnSummary = !string.IsNullOrWhiteSpace(context.PreviousTurnSummary);
+            if (hasPreviousTurnSummary)
+            {
+                sb.AppendLine(L["agent.plan.previousTurnSummaryHeader"]);
+                sb.AppendLine();
+                sb.AppendLine(context.PreviousTurnSummary);
+                sb.AppendLine();
+                sb.AppendLine(L["agent.plan.previousTurnSummaryHint"]);
+                sb.AppendLine();
+            }
+
             // ── 用户提供的文件上下文（如果存在，AI 可能无需探索）──
             if (!string.IsNullOrEmpty(context.FileContext))
             {
@@ -323,11 +441,28 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 sb.AppendLine();
             }
 
-            sb.AppendLine(L["agent.plan.discoveryFirstExplore"]);
+            // ── 移交前已探索内容（移交方在 request_handoff 的 exploredFindings 中提供）──
+            //   有结论时必须把它作为「已确认事实」前置，并撤掉默认的「先扫结构再深入」引导：
+            //   那套引导会把模型推回移交前刚探索过的区域，造成同一处代码在移交前后各查一遍。
+            bool hasExploredFindings = !string.IsNullOrWhiteSpace(context.ExploredFindings);
+            if (hasExploredFindings)
+            {
+                sb.AppendLine(L["agent.plan.exploredFindingsHeader"]);
+                sb.AppendLine();
+                sb.AppendLine(context.ExploredFindings);
+                sb.AppendLine();
+                sb.AppendLine(L["agent.plan.discoveryReuseFindings"]);
+            }
+            else
+            {
+                sb.AppendLine(L["agent.plan.discoveryFirstExplore"]);
+            }
 
             // ── 上下文充足判定 ──
-            // 注：不再统计 Handoff 前序探索结果数量来硬跳过，是否跳过交由 AI 自行判断。
-            bool hasSufficientContext = !string.IsNullOrEmpty(context.FileContext);
+            // 注：是否跳过探索交由 AI 自行判断；探索结论与上一轮总结同样算作充足上下文。
+            bool hasSufficientContext = !string.IsNullOrEmpty(context.FileContext)
+                || hasExploredFindings
+                || hasPreviousTurnSummary;
             if (hasSufficientContext)
             {
                 sb.AppendLine();
@@ -355,8 +490,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 从对话消息列表中的 tool 消息提取发现上下文文本。
         /// 覆盖 runSubagent 及直接只读探索结果，确保 Handoff 后不会丢失前序发现。
+        /// <para>
+        /// 可见性为 internal：除发现阶段自身外，View 层在用户直接 @plan 的路径上
+        /// 也需要用同一套规则从会话历史中提取已探索结论（写入 AgentContext.ExploredFindings），
+        /// 避免两处各自实现一份判定逻辑而漂移。
+        /// </para>
         /// </summary>
-        private static string ExtractDiscoveryContextFromMessages(List<ChatApiMessage> messages)
+        /// <param name="messages">待提取的对话消息列表（通常来自会话上下文管理器）。</param>
+        /// <returns>拼接后的探索结论文本；无有效探索结果时返回空字符串。</returns>
+        internal static string ExtractDiscoveryContextFromMessages(List<ChatApiMessage> messages)
         {
             var sb = new StringBuilder();
             const int maxTotalChars = 32000;
@@ -421,11 +563,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         /// <summary>
         /// 运行对齐阶段：使用工具调用循环让 AI 通过 VisualStudio_askQuestions 向用户提问。
-        ///  缓存关键：在阶段 1 的对话历史上追加对齐指令，
-        /// DeepSeek Prefix Cache 可命中整个阶段 1 的对话前缀（~80-90% 命中率）。
-        /// 返回对齐阶段的完整消息列表（含 tool call 历史），供设计阶段复用。
+        /// <para>
+        /// 上下文边界：本阶段独立重建上下文（<c>maxRecentTurns: 0</c>），不追加在阶段 1 的对话之后。
+        /// 与阶段 1 一致的只有稳定 system 前缀，因此 Prefix Cache 仍可命中该前缀；
+        /// 阶段 1 的引导语与 DONE-only 约束不会进入本阶段，行为边界由
+        /// <c>agent.plan.alignmentSystemPrompt</c> 自行声明。
+        /// </para>
         /// </summary>
-        /// <returns>(规划概要, 对齐对话消息列表)</returns>
+        /// <returns>(规划概要, 对齐阶段的消息列表；仅供调用方诊断，不参与跨阶段传递)</returns>
         private async Task<(string Summary, List<ChatApiMessage> Messages)> RunAlignmentAsync(
             string userMessage, AgentContext context)
         {
@@ -434,11 +579,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             try
             {
-                // 与其他 Agent 相同：重建当前阶段上下文，阶段 system prompt 固定在最后，
-                // 不把发现阶段的 system/user 控制消息继续堆叠进来。
+                // Plan 各阶段共享同一历史窗口：先落库本阶段提示词，后续阶段才能通过窗口看到它。
+                // 窗口起点由 HistoryWindowStartIndex 限定，发现阶段之前的会话轮次不会进入。
+                string alignmentPrompt = string.Format(AiPrompts.PlanAlignmentUserPrompt, userMessage);
+                PersistStagePrompt(context, alignmentPrompt);
                 var alignmentMessages = BuildContextAwareMessages(
                     L["agent.plan.alignmentSystemPrompt"],
-                    string.Format(AiPrompts.PlanAlignmentUserPrompt, userMessage));
+                    alignmentPrompt,
+                    maxRecentTurns: PlanStageRecentTurns);
 
                 // ── 使用 onContent 回调实时捕获 AI 生成的规划概要 ──
                 var alignmentContent = new StringBuilder();
@@ -545,12 +693,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // ── 用户消息保持简洁（只有任务描述 + 指令），不含动态内容 ──
             string planPrompt = BuildPlanCreationPrompt(userMessage, context);
+            PersistStagePrompt(context, planPrompt);
 
             var messages = BuildContextAwareMessages(
                 L["agent.plan.designSystemPrompt"],
                 planPrompt,
                 extraSystemMessages,
-                maxRecentTurns: 0);
+                maxRecentTurns: PlanStageRecentTurns);
 
             AddLog("INFO", L["agent.log.planGeneratingJson"]);
             string json = await CallAiWithToolLoopAsync(
@@ -596,7 +745,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         "tool invocation syntax. Your ONLY valid output is a raw JSON object.",
                         L["agent.plan.jsonRetryStrict"],
                         extraSystemMessages,
-                        maxRecentTurns: 0);
+                        maxRecentTurns: PlanStageRecentTurns);
 
                     string retryResponse = await CallAiWithMessagesAsync(
                         retryMessages,
@@ -1119,11 +1268,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             prompt.AppendLine(L["plan.md.note3"]);
             prompt.AppendLine(L["plan.md.note4"]);
 
+            string markdownPrompt = prompt.ToString();
+            PersistStagePrompt(context, markdownPrompt);
+
             var mdMessages = BuildContextAwareMessages(
                 L["agent.plan.markdownSystemPrompt"],
-                prompt.ToString(),
+                markdownPrompt,
                 extraSystemMessages,
-                maxRecentTurns: 0);
+                maxRecentTurns: PlanStageRecentTurns);
 
             AddLog("INFO", L["agent.log.planGeneratingMd"]);
             string markdown = await CallAiWithToolLoopAsync(
@@ -1165,7 +1317,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         "Re-read the instructions and output ONLY a clean Markdown implementation plan. " +
                         "No DSML, no XML, no tool calls, no function invocations — just the plan document.",
                         extraSystemMessages,
-                        maxRecentTurns: 0);
+                        maxRecentTurns: PlanStageRecentTurns);
 
                     string retryMd = await CallAiWithMessagesAsync(
                         retryMdMessages,
@@ -1249,10 +1401,399 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         }
 
         /// <summary>
+        /// 调整模式：在既有计划上做增量修订，只产出一份「步骤补丁 + plan.md 章节替换」。
+        /// <para>
+        /// 与四阶段全量重跑的区别：不执行发现/对齐/设计，只在一次模型调用内基于
+        /// 原计划 JSON、原 plan.md 正文与用户调整指令产出差异；可直接调用只读工具
+        /// 做定向核对，工具轮数不额外设限，仅受框架全局安全上限约束。
+        /// </para>
+        /// </summary>
+        /// <param name="context">携带 ExistingPlan / ExistingPlanMarkdown / CurrentUserContent 的上下文。</param>
+        /// <param name="ct">取消令牌。</param>
+        /// <returns>
+        /// 成功时返回带新计划的移交结果；解析失败或合并后无任何变更时，
+        /// 返回原计划对应的移交结果且不写盘，保证原计划与原 plan.md 不被清空。
+        /// </returns>
+        private async Task<AgentResult> ExecuteAdjustmentAsync(AgentContext context, CancellationToken ct)
+        {
+            var L = LocalizationService.Instance;
+            var result = new AgentResult { Success = true };
+
+            // 以原计划为合并基线；缺失时退化为仅修改文档
+            var plan = context.ExistingPlan;
+            string originalMarkdown = context.ExistingPlanMarkdown ?? string.Empty;
+
+            string adjustmentPrompt = BuildPlanAdjustmentPrompt(context);
+
+            var messages = BuildContextAwareMessages(
+                L["agent.plan.adjustmentSystemPrompt"],
+                adjustmentPrompt,
+                maxRecentTurns: 0);
+
+            AddLog("INFO", L["agent.log.planAdjustStarted"]);
+
+            int appliedSteps = 0;
+            int appliedEdits = 0;
+            string updatedMarkdown = originalMarkdown;
+
+            try
+            {
+                string response = await CallAiWithToolLoopAsync(
+                    messages,
+                    context.SolutionPath,
+                    ct,
+                    // 调整模式不委派子代理（runSubagent）：只允许直接调用只读工具做定向核对，
+                    // 避免为了改一处计划又触发一整个探索流程；这里不限制工具轮数，
+                    // 仅由框架全局安全上限兜底，保证核对充分而不至于无限循环。
+                    toolWhitelist: CreateReadOnlyFinalTaskToolWhitelist(),
+                    temperature: 0.0,
+                    toolChoiceOverride: "auto",
+                    noToolsReminderAfterFirstToolRound: L["agent.plan.noMoreToolsAfterToolRound"]);
+
+                string json = ExtractJsonFromMarkdown(StripDsmlContent(response));
+                if (!json.TrimStart().StartsWith("{"))
+                {
+                    AddLog("WARN", L["agent.plan.adjustmentParseFailed"]);
+                    return BuildAdjustmentHandoffResult(result, plan);
+                }
+
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (plan != null
+                    && root.TryGetProperty("steps", out var stepsElement)
+                    && stepsElement.ValueKind == JsonValueKind.Array)
+                {
+                    appliedSteps = ApplyStepPatches(plan, stepsElement);
+                }
+
+                if (root.TryGetProperty("markdownEdits", out var editsElement)
+                    && editsElement.ValueKind == JsonValueKind.Array)
+                {
+                    updatedMarkdown = ApplyMarkdownEdits(originalMarkdown, editsElement, out appliedEdits);
+                }
+
+                // ── 兑底：只有在所有章节锚点都没命中时才采用模型给的整篇文档 ──
+                //   不把它当成优先路径：一旦整篇覆盖，用户在 plan.md 里手工补充的内容会被整段冲掉。
+                //   内容与原文档相同时也视为未变更，避开“白复制一遍”的假变更。
+                if (appliedEdits == 0
+                    && root.TryGetProperty("fullMarkdown", out var fullElement)
+                    && fullElement.ValueKind == JsonValueKind.String)
+                {
+                    string? fullMarkdown = fullElement.GetString();
+                    if (ShouldUseFullMarkdownFallback(appliedEdits, fullMarkdown, originalMarkdown))
+                    {
+                        updatedMarkdown = fullMarkdown!;
+                        appliedEdits = 1;
+                        Logger.Warn("[Plan] 调整模式的章节锚点全部未命中，改用 fullMarkdown 兑底");
+                        AddLog("WARN", L["agent.plan.adjustmentFullMarkdownFallback"]);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // 解析/合并失败必须保留原计划与原 plan.md：不写盘、不替换面板
+                Logger.Warn($"[Plan] 调整模式处理失败: {ex.Message}");
+                AddLog("WARN", L["agent.plan.adjustmentParseFailed"]);
+                return BuildAdjustmentHandoffResult(result, plan);
+            }
+
+            if (appliedSteps == 0 && appliedEdits == 0)
+            {
+                AddLog("INFO", L["agent.plan.adjustmentNoChange"]);
+                result.Content = L["agent.plan.adjustmentNoChange"];
+                return BuildAdjustmentHandoffResult(result, plan);
+            }
+
+            if (plan != null && appliedEdits > 0 && !string.IsNullOrWhiteSpace(updatedMarkdown))
+            {
+                string planFilePath = await SavePlanMarkdownAsync(updatedMarkdown, context);
+                plan.PlanFilePath = planFilePath;
+                context.PlanFilePath = planFilePath;
+            }
+
+            if (plan != null)
+            {
+                plan.Source = PlanSource.PlanAgent;
+                result.Plan = plan;
+                result.Content = FormatPlanAsMarkdown(plan);
+
+                // 步骤变了但文档没跟上：任务面板与 plan.md 会不一致。
+                // 必须明确告知用户，否则他会以为计划书也已同步。
+                if (appliedSteps > 0 && appliedEdits == 0)
+                {
+                    string notSynced = string.Format(L["agent.plan.adjustmentMarkdownNotSynced"], appliedSteps);
+                    AddLog("WARN", notSynced);
+                    result.Content += "\n\n" + notSynced;
+                }
+            }
+            else
+            {
+                result.Content = L["agent.plan.adjustmentNoChange"];
+            }
+
+            AddLog("INFO", string.Format(L["agent.plan.adjustmentApplied"], appliedSteps, appliedEdits));
+            return BuildAdjustmentHandoffResult(result, plan);
+        }
+
+        /// <summary>
+        /// 构建调整模式的 user 提示：原计划 JSON、原 plan.md 正文、用户调整要求。
+        /// <para>
+        /// 内容与四阶段提示完全独立：四阶段提示都是「从零设计」口径，
+        /// 直接复用会把模型推回「重新发现 → 重新设计」的全量重跑路径。
+        /// </para>
+        /// </summary>
+        /// <param name="context">提供 ExistingPlan / ExistingPlanMarkdown / CurrentUserContent。</param>
+        /// <returns>完整提示文本。</returns>
+        internal static string BuildPlanAdjustmentPrompt(AgentContext context)
+        {
+            var L = LocalizationService.Instance;
+            var builder = new StringBuilder();
+
+            builder.AppendLine(L["agent.plan.adjustmentUserHeader"]);
+            builder.AppendLine();
+
+            if (context.ExistingPlan != null)
+            {
+                builder.AppendLine(L["agent.plan.adjustmentOriginalPlan"]);
+                builder.AppendLine(JsonSerializer.Serialize(context.ExistingPlan, new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+                    // 保留中文字面量：默认编码器会把中文转成 \uXXXX，
+                    // 既让模型多读一遍转义序列，也让差异对比难以肉眼核对。
+                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                }));
+                builder.AppendLine();
+            }
+
+            if (!string.IsNullOrWhiteSpace(context.ExistingPlanMarkdown))
+            {
+                builder.AppendLine(L["agent.plan.adjustmentOriginalMarkdown"]);
+                builder.AppendLine(context.ExistingPlanMarkdown);
+                builder.AppendLine();
+            }
+
+            // 已确认的探索结论：只在有值时出现，用于避免模型为核对同一批代码再跑一遍工具
+            if (!string.IsNullOrWhiteSpace(context.ExploredFindings))
+            {
+                builder.AppendLine(L["agent.plan.adjustmentFindings"]);
+                builder.AppendLine();
+                builder.AppendLine(context.ExploredFindings);
+                builder.AppendLine();
+            }
+
+            builder.AppendLine(L["agent.plan.adjustmentUserRequest"]);
+            builder.AppendLine(context.CurrentUserContent ?? string.Empty);
+
+            return builder.ToString();
+        }
+
+        /// <summary>
+        /// 给调整结果挂上「建议执行计划」的移交；无有效计划时不挂，避免空计划进入执行链路。
+        /// </summary>
+        /// <param name="result">已填充内容的结果对象。</param>
+        /// <param name="plan">合并后的计划；为空或没有步骤时不设 Handoff。</param>
+        /// <returns>同一个结果对象。</returns>
+        private static AgentResult BuildAdjustmentHandoffResult(AgentResult result, AgentTaskPlan? plan)
+        {
+            var L = LocalizationService.Instance;
+            if (plan == null || plan.Steps.Count == 0)
+                return result;
+
+            result.Handoff = new AgentHandoff
+            {
+                Label = L["plan.handoff.label"],
+                TargetAgent = AgentType.Edit,
+                Prompt = string.Format(L["plan.handoff.promptWithPlan"], plan.Title, plan.Steps.Count),
+                AutoSend = false,
+                ShowContinueOn = true,
+            };
+            return result;
+        }
+
+        /// <summary>
+        /// 以原计划为基础应用步骤补丁。已执行步骤锁定：对其 update/remove 请求降级为保留原样。
+        /// </summary>
+        /// <param name="plan">原计划，就地修改。</param>
+        /// <param name="patches">模型返回的 steps 数组。</param>
+        /// <returns>实际产生变更的步骤数。</returns>
+        internal int ApplyStepPatches(AgentTaskPlan plan, JsonElement patches)
+        {
+            var L = LocalizationService.Instance;
+            int applied = 0;
+
+            foreach (var patch in patches.EnumerateArray())
+            {
+                if (patch.ValueKind != JsonValueKind.Object) continue;
+
+                string op = patch.TryGetProperty("op", out var opElement)
+                    ? (opElement.GetString() ?? "keep")
+                    : "keep";
+                string? stepId = patch.TryGetProperty("stepId", out var idElement)
+                    ? idElement.GetString()
+                    : null;
+                string? title = patch.TryGetProperty("title", out var titleElement)
+                    ? titleElement.GetString()
+                    : null;
+                string? description = patch.TryGetProperty("description", out var descElement)
+                    ? descElement.GetString()
+                    : null;
+
+                if (string.Equals(op, "add", StringComparison.OrdinalIgnoreCase))
+                {
+                    plan.Steps.Add(new AgentStep
+                    {
+                        Index = plan.Steps.Count + 1,
+                        Title = string.IsNullOrWhiteSpace(title) ? L["agent.plan.adjustmentNoChange"] : title!,
+                        Description = string.IsNullOrWhiteSpace(description) ? (title ?? string.Empty) : description!,
+                    });
+                    applied++;
+                    continue;
+                }
+
+                var target = plan.Steps.FirstOrDefault(s => string.Equals(s.StepId, stepId, StringComparison.Ordinal));
+                if (target == null) continue;
+
+                // 锁定规则：已开始或已结束的步骤不参与增删改，避免推翻已完成的执行结果
+                if (target.Status != AgentStepStatus.Pending)
+                {
+                    if (string.Equals(op, "update", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(op, "remove", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Logger.Warn($"[Plan] 调整请求被锁定规则拒绝: {op} {target.StepId} ({target.Status})");
+                        AddLog("WARN", string.Format(L["agent.plan.adjustmentStepLocked"], target.Title));
+                    }
+                    continue;
+                }
+
+                if (string.Equals(op, "remove", StringComparison.OrdinalIgnoreCase))
+                {
+                    plan.Steps.Remove(target);
+                    applied++;
+                }
+                else if (string.Equals(op, "update", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(title)) target.Title = title!;
+                    if (!string.IsNullOrWhiteSpace(description)) target.Description = description!;
+                    applied++;
+                }
+            }
+
+            if (applied > 0)
+            {
+                // 结构变化必须递增修订号：否则 UI 侧的 _renderedPlanRevisions 仍等于旧值，
+                // 增量路径会误判「无变化」而不补出新步骤节点。
+                plan.StructureRevision++;
+
+                var normalized = NormalizePlanStepLimit(plan);
+                if (!ReferenceEquals(normalized, plan))
+                    plan.Steps = normalized.Steps;
+            }
+
+            return applied;
+        }
+
+        /// <summary>
+        /// 判断是否应当启用 fullMarkdown 兑底。
+        /// <para>
+        /// 只在「章节编辑全部未命中」且「兑底内容与原文档确实不同」时成立：
+        /// 前者避免无谓的整篇覆盖（冲掉用户手工补充的内容），后避免把相同内容当作一次变更。
+        /// </para>
+        /// </summary>
+        /// <param name="appliedEdits">已生效的章节替换数量。</param>
+        /// <param name="fullMarkdown">模型提供的整篇文档兑底，可为空。</param>
+        /// <param name="originalMarkdown">原文档正文。</param>
+        /// <returns>应启用兑底时返回 true。</returns>
+        internal static bool ShouldUseFullMarkdownFallback(
+            int appliedEdits, string? fullMarkdown, string originalMarkdown)
+        {
+            if (appliedEdits > 0) return false;
+            if (string.IsNullOrWhiteSpace(fullMarkdown)) return false;
+
+            return !string.Equals(
+                fullMarkdown!.Trim(),
+                (originalMarkdown ?? string.Empty).Trim(),
+                StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 对原 plan.md 应用章节级替换：按 anchor 定位标题行，替换到下一个同级标题之前。
+        /// 锚点不存在时跳过该条，绝不整篇覆盖。
+        /// </summary>
+        /// <param name="original">原文档正文。</param>
+        /// <param name="edits">模型返回的 markdownEdits 数组。</param>
+        /// <param name="appliedCount">输出：实际生效的替换数量。</param>
+        /// <returns>替换后的文档；无生效替换时原样返回。</returns>
+        internal static string ApplyMarkdownEdits(string original, JsonElement edits, out int appliedCount)
+        {
+            appliedCount = 0;
+            if (string.IsNullOrWhiteSpace(original)) return original;
+
+            string document = original;
+
+            foreach (var edit in edits.EnumerateArray())
+            {
+                if (edit.ValueKind != JsonValueKind.Object) continue;
+
+                string? anchor = edit.TryGetProperty("anchor", out var anchorElement)
+                    ? anchorElement.GetString()
+                    : null;
+                string? replaceWith = edit.TryGetProperty("replaceWith", out var replaceElement)
+                    ? replaceElement.GetString()
+                    : null;
+
+                if (string.IsNullOrWhiteSpace(anchor) || replaceWith == null) continue;
+
+                int anchorIndex = document.IndexOf(anchor!.Trim(), StringComparison.Ordinal);
+                if (anchorIndex < 0)
+                {
+                    Logger.Warn($"[Plan] 调整模式的文档锚点未找到，已跳过: {anchor}");
+                    continue;
+                }
+
+                int sectionStart = document.LastIndexOf('\n', Math.Max(0, anchorIndex - 1)) + 1;
+                int nextSection = FindNextSectionStart(document, anchorIndex + anchor.Length);
+
+                string prefix = document.Substring(0, sectionStart);
+                string suffix = nextSection >= 0 ? document.Substring(nextSection) : string.Empty;
+                document = prefix + replaceWith.TrimEnd() + "\n\n" + suffix;
+                appliedCount++;
+            }
+
+            return document;
+        }
+
+        /// <summary>
+        /// 自指定位置向后查找下一个二级标题的行首偏移，用于界定章节替换范围。
+        /// </summary>
+        /// <param name="document">文档正文。</param>
+        /// <param name="fromIndex">起始查找位置。</param>
+        /// <returns>下一个二级标题的行首索引；不存在时返回 -1，表示替换到文档末尾。</returns>
+        internal static int FindNextSectionStart(string document, int fromIndex)
+        {
+            if (fromIndex >= document.Length) return -1;
+
+            int lineStart = document.IndexOf('\n', fromIndex);
+            while (lineStart >= 0 && lineStart + 2 < document.Length)
+            {
+                int candidate = lineStart + 1;
+                if (document[candidate] == '#' && document[candidate + 1] == '#')
+                    return candidate;
+
+                lineStart = document.IndexOf('\n', candidate);
+            }
+
+            return -1;
+        }
+
+        /// <summary>
         /// 将详细计划 Markdown 保存到磁盘。
         /// 存储到 %LocalAppData%\DeepSeekVS\plans\{solution_hash}\plan.md，
         /// 同一解决方案的计划可重复覆盖使用。
         /// </summary>
+        /// <param name="markdown">计划文档正文。</param>
+        /// <param name="context">提供解决方案路径，用于计算落盘子目录。</param>
         /// <returns>保存的文件绝对路径</returns>
         private static async Task<string> SavePlanMarkdownAsync(string markdown, AgentContext context)
         {

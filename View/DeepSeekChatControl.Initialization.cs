@@ -44,24 +44,27 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 OcrService.ConfigureDeepSeekOfficial(null, isOfficialEndpoint: false);
                 OcrService.VisionModelActive = false;
                 SubscribeApiRequestCompletion(null);
-                _apiService?.Dispose();
+                // 同一实例可能同时被 _chatProvider 与 _apiService 引用，只释放一次
+                _chatProvider?.Dispose();
+                _chatProvider = null;
                 _apiService = null;
                 UpdateEndpointCapabilityControls();
                 return;
             }
 
             SubscribeApiRequestCompletion(null);
-            _apiService?.Dispose();
-            _apiService = new DeepSeekProvider(config.ApiKey, config.Model,
-                requestTimeoutSeconds: _options.LlmTimeoutSeconds,
-                baseUrl: config.BaseUrl,
-                isVision: config.IsVision, isCustom: config.IsCustom);
+            // 同一实例可能同时被 _chatProvider 与 _apiService 引用，只释放一次
+            _chatProvider?.Dispose();
+            // 按端点声明的协议创建 Provider：OpenAI Chat 仍为 DeepSeekProvider，其余协议为对应实现。
+            _chatProvider = ChatProviderFactory.Create(config, _options.LlmTimeoutSeconds);
+            // DeepSeek 专有能力（余额/计价/FIM）仅在 OpenAI Chat 协议下可用。
+            _apiService = _chatProvider as DeepSeekProvider;
             ConfigureOcrRuntimeFromSettings();
-            SubscribeApiRequestCompletion(_apiService);
-            _apiService.ConfigureThinking(_options.IsThinkingEnabled, _options.ReasoningEffort);
+            SubscribeApiRequestCompletion(_chatProvider);
+            _chatProvider.ConfigureThinking(_options.IsThinkingEnabled, _options.ReasoningEffort);
 
             // ── 注入前缀缓存管理器（修复：直接 new 的 ApiService 缺少 DI 注入的 PrefixCache）──
-            _apiService.PrefixCache = new PrefixCacheManager();
+            _chatProvider.PrefixCache = new PrefixCacheManager();
 
             // ── 初始化/重建 Agent 工厂（ApiService 重建时必须同步重建）──
             if (_agentFactory != null)
@@ -81,7 +84,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 联网搜索开关只决定 web_search 工具是否加入工具集，此处按当前开关状态同步。
             _builtInToolService.WebSearchEnabled = _webSearchEngine != "Off";
 
-            _agentFactory = new AgentFactory(_apiService, _builtInToolService, _mcpManager, _memoryService);
+            _agentFactory = new AgentFactory(_chatProvider, _builtInToolService, _mcpManager, _memoryService,
+                deepSeekSpecific: _apiService);
             // 默认活跃 Agent 为 AskAgent
             _activeAgent = _agentFactory.AskAgent;
             _activeAgent.PermissionRequested -= OnAgentPermissionRequested;
@@ -399,7 +403,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void SyncApiEndpointFromSettings()
         {
             var config = DeepSeekEndpointResolver.Resolve(_options);
-            _apiService?.UpdateEndpoint(config);
+            _chatProvider?.UpdateEndpoint(config);
             _agentFactory?.InvalidateFullToolSetCache();
             UpdateEndpointCapabilityControls();
             ConfigureOcrRuntimeFromSettings();
@@ -431,7 +435,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             if (_options == null) return;
             // effort 收敛到当前模型声明的范围，避免设置里残留其他模型的档位被直接发出。
-            _apiService?.ConfigureThinking(
+            _chatProvider?.ConfigureThinking(
                 _options.IsThinkingEnabled,
                 ResolveEffortForModel());
         }

@@ -96,7 +96,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
             CancellationTokenSource streamingCts;
             lock (_lock)
             {
-                if (_isGenerating) return;
+                // 重入保护按「当前会话是否在跑」判断：别的会话在后台执行时，
+                // 当前会话应当仍可正常提问，否则一个后台任务会把整个界面锁死。
+                if (IsActiveSessionGenerating()) return;
+
+                // A 阶段仍限制全局单任务：不能静默吞掉输入，必须让用户知道发不出去的原因。
+                if (HasAnyActiveRun())
+                {
+                    StatusLabel.Text = LocalizationService.Instance["agent.status.otherSessionBusy"];
+                    return;
+                }
+
                 streamingCts = CreateNewStreamingCts();
                 _isGenerating = true;
             }
@@ -520,8 +530,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                                 lock (_lock) { _isGenerating = false; }
 
                                 // ── 先清执行中标记，再应用执行期间被延后的解决方案事件 ──
-                                // 顺序不能反：延后事件可能会清空/切换对话，标记必须在旧会话上收尾。
-                                CompleteActiveRunMarker();
+                                // 顺序不能反：延后事件可能会清空/切换对话，标记必须在任务所属会话上收尾。
+                                // 显式传入当前 run：后台执行时 _activeSession 可能已是别的会话，
+                                // 不传会让标记留在错误的会话上，下次加载误报「上次执行被中断」。
+                                CompleteActiveRunMarker(GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun());
                                 await ApplyPendingSolutionChangeIfAnyAsync();
 
                                 if (!TryStartQueuedAppend())
@@ -792,14 +804,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         private void UpdateButtonsState()
         {
+            // 按钮状态按「当前显示会话是否在跑」决定：后台在别的会话执行任务时，
+            // 当前会话不应显示停止按钮，也不应被禁止清空。
+            bool generatingHere = IsActiveSessionGenerating();
+
             SendButton.IsEnabled = true;
-            StopButton.Visibility = _isGenerating ? Visibility.Visible : Visibility.Collapsed;
+            StopButton.Visibility = generatingHere ? Visibility.Visible : Visibility.Collapsed;
             SendButton.Visibility = Visibility.Visible;
             InputTextBox.IsReadOnly = false;
-            ClearButton.IsEnabled = !_isGenerating;
+            ClearButton.IsEnabled = !generatingHere;
 
             // 流式生成结束时刷新消费显示
-            if (!_isGenerating)
+            if (!generatingHere)
             {
                 RefreshConsumptionDisplay();
             }

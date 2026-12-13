@@ -23,7 +23,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public abstract partial class BaseAgent : IDisposable
     {
-        protected readonly DeepSeekProvider _apiService;
+        /// <summary>聊天 Provider（协议无关）。所有请求通过该接口发起，由具体协议实现完成映射。</summary>
+        protected readonly IChatCompletionProvider _apiService;
         protected readonly List<AgentLogEntry> _logs = new();
 
         /// <summary>Agent 元数据定义</summary>
@@ -97,7 +98,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         internal string CurrentActivity { get; private set; } =
             LocalizationService.Instance["agent.currentActivity.notStarted"];
 
-        protected BaseAgent(DeepSeekProvider apiService, AgentType agentType)
+        protected BaseAgent(IChatCompletionProvider apiService, AgentType agentType)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
             Definition = CreateDefinition(agentType);

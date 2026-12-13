@@ -15,20 +15,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public static IServiceCollection AddDeepSeekServices(this IServiceCollection services)
         {
-            // ── 核心 API 服务（延迟初始化 API Key） ──
-            services.AddSingleton<IDeepSeekApiService>(sp =>
+            // ── 核心 API 服务（延迟初始化 API Key）──
+            // 协议由端点配置决定：OpenAI Chat 走 DeepSeekProvider，其余协议走对应实现。
+            services.AddSingleton<IChatCompletionProvider>(sp =>
             {
                 var options = Settings.DeepSeekOptionsPage.Instance;
                 var config = DeepSeekEndpointResolver.Resolve(options);
-                var service = new DeepSeekProvider(config.ApiKey, config.Model,
-                    requestTimeoutSeconds: options?.LlmTimeoutSeconds,
-                    baseUrl: config.BaseUrl,
-                    isVision: config.IsVision, isCustom: config.IsCustom);
+                var provider = ChatProviderFactory.Create(config, options?.LlmTimeoutSeconds);
 
                 // 配置思考模式
                 if (options != null)
                 {
-                    service.ConfigureThinking(
+                    provider.ConfigureThinking(
                         options.IsThinkingEnabled,
                         options.ReasoningEffort);
                 }
@@ -37,11 +35,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 var prefixCache = sp.GetService<IPrefixCacheManager>() as PrefixCacheManager;
                 if (prefixCache != null)
                 {
-                    service.PrefixCache = prefixCache;
+                    provider.PrefixCache = prefixCache;
                 }
 
-                return service;
+                return provider;
             });
+
+            // DeepSeek 专有能力（余额 / FIM / 计价）仅在 OpenAI Chat 协议下可用。
+            services.AddSingleton<IDeepSeekApiService>(sp =>
+                sp.GetRequiredService<IChatCompletionProvider>() as IDeepSeekApiService
+                ?? throw new System.InvalidOperationException(
+                    "当前端点协议不支持 DeepSeek 专有能力（余额 / FIM / 计价），请改用 OpenAI Chat 兼容协议。"));
 
             // ── 文件解析服务（适配器包装静态类） ──
             services.AddSingleton<IFileParserService, FileParserServiceAdapter>();
@@ -49,8 +53,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 编辑补丁服务 ──
             services.AddSingleton<IEditPatchService>(sp =>
             {
-                var apiService = sp.GetRequiredService<IDeepSeekApiService>();
-                return new EditPatchService((DeepSeekProvider)apiService);
+                return new EditPatchService(sp.GetRequiredService<IChatCompletionProvider>());
             });
 
             // ── 上下文管理 ──
@@ -106,11 +109,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── Agent 工厂 ──
             services.AddSingleton<AgentFactory>(sp =>
             {
-                var apiService = sp.GetRequiredService<IDeepSeekApiService>() as DeepSeekProvider;
+                var provider = sp.GetRequiredService<IChatCompletionProvider>();
                 var builtInTools = sp.GetService<IBuiltInToolService>() as BuiltInToolService;
                 var mcpManager = sp.GetService<IMcpManagerService>() as McpManagerService;
 
-                var factory = new AgentFactory(apiService!, builtInTools, mcpManager);
+                var factory = new AgentFactory(
+                    provider, builtInTools, mcpManager, deepSeekSpecific: provider as DeepSeekProvider);
                 return factory;
             });
 

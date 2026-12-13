@@ -100,7 +100,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>计划/步骤状态变更事件（UI 订阅）</summary>
         public event Action<AgentTaskPlan>? PlanUpdated;
 
-        public EditAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Edit) { }
+        public EditAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Edit) { }
 
         #region Agent Definition
 
@@ -186,6 +186,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 + LocalizationService.Instance["system.agent.editBuildTrustRule"]
                 + LocalizationService.Instance["system.agent.editPhaseToolOverride"]
                 + AiPrompts.AgentConclusionStopRule
+                + LocalizationService.Instance["agent.handoff.planExploredFindingsRule"]
                 + LocalizationService.Instance["system.agent.editTaskProgressRule"];
         }
 

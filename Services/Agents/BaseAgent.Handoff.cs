@@ -53,6 +53,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 ChainBack = request.ChainBack,
                 EditSteps = request.EditSteps,
                 GitState = request.GitState,
+                ExploredFindings = request.ExploredFindings,
             };
         }
 
@@ -126,6 +127,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             targetAgent.Context = context;
             context.IsSummaryOnlyHandoff = handoff.IsSummaryOnly;
+            // 无条件赋值（含 null）：每次移交都重置，防止上一次移交的探索结论残留后被 Plan 误当成当前任务的已完成探索
+            context.ExploredFindings = handoff.ExploredFindings;
+
+            // Plan 专用历史窗口不跨 Agent 传递：目标 Agent 需要的是全量历史，
+            // 而不是「Plan 执行起点之后」的那一段；否则 Edit/Build 接手后会丢掉 Plan 之前的对话。
+            context.HistoryWindowStartIndex = -1;
 
             // Handoff 携带的快照是调用方刚刚基于 completedResult 生成的最终版本，
             // 必须优先于 Context 中可能残留的源 Agent 旧快照（例如 build_solution 成功后保存的列表）；

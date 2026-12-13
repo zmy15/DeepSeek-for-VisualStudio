@@ -26,8 +26,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>FIM 代码补全累计 Completion Token 数（独立于聊天统计）</summary>
         long TotalFimCompletionTokens { get; }
 
-        /// <summary>配置思考模式</summary>
-        void ConfigureThinking(bool enabled, string effort = "high");
+        /// <summary>
+        /// 配置思考模式。
+        /// 有意隐藏基接口的同名成员：DeepSeek 需要保留 effort 的默认值语义，
+        /// 实现类通过单个 override 同时满足两个接口。
+        /// </summary>
+        new void ConfigureThinking(bool enabled, string effort = "high");
 
         /// <summary>是否为 DeepSeek 官方端点（决定余额/FIM/thinking 等 DeepSeek 特有功能的可用性）</summary>
         bool IsDeepSeekEndpoint { get; }

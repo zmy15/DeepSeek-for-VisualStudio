@@ -918,6 +918,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 把 Agent 内部阶段提示词（如 Plan 的发现/对齐/设计提示词）写入历史条目。
+        /// <para>
+        /// 写入后 role 为 <c>user</c>，因此能参与 <see cref="ResolveRecentTurnsStartIndex"/> 的 user 边界计数，
+        /// 使后续阶段可以按「最近 N 轮」取到前面阶段提出的要求与工具结果；
+        /// 同时用 <see cref="ContextEntry.IsInternalStagePrompt"/> 与真实用户输入区分。
+        /// </para>
+        /// <para>
+        /// 注意：TurnIndex 固定为 -1，不增加 <see cref="TurnCount"/>，避免污染轮次计数与压缩边界。
+        /// </para>
+        /// </summary>
+        /// <param name="content">阶段提示词文本；为空或全空白时直接忽略。</param>
+        public void AddInternalStageMessage(string content)
+        {
+            if (string.IsNullOrWhiteSpace(content)) return;
+
+            // 复用既有写入路径（role=user、TurnIndex=-1），再把刚追加的条目标记为内部阶段提示词。
+            AddCustomMessage("user", content, -1);
+
+            if (_entries.Count > 0)
+                _entries[_entries.Count - 1].IsInternalStagePrompt = true;
+        }
+
+        /// <summary>
         /// 当前轮次序号（最后一条真实 user 的 TurnIndex）；无真实轮次时返回 -1。
         /// </summary>
         private int CurrentTurnIndex
@@ -1976,6 +1999,99 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 计算「最近 N 轮」的起始条目索引，并把起点下限约束到指定执行起始位置。
+        /// <para>
+        /// 与 <see cref="ResolveRecentTurnsStartIndex"/> 的差异：后者的起点可能早于本次执行开始处，
+        /// 把调用方不打算携带的更早轮次也带进来。本方法保证起点不早于
+        /// <paramref name="minEntryIndex"/>，且必定落在一条 <c>role == "user"</c> 的条目上，
+        /// 避免窗口以 assistant/tool 开头导致上游返回 HTTP 400。
+        /// </para>
+        /// </summary>
+        /// <param name="maxTurns">窗口内最多保留的 user 轮次数；&lt;= 0 表示不限制。</param>
+        /// <param name="minEntryIndex">本次执行开始时的条目数，作为窗口下限。</param>
+        /// <returns>窗口起始索引；返回 -1 表示调用方应改用 <paramref name="minEntryIndex"/> 对应的 user 边界。</returns>
+        public int ResolveRecentTurnsStartIndexFromUser(int maxTurns, int minEntryIndex)
+        {
+            if (maxTurns <= 0) return -1;
+
+            int floor = minEntryIndex < 0 ? 0 : Math.Min(minEntryIndex, _entries.Count);
+            int floorUser = FindNextUserIndex(floor);
+
+            // baseIdx < 0 表示总轮数未超过 N，无需按 N 截断；此时仍不能越过本次执行起点。
+            int baseIdx = ResolveRecentTurnsStartIndex(maxTurns);
+            int start = (baseIdx < 0 || baseIdx < floorUser) ? floorUser : baseIdx;
+
+            // 兜底回退到最近的 user：写入路径可能让起点落在非 user 边界上。
+            for (int i = start; i >= floor && i < _entries.Count; i--)
+            {
+                if (string.Equals(_entries[i].Role, "user", StringComparison.Ordinal))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        /// <summary>
+        /// 自指定索引向后查找第一条 user 条目。
+        /// </summary>
+        /// <param name="fromIndex">起始索引（含）。</param>
+        /// <returns>命中的索引；未找到时返回修正后的 <paramref name="fromIndex"/>，由调用方按兜底处理。</returns>
+        private int FindNextUserIndex(int fromIndex)
+        {
+            if (fromIndex < 0) fromIndex = 0;
+
+            for (int i = fromIndex; i < _entries.Count; i++)
+            {
+                if (string.Equals(_entries[i].Role, "user", StringComparison.Ordinal))
+                    return i;
+            }
+
+            return fromIndex;
+        }
+
+        /// <summary>
+        /// 构建 Plan 专用的历史窗口：起点由 <see cref="ResolveRecentTurnsStartIndexFromUser"/> 决定。
+        /// <para>
+        /// 与 <see cref="BuildApiMessagesRecentTurns"/> 的差异是起点受执行起始位置约束，
+        /// 且起点必定落在 user 边界上——「tool 无对应 assistant 声明」或「assistant 无前置 user」
+        /// 都会让上游直接返回 HTTP 400，因此不从非 user 条目开始切窗。
+        /// </para>
+        /// <para>
+        /// 已知边界：<see cref="BuildApiMessagesCore"/> 在触发上下文压缩时会把起点重置为 0，
+        /// 此时窗口退化为全量历史；压缩已移除前段内容，语义等价，但调用方不应假设返回值一定从指定索引起。
+        /// </para>
+        /// </summary>
+        /// <param name="maxTurns">窗口内最多保留的 user 轮次数。</param>
+        /// <param name="minEntryIndex">本次执行开始时的条目数。</param>
+        /// <returns>历史消息列表；含 system 前缀，不含当前 user 提示词。</returns>
+        public List<ChatApiMessage> BuildApiMessagesPlanWindow(int maxTurns, int minEntryIndex)
+        {
+            int floor = minEntryIndex < 0 ? 0 : Math.Min(minEntryIndex, _entries.Count);
+
+            int start = ResolveRecentTurnsStartIndexFromUser(maxTurns, minEntryIndex);
+            if (start < 0) start = FindNextUserIndex(floor);
+
+            // ── 最后一道防线：起点必须是「会被真正重放的 user」──
+            //   BuildApiMessagesSnapshot 会跳过 Replay==false 与空壳条目；
+            //   若起点处的 user 恰好被跳过，历史首条就会变成 assistant/tool，
+            //   上游会以「assistant 无前置 user」或「tool 无对应声明」直接返回 HTTP 400。
+            //   未找到合格起点时保持原 start：Plan 场景下阶段提示词已落库，必然命中。
+            for (int i = start; i < _entries.Count; i++)
+            {
+                var candidate = _entries[i];
+                if (candidate.Replay
+                    && string.Equals(candidate.Role, "user", StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(candidate.Content))
+                {
+                    start = i;
+                    break;
+                }
+            }
+
+            return BuildApiMessagesCore(start);
+        }
+
+        /// <summary>
         /// 在消息尾部追加子任务提示，保证尾部签名恒为 [user][system]。
         /// <para>
         /// 末尾原为 system 时以新对象替换（不修改原对象），否则直接追加两条。
@@ -2617,6 +2733,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (entries == null || entries.Count == 0)
                 return;
 
+            // 注意：本方法不会删除 user 条目（仅删除无 tool_call_id 的 tool 与空壳 assistant，
+            //       相邻同角色则合并），因此恢复后不会出现「Plan 阶段历史里 user 全丢、只剩 assistant/tool」的情况。
+            //       Plan 历史窗口的 user 边界由 ResolveRecentTurnsStartIndexFromUser 与
+            //       BuildApiMessagesPlanWindow 的可重放 user 兜底共同保证，此处无需额外剔除逻辑。
+
             int removed = 0;
             int backfilled = 0;
             int mergedCount = 0;
@@ -2891,6 +3012,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             /// 重放会与重新生成的那份重复，反而破坏前缀。
             /// </summary>
             public bool Replay { get; set; } = true;
+
+            /// <summary>
+            /// 是否为 Agent 内部阶段提示词（如 Plan 的发现/对齐/设计提示词）。
+            /// 这类条目以 user 角色写入，目的是参与「最近 N 轮」的 user 边界切分，
+            /// 使后续阶段能取到前面阶段的要求；但它们并非真实用户输入，
+            /// 因此需要独立标记，供 UI 历史、标题生成与压缩统计按需排除。
+            /// </summary>
+            public bool IsInternalStagePrompt { get; set; }
         }
 
         #endregion

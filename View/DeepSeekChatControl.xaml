@@ -470,9 +470,19 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
-                                    <TextBlock Text="{Binding Title}"
-                                               FontSize="12"
-                                               TextTrimming="CharacterEllipsis" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <!-- 后台执行中角标：仅作状态提示，不抢焦点、不可点击 -->
+                                        <TextBlock Text="&#x25CF;"
+                                                   FontSize="9"
+                                                   Margin="0,0,4,0"
+                                                   Foreground="#4FC1FF"
+                                                   VerticalAlignment="Center"
+                                                   ToolTip="{Binding RunningBadgeText}"
+                                                   Visibility="{Binding RunningBadgeVisibility}" />
+                                        <TextBlock Text="{Binding Title}"
+                                                   FontSize="12"
+                                                   TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
                                     <TextBlock Text="{Binding LastActiveText}"
                                                Foreground="#888888"
                                                FontSize="10" />

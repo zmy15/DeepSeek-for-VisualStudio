@@ -19,7 +19,21 @@ window.decorateCodeBlocks=function(container){
             pre.insertBefore(label,pre.firstChild);
         }
         if(window.hljs){
-            try{window.hljs.highlightElement(code);}catch(e){}
+            try{
+                if(lang){
+                    // 有显式语言标注：按标注高亮
+                    window.hljs.highlightElement(code);
+                }else{
+                    // 无语言标注的代码块走自动探测，而 diff 语法会把任何「- / + 开头的行」
+                    // 当成删除/新增行，导致普通提交信息、要点列表被染成红绿；
+                    // 因此探测结果为 diff/patch 时直接放弃高亮。
+                    var r=window.hljs.highlightAuto(code.textContent);
+                    if(r&&r.language!=='diff'&&r.language!=='patch'){
+                        code.innerHTML=r.value;
+                        code.classList.add('hljs');
+                    }
+                }
+            }catch(e){}
         }
         // Copy button
         var copyBtn=document.createElement('button');

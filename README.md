@@ -188,12 +188,21 @@ a custom OpenAI-compatible endpoint can be configured instead.
    two connection modes under the **Model Settings** category:
    - **DeepSeek official models (default):** fill in `01. DeepSeek API Key` only and leave
      `02. API Endpoint (Base URL)` empty — the model list is fetched from the official catalog automatically.
-   - **Custom OpenAI-compatible endpoint:** enter the endpoint URL in `02. API Endpoint (Base URL)`
-     (for example `https://api.example.com/v1`) and its key in `03. API Key (Custom Endpoint)`, then add
-     models under `05. Model Settings` (**+ Add model** → **Fetch from endpoint...**, or type the model names
-     manually) and pick an entry suffixed with **(Custom)** in `06. Selected Model` or the chat dropdown.
+   - **Custom endpoint (three wire protocols):** enter the endpoint URL in `02. API Endpoint (Base URL)`,
+     its key in `03. API Key (Custom Endpoint)`, then pick the wire protocol in the endpoint manager's
+     **Protocol** dropdown:
+     - **OpenAI Chat compatible (default)** — `chat/completions`, e.g. `https://api.example.com/v1`;
+     - **Anthropic Messages** — `messages`, e.g. `https://api.anthropic.com/v1` (`x-api-key` auth, `max_tokens` defaults to 4096);
+     - **OpenAI Responses** — `responses`, e.g. `https://api.openai.com/v1` (system messages fold into `instructions`).
+     Then add models under `05. Model Settings` (**+ Add model** → **Fetch from endpoint...**, or type the model
+     names manually) and pick an entry suffixed with **(Custom)** in `06. Selected Model` or the chat dropdown.
      Setting the endpoint enables custom mode by default, so requests use that endpoint's key and models
      (you can still switch back to an official model in the chat dropdown).
+
+     > Known limits for the new protocols: the DeepSeek conversation-title extension is not supported;
+     > Responses always uses `store: false` and never keeps server-side conversation state; balance and
+     > pricing remain DeepSeek-official-only (session usage still reports token counts); inline completion
+     > (FIM) still targets OpenAI Chat compatible endpoints.
 
    Use `04. Test Connection` to verify whichever endpoint, model, and key are currently active.
    Both keys are stored in **Visual Studio Credential Storage**, not in plain text in the settings store.

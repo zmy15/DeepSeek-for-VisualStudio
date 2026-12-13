@@ -692,7 +692,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 StopConversationElapsedTimer();
 
                 // ── 收尾执行中标记（取消/异常同样要清，否则下次加载会误报"中断"）──
-                CompleteActiveRunMarker();
+                // 显式传入当前 run：后台执行时 _activeSession 可能已是别的会话，
+                // 不传会让标记留在错误的会话上。
+                CompleteActiveRunMarker(GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun());
                 await ApplyPendingSolutionChangeIfAnyAsync();
 
                 if (!TryStartQueuedAppend())
@@ -973,7 +975,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ChatMessage assistantMsg;
             lock (_lock)
             {
-                if (_isGenerating)
+                if (IsActiveSessionGenerating())
                 {
                     _ = Task.Run(async () =>
                     {
@@ -1107,7 +1109,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             lock (_lock)
             {
-                if (_isGenerating)
+                if (IsActiveSessionGenerating())
                 {
                     _ = Task.Run(async () =>
                     {
@@ -1202,7 +1204,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             CancellationTokenSource editCts;
             lock (_lock)
             {
-                if (_isGenerating) return;
+                // 重入保护按「当前会话是否在跑」判断：别的会话在后台执行时，
+                // 当前会话应当仍可正常编辑重发，否则一个后台任务会锁死整个界面。
+                if (IsActiveSessionGenerating()) return;
                 editCts = CreateNewStreamingCts();
                 _isGenerating = true;
             }
@@ -1640,7 +1644,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             lock (_lock)
             {
-                if (_isGenerating)
+                if (IsActiveSessionGenerating())
                 {
                     _ = Task.Run(async () =>
                     {

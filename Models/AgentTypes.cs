@@ -87,6 +87,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public AgentGitStateSnapshot? GitState { get; set; }
 
         /// <summary>
+        /// 移交前已完成的代码库探索结论（可选）。
+        /// 仅对 Plan 目标有意义：PlanAgent 探索阶段据此跳过重复探索，只补齐未覆盖的空白点。
+        /// 为空表示移交方未做探索。
+        /// </summary>
+        public string? ExploredFindings { get; set; }
+
+        /// <summary>
         /// 是否为只读终态总结移交。目标 Agent 只能生成最终回复，不能调用工具或再次移交。
         /// </summary>
         public bool IsSummaryOnly { get; set; }
@@ -306,6 +313,77 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         }
 
         /// <summary>
+        /// 移交方在 request_handoff 中填写的「移交前已完成的代码库探索结论」。
+        /// PlanAgent 的探索阶段据此判断是否还需继续探索：非空时直接复用这些结论，
+        /// 只针对其未覆盖的空白点调用 runSubagent，避免移交前后重复探索同一区域。
+        /// 为空表示移交方未做探索，Plan 需自行从零开始。
+        /// <para>
+        /// 生效边界：用户直接 @plan 路径下 _entries 中没有 Plan 阶段历史，仍需由 View 层
+        /// 从会话历史提取并写入本字段；移交路径则由 request_handoff 自带。
+        /// 历史窗口可用后本字段仍保留：它承载的是「移交前的探索结论摘要」，
+        /// 与逐条历史不等价，且能避免模型在历史中反复翻阅已确认的内容。
+        /// </para>
+        /// </summary>
+        [JsonIgnore]
+        public string? ExploredFindings { get; set; }
+
+        /// <summary>
+        /// 本次 Plan 调用是否只是对既有计划做增量修订。
+        /// 为 true 时 PlanAgent 跳过发现/对齐/设计三阶段，直接进入单次受限修订；
+        /// 为 false 时行为与四阶段全量重跑完全一致。
+        /// 由 View 层在确认「调整意图命中 且 原计划可得」后置位。
+        /// </summary>
+        [JsonIgnore]
+        public bool IsPlanAdjustment { get; set; }
+
+        /// <summary>
+        /// 待调整的原计划（结构化步骤表，含 StepId 与执行状态）。
+        /// 优先来自会话历史中的 PlanJson；缺少时由 plan.md 的步骤行尽力重建。
+        /// 与 <see cref="ActivePlan"/> 分开保存，避免污染 Edit 路径恢复的计划对象。
+        /// </summary>
+        [JsonIgnore]
+        public AgentTaskPlan? ExistingPlan { get; set; }
+
+        /// <summary>
+        /// 待调整的原 plan.md 正文，作为章节级局部替换的对照基线。
+        /// 为空表示磁盘上没有计划文档，此时只能更新任务列表。
+        /// </summary>
+        [JsonIgnore]
+        public string? ExistingPlanMarkdown { get; set; }
+
+        /// <summary>
+        /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终总结原文」。
+        /// PlanAgent 的探索阶段据此承接已有结论：不重新询问用户已确认过的内容，
+        /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮总结。
+        /// <para>
+        /// 与 <see cref="ExploredFindings"/> 语义不同，不可混用：本字段是对话结论，
+        /// 后者是代码库探索事实；且后者在 request_handoff 移交时会被无条件重置，
+        /// 本字段只服务用户直接 @plan 路径，不参与任何移交重置。
+        /// </para>
+        /// <para>
+        /// 定位：它是历史窗口可用时的补充信息，不再是跨阶段上下文的唯一来源——
+        /// Plan 四个阶段已通过 <see cref="HistoryWindowStartIndex"/> 共享历史窗口，
+        /// 能看到上一轮对话与工具结果；本字段只用于弥补「进入 Plan 之前那一轮不在窗口内」的缺口。
+        /// </para>
+        /// </summary>
+        [JsonIgnore]
+        public string? PreviousTurnSummary { get; set; }
+
+        /// <summary>
+        /// 历史窗口起点下限（_entries 条目索引）。
+        /// 取值 &gt;= 0 时，<see cref="BaseAgent.BuildContextAwareMessages"/> 构建请求会改用
+        /// Plan 专用窗口（起点不早于该索引，且落在 user 边界上）；取值 -1（默认）表示不启用，
+        /// 走原有 <c>BuildApiMessagesRecentTurns</c> 行为。
+        /// <para>
+        /// PlanAgent 在 <c>ExecuteAsync</c> 开始时写入本次执行的条目数，四个阶段共用同一值，
+        /// 从而保证「阶段间共享历史」不会把用户进入 Plan 之前的主会话轮次也带进来。
+        /// 窗口从该索引起算一直到当前末尾，<b>不设轮数上限</b>。
+        /// </para>
+        /// </summary>
+        [JsonIgnore]
+        public int HistoryWindowStartIndex { get; set; } = -1;
+
+        /// <summary>
         /// UI 层已写入 ContextManager 的当前轮原始 user 内容。
         /// Agent 构建请求时用它确认当前 user 已在标准多轮历史中，避免重复包装。
         /// </summary>
@@ -460,6 +538,12 @@ namespace DeepSeek_v4_for_VisualStudio.Models
 
         /// <summary>委派给目标 Agent 的任务描述</summary>
         public string TaskDescription { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 移交前已完成的代码库探索结论（可选，由 request_handoff 的 exploredFindings 传入）。
+        /// 仅当目标为 Plan 时有意义：PlanAgent 用它跳过重复探索，直接进入规划。
+        /// </summary>
+        public string? ExploredFindings { get; set; }
 
         /// <summary>是否自动执行（不等待用户确认）</summary>
         public bool AutoSend { get; set; }
