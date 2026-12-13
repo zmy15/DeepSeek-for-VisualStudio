@@ -1058,6 +1058,13 @@ public class ChatHtmlServiceTests
 
         // 没有描述的选项不追加多余分隔符
         js.Should().NotContain("仅当前<span");
+
+        // 单选按钮须支持再次点击取消：mousedown 记录点击前选中态、click 捕获阶段取消勾选，
+        // 否则用户误选后无法取消，只能跳过整题（会连文本框一起清空）
+        js.Should().Contain("div.addEventListener('mousedown'");
+        js.Should().Contain("__aqWasChecked");
+        js.Should().Contain("t.checked=false");
+        js.Should().Contain("},true);", "取消逻辑需注册在捕获阶段，避免被外层委托拦掉");
     }
 
     [Fact]

@@ -2147,6 +2147,8 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
         /// 多个问题合并为一个卡片，并按「一页一题」分页显示：用箭头在题目间切换，
         /// 提交按钮只在最后一题出现（回答在提交时统一收集）。
         /// 左上角关闭按钮放弃整组提问；页脚「跳过本题」只跳过当前问题。
+        /// 单选按钮支持再次点击取消勾选：取消后该项不计入 selectedOptions，
+        /// 该题仍以剩余勾选项或自由文本作答，便于用户误选后只用文本框回答。
         /// </summary>
         public static string BuildAskQuestionsJs(AgentQuestionRequest request)
         {
@@ -2269,6 +2271,35 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
             var page=e.target&&e.target.closest?e.target.closest('.aq-page'):null;
             if(page)page.removeAttribute('data-skipped');
         }});
+        // 「可取消的单选」：HTML 原生 radio 选中后无法点掉，误选只能跳过整题（并清空文本）。
+        // 这里在 mousedown 阶段记录点击前的选中态——因为点击 label 时浏览器会在默认动作里
+        // 先把内部 radio 置为 selected 再派发 click 到 input，届时 checked 已变成 true，
+        // 只能在 click 之前把「原本是否已选中」记下来。
+        div.addEventListener('mousedown',function(e){{
+            var t=e.target;
+            if(!t||!t.closest)return;
+            var page=t.closest('.aq-page');
+            if(!page)return;
+            var input=(t.tagName==='INPUT'&&t.type==='radio')?t:null;
+            if(!input){{var lb=t.closest('label');if(lb)input=lb.querySelector('input[type=radio]');}}
+            if(!input)return;
+            // 同组内只标记被点的那个元素，避免上一次点击的残留标记误触发取消。
+            var checked=page.querySelectorAll('input[type=radio]:checked');
+            for(var i=0;i<checked.length;i++)checked[i].__aqWasChecked=(checked[i]===input);
+        }},true);
+        div.addEventListener('click',function(e){{
+            var t=e.target;
+            // 只处理 target 就是 radio 的 click：点 label 时浏览器最终会把 click 转发给 input，
+            // 那一刻才是真正的「选中动作」终点，在这里取消才不会被默认行为再选回去。
+            if(!t||t.tagName!=='INPUT'||t.type!=='radio')return;
+            if(!t.__aqWasChecked)return;
+            t.__aqWasChecked=false;
+            if(!t.checked)return;
+            t.checked=false;
+            // checked 由脚本改动不会触发 change，需手动清掉「已跳过」标记。
+            var page=t.closest('.aq-page');
+            if(page)page.removeAttribute('data-skipped');
+        }},true);
 
         var container=document.getElementById('chat-container');
         if(!container){{window.__sendToHost({{type:'diagnostic',msg:'questions:chat-container not found'}});return;}}
