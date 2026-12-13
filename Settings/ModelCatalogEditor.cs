@@ -1306,9 +1306,15 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             _updatingFields = true;
             try
             {
-                _nameBox.Enabled = index >= 0;
-                _baseUrlBox.Enabled = index >= 0;
-                _apiKeyBox.Enabled = index >= 0;
+                // 仅在真正切换选中项时才改 Enabled：把 TextBox 的 Enabled 置 false 会立刻夺走
+                // 键盘焦点，若每次刷新都无脑赋值，用户打字中途就会被打断（只能一个字一个字地点）。
+                bool hasSelection = index >= 0;
+                if (_nameBox.Enabled != hasSelection)
+                    _nameBox.Enabled = hasSelection;
+                if (_baseUrlBox.Enabled != hasSelection)
+                    _baseUrlBox.Enabled = hasSelection;
+                if (_apiKeyBox.Enabled != hasSelection)
+                    _apiKeyBox.Enabled = hasSelection;
                 if (index < 0)
                 {
                     _nameBox.Clear();
@@ -1375,11 +1381,26 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                 return;
 
             var endpoint = _endpoints[index];
-            endpoint.Name = _nameBox.Text.Trim();
-            endpoint.BaseUrl = _baseUrlBox.Text.Trim();
-            endpoint.ApiKey = _apiKeyBox.Text.Trim();
+            // 编辑过程中保留输入框原始文本：若在此 Trim 会把空格吃掉并回写 Text，
+            // 光标因此被重置到开头，用户表现为越打越乱。Trim 统一留到保存时处理。
+            endpoint.Name = _nameBox.Text;
+            endpoint.BaseUrl = _baseUrlBox.Text;
+            endpoint.ApiKey = _apiKeyBox.Text;
             endpoint.Protocol = GetSelectedProtocol();
-            UpdateEndpointListItem(index);
+
+            // ListBox.Items[i] 的赋值实现是「删旧项 + 插新项」，替换当前选中项期间
+            // SelectedIndex 会短暂变为 -1，进而触发 SelectedIndexChanged →
+            // LoadSelectedEndpoint 把输入框 Enabled 置 false 并 Clear，导致每输入
+            // 一个字符就丢焦点、只能再点一下才能继续。这里复用同一把重入锁屏蔽回填。
+            _updatingFields = true;
+            try
+            {
+                UpdateEndpointListItem(index);
+            }
+            finally
+            {
+                _updatingFields = false;
+            }
         }
 
         /// <summary>按协议值选中下拉项；找不到时回退到默认协议。</summary>
