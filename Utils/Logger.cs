@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -251,13 +252,31 @@ namespace DeepSeek_v4_for_VisualStudio.Utils
         }
 
         /// <summary>
+        /// 允许写入的专题日志前缀白名单（如 "applypatch"）。
+        /// 默认为空集合：专题日志一律不落盘。
+        /// </summary>
+        /// <remarks>
+        /// 专题日志不受 <see cref="LogLevel"/> 控制，且按天新开文件持续追加；
+        /// applypatch-*.log 每天可累积数百 KB～数 MB（原始补丁全文是主要来源），
+        /// 长期运行只会不断膨胀。
+        /// 需要追踪补丁应用问题时，把 "applypatch" 加入本集合重新编译即可，调用点无需改动。
+        /// </remarks>
+        private static readonly HashSet<string> EnabledTopicLogPrefixes =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
         /// 写入独立日志文件（用于专题日志如 applypatch）。不受 LogLevel 控制。
         /// 文件位于 LogDirectory，按日期命名：{fileNamePrefix}-{yyyy-MM-dd}.log。
+        /// 注意：默认关闭，仅当前缀存在于 <see cref="EnabledTopicLogPrefixes"/> 时才会落盘。
         /// </summary>
         /// <param name="fileNamePrefix">文件名前缀（如 "applypatch"）</param>
         /// <param name="message">日志内容（自动追加时间戳和换行）</param>
         public static void LogToFile(string fileNamePrefix, string message)
         {
+            // 前缀不在白名单内直接返回：调用点无需改动，两个 ApplyPatchTool 的 9 处调用同时失效。
+            // 守卫放在 try 之外，避免为此执行 EnsureLogDirectory 与文件 IO。
+            if (!EnabledTopicLogPrefixes.Contains(fileNamePrefix)) return;
+
             try
             {
                 EnsureLogDirectory();
