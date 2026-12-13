@@ -137,6 +137,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Logger.Warn($"[AgentHandoff] 已有任务在执行，忽略重复的 Handoff 触发 (target={targetAgent})");
                 return;
             }
+            FinishStaleActiveSessionRunIfIdle();
+            if (IsRunInProgress() || HasAnyActiveRun())
+            {
+                Logger.Warn($"[AgentHandoff] 运行态仍被占用，忽略 Handoff 触发 (target={targetAgent})");
+                UpdateButtonsState();
+                return;
+            }
 
             // ── 单轮 Cache 统计快照：本次 Handoff 执行开始时的累计值 ──
             _apiService?.TakeCacheSnapshot();
@@ -179,6 +186,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             UpdateButtonsState();
 
             CancellationTokenSource? handoffCts = null;
+            AgentRun? handoffRun = null;
             try
             {
                 // ── 立即消费持久化的 Handoff ──
@@ -237,6 +245,23 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     _messages.Add(thinkingMsg);
                 }
+                var newRun = new AgentRun(
+                    _activeSession!.Id,
+                    _activeSession,
+                    thinkingMsg,
+                    AgentType.Edit);
+                if (!TryRegisterRun(newRun))
+                {
+                    lock (_lock)
+                    {
+                        _isGenerating = false;
+                        thinkingMsg.IsStreaming = false;
+                    }
+                    StatusLabel.Text = LocalizationService.Instance["agent.status.otherSessionBusy"];
+                    UpdateButtonsState();
+                    return;
+                }
+                handoffRun = newRun;
                 // 锚定到消息对象本身：消息列表若被整体替换（加载会话/解决方案重载），
                 // 下标会失效，锚点可让后续写回安全失败而不是改错消息。
                 SetAgentStreamingTarget(_messages.Count - 1);
@@ -686,6 +711,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                 }
                 catch { }
+                var runToFinish = handoffRun;
+                FinishAgentRun(runToFinish);
                 lock (_lock) { _isGenerating = false; }
                 if (handoffCts != null)
                     DisposeStreamingCts(handoffCts);
@@ -694,7 +721,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 收尾执行中标记（取消/异常同样要清，否则下次加载会误报"中断"）──
                 // 显式传入当前 run：后台执行时 _activeSession 可能已是别的会话，
                 // 不传会让标记留在错误的会话上。
-                CompleteActiveRunMarker(GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun());
+                CompleteActiveRunMarker(runToFinish);
                 await ApplyPendingSolutionChangeIfAnyAsync();
 
                 if (!TryStartQueuedAppend())

@@ -657,14 +657,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
             handoff.IsChainBackContinuation = true;
         }
 
-        private async Task RunAgentWorkflowAsync(
+        private async Task<AgentRun?> RunAgentWorkflowAsync(
             string userText,
             string fileContext = "",
             AgentRoutingResult? routing = null,
             List<ChatContentPart>? visionContent = null,
             string? currentUserContent = null)
         {
-            if (_activeAgent == null || _agentFactory == null) return;
+            if (_activeAgent == null || _agentFactory == null) return null;
             string? workflowSessionId = _activeSession?.Id;
             ChatSession? workflowSession = _activeSession;
             string? titleFirstUserMessage = _pendingAiTitle ? _firstUserMessageForTitle : null;
@@ -677,6 +677,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             bool parallelMemoryExtractionStarted = false;
             bool executingPlanFromText = routing?.TargetAgent == AgentType.Edit
                 && _pendingHandoff?.TargetAgent == AgentType.Edit;
+            AgentRun? registeredRun = null;
 
             // ── 单轮 Cache 统计快照：本次问答开始时的累计值 ──
             _apiService?.TakeCacheSnapshot();
@@ -912,8 +913,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         lock (_lock) { _isGenerating = false; }
                         UpdateButtonsState();
                         Logger.Warn("[AgentRun] 已有任务在执行，拒绝启动第二个任务");
-                        return;
+                        return null;
                     }
+                    registeredRun = newRun;
 
                     // 重新绑定流式目标：此时注册表已有该 run，锚点才能绑定到它。
                     SetAgentStreamingTarget(_agentStreamingMsgIndex);
@@ -1549,6 +1551,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // ── 一次回答结束后根据需要自动记录 memory（与 Handoff 路径共用）──
             if (!parallelMemoryExtractionStarted)
                 TryScheduleAutoMemoryRecord();
+
+            // 任务真正结束后立即退出全局运行态注册表；如果一直保留 IsActive=true，
+            // 下一轮发送会被 HasAnyActiveRun() 拦截，表现为状态栏“就绪”但无法发消息。
+            FinishAgentRun(registeredRun);
+            return registeredRun;
         }
 
         /// <summary>

@@ -786,6 +786,34 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 标记运行态结束并移出注册表。所有执行入口都必须在 finally 中调用，
+        /// 否则残留的 IsActive=true 会阻止下一轮消息发送。
+        /// </summary>
+        private void FinishAgentRun(AgentRun? run)
+        {
+            if (run == null) return;
+
+            run.MarkFinished();
+            TryRemoveRun(run.SessionId, out _);
+        }
+
+        /// <summary>
+        /// 控件已空闲、但当前会话仍有运行态时，回收上一轮遗留的注册记录。
+        /// 这既是发送入口的兼容修复，也覆盖旧版本升级后内存中已经存在的卡死状态。
+        /// </summary>
+        private AgentRun? FinishStaleActiveSessionRunIfIdle()
+        {
+            if (IsRunInProgress()) return null;
+
+            var run = GetRunBySessionId(_activeSession?.Id);
+            if (run?.IsActive != true) return null;
+
+            Logger.Warn($"[AgentRun] 检测到已结束但仍激活的残留运行态，自动回收: session={run.SessionId}");
+            FinishAgentRun(run);
+            return run;
+        }
+
+        /// <summary>
         /// 取当前活跃的运行态（A 阶段至多一个）。
         /// </summary>
         /// <returns>存在活跃 run 时返回它，否则返回 null。</returns>

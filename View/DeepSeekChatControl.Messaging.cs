@@ -80,6 +80,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 return;
             }
 
+            // _isGenerating 已为 false 时，本会话仍在注册表里的运行态只能是上一轮
+            // 未完成注销的残留。先自动回收，避免用户必须重启 VS 才能继续发送。
+            if (FinishStaleActiveSessionRunIfIdle() != null)
+                UpdateButtonsState();
+
             // 编辑模式
             if (_pendingEditMsgIndex >= 0 && !isQueuedAppend)
             {
@@ -504,20 +509,24 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         var capturedRoute = routing;
                         var capturedMsgIdx = capturedUserMsgIndex;
                         var capturedCurrentUserContent = fullUserContent;
+                        var capturedSessionId = _activeSession?.Id;
 
                         // ── 记录"本轮执行中"标记：崩溃/强杀后可从磁盘识别未收尾任务 ──
                         BeginActiveRunMarker();
 
                         _ = Task.Run(async () =>
                         {
+                            AgentRun? workflowRun = null;
+                            bool workflowReturned = false;
                             try
                             {
-                                await RunAgentWorkflowAsync(
+                                workflowRun = await RunAgentWorkflowAsync(
                                     capturedUserText,
                                     capturedFileContext,
                                     capturedRoute,
                                     capturedVisionContent,
                                     capturedCurrentUserContent);
+                                workflowReturned = true;
                                 RecordAgentFileChanges(capturedMsgIdx);
                             }
                             catch (Exception ex)
@@ -527,13 +536,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             finally
                             {
                                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                                var runToFinish = workflowRun;
+                                if (!workflowReturned)
+                                    runToFinish ??= GetRunBySessionId(capturedSessionId);
+                                FinishAgentRun(runToFinish);
                                 lock (_lock) { _isGenerating = false; }
 
                                 // ── 先清执行中标记，再应用执行期间被延后的解决方案事件 ──
                                 // 顺序不能反：延后事件可能会清空/切换对话，标记必须在任务所属会话上收尾。
                                 // 显式传入当前 run：后台执行时 _activeSession 可能已是别的会话，
                                 // 不传会让标记留在错误的会话上，下次加载误报「上次执行被中断」。
-                                CompleteActiveRunMarker(GetRunBySessionId(_activeSession?.Id) ?? GetAnyActiveRun());
+                                CompleteActiveRunMarker(runToFinish);
                                 await ApplyPendingSolutionChangeIfAnyAsync();
 
                                 if (!TryStartQueuedAppend())
