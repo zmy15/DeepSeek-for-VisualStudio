@@ -40,7 +40,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// </summary>
         /// <param name="systemPrompt">Agent 专属行为指令（不含共享前缀）</param>
         /// <param name="userPrompt">当前的用户消息/步骤描述</param>
-        /// <param name="maxRecentTurns">注入对话历史的最近轮次数（0 = 不注入，默认不限制）</param>
+        /// <param name="maxRecentTurns">
+        /// 注入对话历史的最近轮次数（0 = 不注入，默认不限制）。
+        /// Plan 已改为传 <c>PlanStageRecentTurns</c>（当前为 <c>int.MaxValue</c>，即不设轮数上限，
+        /// 实际范围由 <see cref="AgentContext.HistoryWindowStartIndex"/> 从 Plan 执行起点起算）；
+        /// 「0 = 不注入」的约定仅对未启用阶段共享的 Agent 生效。
+        /// </param>
         /// <returns>按缓存优化顺序排列的消息列表</returns>
         protected List<ChatApiMessage> BuildContextAwareMessages(
             string systemPrompt,
@@ -156,7 +161,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             if (ctxManager != null && !ctxManager.IsEmpty && maxRecentTurns > 0)
             {
-                var recentMessages = ctxManager.BuildApiMessagesRecentTurns(maxRecentTurns);
+                // ── 拼接顺序约束（Prefix Cache 依赖）──
+                //   最终 messages 顺序恒为：
+                //     [稳定 system 前缀] → [历史窗口] → [volatile 临时 system] → [当前 user] → [Agent 提示词]
+                //   其中「稳定 system 前缀」与「历史窗口的前段」是各阶段可共享的公共前缀，
+                //   volatile 块与当前 user 提示词按阶段变化。因此任何阶段私有的内容（如阶段提示词、
+                //   易变上下文）都不得插入到历史窗口之前，否则会把缓存命中边界提前切断。
+                //
+                // HistoryWindowStartIndex >= 0 时改用 Plan 专用窗口：起点不早于本次执行开始处，
+                // 且必定落在 user 边界上，避免窗口以 assistant/tool 开头导致上游返回 HTTP 400。
+                var recentMessages = Context != null && Context.HistoryWindowStartIndex >= 0
+                    ? ctxManager.BuildApiMessagesPlanWindow(maxRecentTurns, Context.HistoryWindowStartIndex)
+                    : ctxManager.BuildApiMessagesRecentTurns(maxRecentTurns);
                 if (recentMessages.Count > 0)
                 {
                     // [0]=稳定 system（共享前缀+固定提示词），[1]=可选动态块，[2..]=历史

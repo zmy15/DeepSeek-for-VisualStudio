@@ -768,6 +768,33 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         return null;
                     },
                 };
+                // ── 用户直接 @plan：把两类「已有信息」带入 Plan 的独立上下文 ──
+                //   ① ExploredFindings：历史里探索类工具产出的代码事实
+                //   ② PreviousTurnSummary：上一轮 assistant 的最终结论
+                //   Plan 各阶段均以 maxRecentTurns: 0 构建请求，看不到会话历史，
+                //   因此这里只把它们提取成字符串字段注入，不注入任何对话消息。
+                //   有移交方的路径由 request_handoff 自带 exploredFindings，此处不介入。
+                if (routing?.TargetAgent == AgentType.Plan && _contextManager != null)
+                {
+                    var historyForPlan = _contextManager.GetFullContext();
+                    if (historyForPlan != null && historyForPlan.Count > 0)
+                    {
+                        string exploredFindings =
+                            Services.Agents.PlanAgent.ExtractDiscoveryContextFromMessages(historyForPlan);
+                        // 空结果不赋值：保持 null 让 Plan 明确知道“未做过探索”而从零开始。
+                        if (!string.IsNullOrWhiteSpace(exploredFindings))
+                            context.ExploredFindings = exploredFindings;
+
+                        // 上一轮最终总结：取最后一条非空 assistant 消息，按原文完整传入。
+                        // 不做长度截断：结论、后续建议与遗留问题可能出现在任意位置，截断会直接丢失信息。
+                        var lastAssistant = historyForPlan.LastOrDefault(
+                            m => m.Role == "assistant" && !string.IsNullOrWhiteSpace(m.Content));
+                        string? previousTurnSummary = lastAssistant?.Content?.Trim();
+                        if (!string.IsNullOrEmpty(previousTurnSummary))
+                            context.PreviousTurnSummary = previousTurnSummary;
+                    }
+                }
+
                 if (requestOfficialConversationTitle)
                 {
                     ChatSession titleTargetSession = workflowSession!;

@@ -20,7 +20,8 @@ public class RequestHandoffToolTests
     /// </summary>
     private static Dictionary<string, JsonElement> BuildArgs(
         JsonElement? editSteps = null,
-        JsonElement? gitState = null)
+        JsonElement? gitState = null,
+        JsonElement? exploredFindings = null)
     {
         var args = new Dictionary<string, JsonElement>
         {
@@ -34,6 +35,9 @@ public class RequestHandoffToolTests
 
         if (gitState.HasValue)
             args["gitState"] = gitState.Value;
+
+        if (exploredFindings.HasValue)
+            args["exploredFindings"] = exploredFindings.Value;
 
         return args;
     }
@@ -220,6 +224,36 @@ public class RequestHandoffToolTests
         schema.TryGetProperty("properties", out var properties).Should().BeTrue();
         properties.TryGetProperty("chainBack", out var chainBack).Should().BeTrue();
         chainBack.GetProperty("type").GetString().Should().Be("boolean");
+    }
+
+    #endregion
+
+    #region Execute — exploredFindings 归一化
+
+    /// <summary>
+    /// exploredFindings 只传空白字符时应归一为 null：
+    /// 空串会让 Plan 误判为「已有探索结论」而跳过必要的探索。
+    /// </summary>
+    [Fact]
+    public async Task Execute_WithWhitespaceExploredFindings_NormalizesToNull()
+    {
+        var args = BuildArgs(exploredFindings: JsonSerializer.SerializeToElement("   "));
+
+        var request = await RunExecuteAsync(args);
+
+        request.ExploredFindings.Should().BeNull();
+    }
+
+    /// <summary>exploredFindings 传正常文本时保留内容并去掉首尾空白。</summary>
+    [Fact]
+    public async Task Execute_WithExploredFindings_TrimsValue()
+    {
+        var args = BuildArgs(exploredFindings: JsonSerializer.SerializeToElement(
+            "  AuthService.cs:42 处理登录；UserRepository.cs 查询用户  "));
+
+        var request = await RunExecuteAsync(args);
+
+        request.ExploredFindings.Should().Be("AuthService.cs:42 处理登录；UserRepository.cs 查询用户");
     }
 
     #endregion

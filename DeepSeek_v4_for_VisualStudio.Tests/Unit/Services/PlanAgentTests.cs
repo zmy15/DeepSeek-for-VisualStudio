@@ -211,6 +211,74 @@ public class PlanAgentTests
         result.Should().Contain("D:\\Code\\MyProject");
     }
 
+    /// <summary>
+    /// 移交方提供了探索结论时：注入结论原文，并改用「复用结论」引导，
+    /// 不再下发首次探索提示（否则会引导模型重做移交前已完成的探索）。
+    /// </summary>
+    [Fact]
+    public void BuildUnifiedDiscoveryPrompt_WithExploredFindings_InjectsFindingsAndReuseHint()
+    {
+        var localization = global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance;
+        var context = new AgentContext
+        {
+            ExploredFindings = "AuthService.cs 位于 Services 目录，登录入口在 LoginAsync",
+        };
+
+        var result = BuildUnifiedDiscoveryPromptPublic("为登录加上重试", context);
+
+        result.Should().Contain(localization["agent.plan.exploredFindingsHeader"]);
+        result.Should().Contain("AuthService.cs");
+        result.Should().Contain(localization["agent.plan.discoveryReuseFindings"]);
+        result.Should().NotContain(localization["agent.plan.discoveryFirstExplore"]);
+    }
+
+    /// <summary>未提供探索结论时：保持原有首次探索引导，且不出现复用结论的小节。</summary>
+    [Fact]
+    public void BuildUnifiedDiscoveryPrompt_WithoutExploredFindings_KeepsFirstExploreHint()
+    {
+        var localization = global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance;
+        var context = new AgentContext();
+
+        var result = BuildUnifiedDiscoveryPromptPublic("为登录加上重试", context);
+
+        result.Should().Contain(localization["agent.plan.discoveryFirstExplore"]);
+        result.Should().NotContain(localization["agent.plan.discoveryReuseFindings"]);
+        result.Should().NotContain(localization["agent.plan.exploredFindingsHeader"]);
+    }
+
+    /// <summary>
+    /// 用户直接 @plan 且带上一轮最终总结时：注入结论小节与承接引导，
+    /// 让 Plan 承接已有结论，而不是重新询问用户或重做探索。
+    /// </summary>
+    [Fact]
+    public void BuildUnifiedDiscoveryPrompt_WithPreviousTurnSummary_InjectsSummarySection()
+    {
+        var localization = global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance;
+        var context = new AgentContext
+        {
+            PreviousTurnSummary = "已确认登录走 AuthService.LoginAsync，重试应由调用方控制",
+        };
+
+        var result = BuildUnifiedDiscoveryPromptPublic("按上面结论实现重试", context);
+
+        result.Should().Contain(localization["agent.plan.previousTurnSummaryHeader"]);
+        result.Should().Contain("AuthService.LoginAsync");
+        result.Should().Contain(localization["agent.plan.previousTurnSummaryHint"]);
+    }
+
+    /// <summary>没有上一轮总结时：不输出该小节，也不出现承接引导文案。</summary>
+    [Fact]
+    public void BuildUnifiedDiscoveryPrompt_WithoutPreviousTurnSummary_OmitsSummarySection()
+    {
+        var localization = global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance;
+        var context = new AgentContext();
+
+        var result = BuildUnifiedDiscoveryPromptPublic("实现重试", context);
+
+        result.Should().NotContain(localization["agent.plan.previousTurnSummaryHeader"]);
+        result.Should().NotContain(localization["agent.plan.previousTurnSummaryHint"]);
+    }
+
     #endregion
 
     #region ExtractDiscoveryContextFromMessages

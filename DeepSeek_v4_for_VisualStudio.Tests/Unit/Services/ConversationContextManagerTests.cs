@@ -212,4 +212,72 @@ public class ConversationContextManagerTests
         _manager.GetFullContext()
             .Should().Contain(m => m.Content == prefix + "重复文本");
     }
+
+    /// <summary>
+    /// 内部阶段提示词以 user 角色写入历史，但不增加 TurnCount——
+    /// 否则 Plan 各阶段会虚增轮次，污染压缩边界与窗口切分。
+    /// </summary>
+    [Fact]
+    public void AddInternalStageMessage_WritesUserEntryWithoutIncrementingTurnCount()
+    {
+        _manager.AddUserMessage("真实问题");
+        int turnCountBefore = _manager.TurnCount;
+
+        _manager.AddInternalStageMessage("## 发现阶段提示");
+
+        _manager.TurnCount.Should().Be(turnCountBefore);
+        _manager.GetFullContext().Should().Contain(m => m.Content == "## 发现阶段提示");
+    }
+
+    /// <summary>
+    /// 空内容不写入：避免后续阶段从历史窗口里读到空 user 条目。
+    /// </summary>
+    [Fact]
+    public void AddInternalStageMessage_WithWhitespace_DoesNotWrite()
+    {
+        int countBefore = _manager.MessageCount;
+
+        _manager.AddInternalStageMessage("   ");
+
+        _manager.MessageCount.Should().Be(countBefore);
+    }
+
+    /// <summary>
+    /// 窗口应包含「本次执行起点之后」的阶段提示与 assistant 结论，
+    /// 同时排除进入 Plan 之前的主会话轮次。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessagesPlanWindow_IncludesStageMessagesAndExcludesPrePlanTurns()
+    {
+        _manager.AddUserMessage("进入 Plan 之前的问题");
+        int minEntryIndex = _manager.GetFullContext().Count;
+
+        _manager.AddInternalStageMessage("## 发现阶段提示");
+        _manager.AddAssistantMessage("发现结论：AuthService 位于 Services 目录");
+
+        var messages = _manager.BuildApiMessagesPlanWindow(6, minEntryIndex);
+
+        messages.Should().Contain(m => m.Content != null && m.Content.Contains("发现阶段提示"));
+        messages.Should().Contain(m => m.Content != null && m.Content.Contains("发现结论"));
+        // 进入 Plan 之前的轮次不在窗口内，这正是「与主会话不共享」的落点。
+        messages.Should().NotContain(m => m.Content != null && m.Content.Contains("进入 Plan 之前的问题"));
+    }
+
+    /// <summary>
+    /// 窗口首个非 system 消息必须是 user：否则会出现「assistant 无前置 user」
+    /// 或「tool 无对应 assistant 声明」，上游会直接返回 HTTP 400。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessagesPlanWindow_StartsWithUserBoundary()
+    {
+        // 起点前一条为 assistant，模拟 Plan 只落了 assistant/tool 而缺 user 的残缺序列。
+        _manager.AddAssistantMessage("孤立的助手消息");
+        _manager.AddInternalStageMessage("## 阶段提示");
+
+        var messages = _manager.BuildApiMessagesPlanWindow(6, 0);
+        var history = messages.Where(m => m.Role != "system").ToList();
+
+        history.Should().NotBeEmpty();
+        history[0].Role.Should().Be("user");
+    }
 }

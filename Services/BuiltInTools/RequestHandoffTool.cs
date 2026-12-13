@@ -18,7 +18,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
     /// {
     ///   "targetAgent": "Edit|Ask|Plan|Build|Explore",
     ///   "reason": "简短说明为什么移交",
-    ///   "taskDescription": "给目标 Agent 的完整任务描述"
+    ///   "taskDescription": "给目标 Agent 的完整任务描述（目标/范围/验收标准）",
+    ///   "exploredFindings": "移交前已探索到的代码库结论（仅 targetAgent=Plan 时填写）"
     /// }
     /// </summary>
     public class RequestHandoffTool : BuiltInToolBase
@@ -68,6 +69,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                             {
                                 type = "string",
                                 description = LocalizationService.Instance["tool.requestHandoff.param.taskDescription"]
+                            },
+                            exploredFindings = new
+                            {
+                                type = "string",
+                                description = LocalizationService.Instance["tool.requestHandoff.param.exploredFindings"]
                             },
                             chainBack = new
                             {
@@ -126,6 +132,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
             string targetAgentStr = GetStringArg(args, "targetAgent");
             string reason = GetStringArg(args, "reason");
             string taskDescription = GetStringArg(args, "taskDescription");
+            // 「移交前已探索内容」：留空与未传等价，均视为未做过探索
+            string exploredFindings = GetStringArg(args, "exploredFindings");
             if (string.IsNullOrWhiteSpace(targetAgentStr))
                 return LocalizationService.Instance["tool.requestHandoff.missingTargetAgent"];
 
@@ -216,6 +224,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                 TargetAgent = targetAgent,
                 Reason = reason,
                 TaskDescription = taskDescription,
+                // 空字符串归一成 null，避免目标 Agent 把空白内容当「已有探索结论」而误跳过探索
+                ExploredFindings = string.IsNullOrWhiteSpace(exploredFindings) ? null : exploredFindings.Trim(),
                 AutoSend = true,
                 ChainBack = chainBack,
                 EditSteps = editSteps,
