@@ -155,7 +155,9 @@ public class ChatHtmlServiceTests
         result.Should().Contain("<details class='think-line'");
         result.Should().Contain("think-full");
         result.Should().NotContain("reasoning-panel");
-        result.Should().Contain("think-latest", "折叠摘要行应显示最新一行内容");
+        result.Should().Contain("think-latest", "折叠摘要行应显示首行内容");
+        result.Should().Contain("<span class='think-latest'>reason here</span>",
+            "摘要行取思考片段首行（单行片段即整段内容）");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
     }
@@ -174,8 +176,10 @@ public class ChatHtmlServiceTests
         int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
         start.Should().BeGreaterThanOrEqualTo(0, "思考块应为可折叠容器");
 
-        // 摘要行显示最新一行内容，但不输出「思考」等标签文字
-        html.Should().Contain("think-latest", "折叠摘要行应显示最新一行");
+        // 摘要行显示该段思考的首行内容，但不输出「思考」等标签文字
+        html.Should().Contain("think-latest", "折叠摘要行应显示首行");
+        html.Should().Contain("<span class='think-latest'>第一行思考</span>",
+            "折叠摘要行取片段首行，而不是末行——片段定稿后用开头一句概括");
         html.Should().NotContain("思考过程", "摘要行不得输出标签文案");
 
         // 默认折叠：details 起始标签不输出 open 属性

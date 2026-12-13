@@ -652,6 +652,14 @@ window._showCopyFeedback=function(msgIndex){
         return '';
     }
 
+    // 取文本第一个非空行：折叠摘要用首行概括「这段在想什么」。
+    function _firstNonEmptyLine(text){
+        if(!text)return '';
+        var lines=String(text).split('\n');
+        for(var i=0;i<lines.length;i++){var l=lines[i].trim();if(l)return l;}
+        return '';
+    }
+
     // 取时间线里最后一个思考片段的正文（片段可能尚未闭合，此时取到文本末尾）。
     function _lastThinkText(text){
         if(!text)return '';
@@ -682,7 +690,7 @@ window._showCopyFeedback=function(msgIndex){
     // 更新（必要时创建）本轮「正在思考」的尾部折叠行：摘要行随 chunk 滚动显示最新一行，
     // 全文写进折叠体。折叠由 details 原生维护，展开与否完全由用户点击决定。
     // 思考一旦被并入时间线（c 里出现闭合片段），这一行会由 _renderProcessTimeline
-    // 就地替换成正式思考行，避免出现两份。
+    // 就地替换成正式思考行（不再带 think-live，摘要随之改为首行），避免出现两份。
     window.__updateThink=function(bodyEl,text){
         try{
             if(!bodyEl||!text)return;
@@ -768,14 +776,17 @@ window._showCopyFeedback=function(msgIndex){
         else last.remove();
     }
 
-    // 写入思考正文：全文进折叠体，摘要行只保留最新一行（CSS 单行省略，表现为滚动一行）。
+    // 写入思考正文：全文进折叠体，摘要行按片段状态取值（CSS 单行省略）——
+    // 进行中（.think-live）滚动显示最新一行，让用户看到当前在想什么；
+    // 片段闭合后显示第一行，用开头一句概括这段思考。
     function _applyThinkContent(el,text){
         if(!el)return;
         var full=el.querySelector('.think-full');
         if(full&&full.textContent!==text)full.textContent=text;
         var latest=el.querySelector('.think-latest');
         if(latest){
-            var line=_lastNonEmptyLine(text);
+            var live=!!(el.classList&&el.classList.contains('think-live'));
+            var line=live?_lastNonEmptyLine(text):_firstNonEmptyLine(text);
             if(latest.textContent!==line)latest.textContent=line;
         }
     }
