@@ -556,6 +556,155 @@ public class PlanAgentTests
 
     #endregion
 
+    #region 调整模式：步骤补丁与文档局部替换
+
+    /// <summary>已执行步骤被 remove/update 时必须降级为保留原样，不能推翻已完成工作。</summary>
+    [Fact]
+    public void ApplyStepPatches_LocksCompletedStep()
+    {
+        var agent = new PlanAgent(_apiService);
+        var plan = new AgentTaskPlan
+        {
+            Steps = new List<AgentStep>
+            {
+                new AgentStep
+                {
+                    StepId = "done1",
+                    Index = 1,
+                    Title = "已完成步骤",
+                    Description = "d1",
+                    Status = AgentStepStatus.Completed,
+                },
+            },
+        };
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            "{\"steps\":[{\"op\":\"remove\",\"stepId\":\"done1\"},{\"op\":\"update\",\"stepId\":\"done1\",\"title\":\"被改名\"}]}");
+
+        int applied = agent.ApplyStepPatches(plan, doc.RootElement.GetProperty("steps"));
+
+        applied.Should().Be(0);
+        plan.Steps.Should().HaveCount(1);
+        plan.Steps[0].StepId.Should().Be("done1");
+        plan.Steps[0].Title.Should().Be("已完成步骤");
+    }
+
+    /// <summary>新增步骤追加到末尾并分配新的 StepId，原有步骤身份保持不变。</summary>
+    [Fact]
+    public void ApplyStepPatches_AddStep_AppendsNewStep()
+    {
+        var agent = new PlanAgent(_apiService);
+        var plan = new AgentTaskPlan
+        {
+            Steps = new List<AgentStep>
+            {
+                new AgentStep { StepId = "s1", Index = 1, Title = "旧步骤" },
+            },
+        };
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            "{\"steps\":[{\"op\":\"add\",\"title\":\"新增步骤\",\"description\":\"新增描述\"}]}");
+
+        int applied = agent.ApplyStepPatches(plan, doc.RootElement.GetProperty("steps"));
+
+        applied.Should().Be(1);
+        plan.Steps.Should().HaveCount(2);
+        plan.Steps[1].Title.Should().Be("新增步骤");
+        plan.Steps[1].StepId.Should().NotBe("s1");
+    }
+
+    /// <summary>按锚点只替换目标章节，其余章节逐字保留。</summary>
+    [Fact]
+    public void ApplyMarkdownEdits_ReplacesSectionByAnchor()
+    {
+        string original = "## 功能\n旧内容\n\n## 方案\n保持不变\n";
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            "{\"edits\":[{\"anchor\":\"## 功能\",\"replaceWith\":\"## 功能\\n新内容\"}]}");
+
+        string updated = PlanAgent.ApplyMarkdownEdits(
+            original, doc.RootElement.GetProperty("edits"), out int applied);
+
+        applied.Should().Be(1);
+        updated.Should().Contain("新内容");
+        updated.Should().Contain("保持不变");
+        updated.Should().NotContain("旧内容");
+    }
+
+    /// <summary>锚点不存在时跳过，原文档必须原样返回。</summary>
+    [Fact]
+    public void ApplyMarkdownEdits_MissingAnchor_KeepsOriginal()
+    {
+        string original = "## 功能\n旧内容\n";
+
+        using var doc = System.Text.Json.JsonDocument.Parse(
+            "{\"edits\":[{\"anchor\":\"## 不存在的章节\",\"replaceWith\":\"任意内容\"}]}");
+
+        string updated = PlanAgent.ApplyMarkdownEdits(
+            original, doc.RootElement.GetProperty("edits"), out int applied);
+
+        applied.Should().Be(0);
+        updated.Should().Be(original);
+    }
+
+    /// <summary>调整提示必须自带原计划、原文档与已确认结论，避免模型重新探索。</summary>
+    [Fact]
+    public void BuildPlanAdjustmentPrompt_IncludesPlanMarkdownAndFindings()
+    {
+        var context = new AgentContext
+        {
+            ExistingPlan = new AgentTaskPlan
+            {
+                Title = "旧计划标题",
+                Steps = new List<AgentStep>
+                {
+                    new AgentStep { StepId = "s1", Index = 1, Title = "旧步骤标题" },
+                },
+            },
+            ExistingPlanMarkdown = "## 功能\n旧文档内容",
+            ExploredFindings = "AuthService 位于 Services 目录",
+            CurrentUserContent = "把第 1 步拆成两步",
+        };
+
+        string prompt = PlanAgent.BuildPlanAdjustmentPrompt(context);
+
+        prompt.Should().Contain("旧计划标题");
+        prompt.Should().Contain("旧文档内容");
+        prompt.Should().Contain("AuthService 位于 Services 目录");
+        prompt.Should().Contain("把第 1 步拆成两步");
+    }
+
+    /// <summary>章节编辑已生效时不得启用全文兜底，避免无谓地整篇覆盖用户手工内容。</summary>
+    [Fact]
+    public void ShouldUseFullMarkdownFallback_WhenEditsApplied_ReturnsFalse()
+    {
+        PlanAgent.ShouldUseFullMarkdownFallback(2, "## 新文档", "## 旧文档").Should().BeFalse();
+    }
+
+    /// <summary>章节编辑全未命中、且兜底内容与原文档确实不同时，应启用兜底。</summary>
+    [Fact]
+    public void ShouldUseFullMarkdownFallback_WhenNoEditsAndDifferent_ReturnsTrue()
+    {
+        PlanAgent.ShouldUseFullMarkdownFallback(0, "## 新文档", "## 旧文档").Should().BeTrue();
+    }
+
+    /// <summary>兜底内容与原文档仅存在空白差异时视为无变更，不触发整篇覆盖。</summary>
+    [Fact]
+    public void ShouldUseFullMarkdownFallback_WhenSameContent_ReturnsFalse()
+    {
+        PlanAgent.ShouldUseFullMarkdownFallback(0, "## 旧文档\n", "## 旧文档").Should().BeFalse();
+    }
+
+    /// <summary>兜底内容为空或空白时不启用。</summary>
+    [Fact]
+    public void ShouldUseFullMarkdownFallback_WhenFullMarkdownEmpty_ReturnsFalse()
+    {
+        PlanAgent.ShouldUseFullMarkdownFallback(0, "   ", "## 旧文档").Should().BeFalse();
+        PlanAgent.ShouldUseFullMarkdownFallback(0, null, "## 旧文档").Should().BeFalse();
+    }
+
+    #endregion
+
     private static string BuildUnifiedDiscoveryPromptPublic(string userMessage, AgentContext context)
     {
         var method = typeof(PlanAgent).GetMethod("BuildUnifiedDiscoveryPrompt",

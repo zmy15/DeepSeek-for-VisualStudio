@@ -395,6 +395,115 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
         }
 
+        /// <summary>
+        /// 为「调整已有计划」场景装载原计划上下文。
+        /// <para>
+        /// 优先从会话历史中反序列化最近一条 PlanJson（可保留 StepId 与执行状态）；
+        /// 历史缺失（如重启后消息被裁剪）时回退读取磁盘上的 plan.md，
+        /// 并在能解析出步骤标题时重建最小 <see cref="AgentTaskPlan"/>。
+        /// </para>
+        /// 与 <see cref="RestoreActivePlanIfNeeded"/> 的区别：本方法面向 Plan 路由，
+        /// 只填上下文、不做 Edit 路径的 ActivePlan 恢复，也不修改 IsPlanningMode。
+        /// </summary>
+        /// <param name="context">当前轮次 Agent 上下文；成功时写入 ExistingPlan / ExistingPlanMarkdown / PlanFilePath。</param>
+        /// <returns>只要拿到 PlanJson 或 plan.md 任一来源即返回 true；两者皆无返回 false，调用方应回退到全量重跑。</returns>
+        internal bool TryLoadExistingPlanForAdjustment(AgentContext context)
+        {
+            if (context == null) return false;
+
+            bool loaded = false;
+
+            // ① 结构化来源：会话历史中最近一条 PlanJson，保留步骤身份与执行状态
+            lock (_lock)
+            {
+                for (int i = _messages.Count - 1; i >= 0; i--)
+                {
+                    var msg = _messages[i];
+                    if (string.IsNullOrEmpty(msg.PlanJson)) continue;
+
+                    try
+                    {
+                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(
+                            msg.PlanJson,
+                            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                        if (plan != null && plan.Steps.Count > 0)
+                        {
+                            context.ExistingPlan = plan;
+                            _activePlan = plan;
+                            loaded = true;
+                            Logger.Info($"[PlanContext] 调整模式：从 PlanJson 装载原计划 {plan.Steps.Count} 个步骤 (PlanId={plan.PlanId})");
+                            break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // 旧版本序列化格式可能反序列化失败：视同没有 JSON，继续向下找更早的消息
+                        Logger.Warn($"[PlanContext] 调整模式反序列化 PlanJson 失败: {ex.Message}");
+                    }
+                }
+            }
+
+            // ② 文档来源：无论 JSON 是否命中都读取 plan.md，作为章节级替换的基线
+            try
+            {
+                string planFilePath = StoragePaths.PlanFilePath(_solutionPath);
+                if (File.Exists(planFilePath))
+                {
+                    context.ExistingPlanMarkdown = FileEncodingHelper.ReadAllText(planFilePath);
+                    loaded = true;
+                    Logger.Info($"[PlanContext] 调整模式：已读取原 plan.md（{context.ExistingPlanMarkdown?.Length ?? 0} 字符）");
+
+                    // 仅在缺少结构化计划时才尝试从文档重建；解析不出步骤就只保留 Markdown
+                    if (context.ExistingPlan == null)
+                        context.ExistingPlan = TryRebuildPlanFromMarkdown(context.ExistingPlanMarkdown);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[PlanContext] 调整模式读取 plan.md 失败: {ex.Message}");
+            }
+
+            if (!loaded)
+                return false;
+
+            context.PlanFilePath = StoragePaths.PlanFilePath(_solutionPath);
+            return true;
+        }
+
+        /// <summary>
+        /// 从 plan.md 正文尽力重建最小计划：只提取形如「1. 标题」「## 1 标题」「第一列步骤行」的步骤标题。
+        /// 用于历史已被裁剪、只剩文档的降级场景；解析不出任何步骤时返回 null。
+        /// </summary>
+        /// <param name="markdown">plan.md 正文，可为空。</param>
+        /// <returns>解析出至少一个步骤时返回计划对象；否则返回 null（调用方只保留文档文本）。</returns>
+        private static AgentTaskPlan? TryRebuildPlanFromMarkdown(string? markdown)
+        {
+            if (string.IsNullOrWhiteSpace(markdown)) return null;
+
+            var steps = new List<AgentStep>();
+            var regex = new System.Text.RegularExpressions.Regex(
+                @"^\s*(?:#{1,6}\s*)?(?:第\s*)?(\d+)\s*[\.、\):：]\s*(.+)$",
+                System.Text.RegularExpressions.RegexOptions.Multiline);
+
+            foreach (System.Text.RegularExpressions.Match match in regex.Matches(markdown))
+            {
+                string title = match.Groups[2].Value.Trim();
+                if (title.Length == 0) continue;
+
+                steps.Add(new AgentStep
+                {
+                    Index = steps.Count + 1,
+                    Title = title,
+                    Description = title,
+                });
+            }
+
+            if (steps.Count == 0) return null;
+
+            Logger.Info($"[PlanContext] 调整模式：从 plan.md 重建 {steps.Count} 个步骤（无 StepId，按新增步骤处理）");
+            return new AgentTaskPlan { Steps = steps };
+        }
+
         #endregion
     }
 }

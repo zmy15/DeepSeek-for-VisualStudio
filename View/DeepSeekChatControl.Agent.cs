@@ -768,6 +768,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         return null;
                     },
                 };
+                // ── 调整模式：用户要求改「已有计划」且确实能拿到原计划时，走增量修订而非四阶段重跑 ──
+                //   仅凭文本启发式不够（没有任何计划时也可能命中「调整一下」这类说法），
+                //   必须由 TryLoadExistingPlanForAdjustment 确认拿到 PlanJson 或 plan.md；
+                //   确认失败则保持 IsPlanAdjustment=false，自动回退到原有四阶段全量重跑。
+                if (routing?.TargetAgent == AgentType.Plan
+                    && routing?.NeedsPlanning == true
+                    && IsPlanModificationIntent(currentUserContent))
+                {
+                    if (TryLoadExistingPlanForAdjustment(context))
+                        context.IsPlanAdjustment = true;
+                }
+
                 // ── 用户直接 @plan：把两类「已有信息」带入 Plan 的独立上下文 ──
                 //   ① ExploredFindings：历史里探索类工具产出的代码事实
                 //   ② PreviousTurnSummary：上一轮 assistant 的最终结论

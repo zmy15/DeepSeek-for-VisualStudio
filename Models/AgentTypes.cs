@@ -328,6 +328,30 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string? ExploredFindings { get; set; }
 
         /// <summary>
+        /// 本次 Plan 调用是否只是对既有计划做增量修订。
+        /// 为 true 时 PlanAgent 跳过发现/对齐/设计三阶段，直接进入单次受限修订；
+        /// 为 false 时行为与四阶段全量重跑完全一致。
+        /// 由 View 层在确认「调整意图命中 且 原计划可得」后置位。
+        /// </summary>
+        [JsonIgnore]
+        public bool IsPlanAdjustment { get; set; }
+
+        /// <summary>
+        /// 待调整的原计划（结构化步骤表，含 StepId 与执行状态）。
+        /// 优先来自会话历史中的 PlanJson；缺少时由 plan.md 的步骤行尽力重建。
+        /// 与 <see cref="ActivePlan"/> 分开保存，避免污染 Edit 路径恢复的计划对象。
+        /// </summary>
+        [JsonIgnore]
+        public AgentTaskPlan? ExistingPlan { get; set; }
+
+        /// <summary>
+        /// 待调整的原 plan.md 正文，作为章节级局部替换的对照基线。
+        /// 为空表示磁盘上没有计划文档，此时只能更新任务列表。
+        /// </summary>
+        [JsonIgnore]
+        public string? ExistingPlanMarkdown { get; set; }
+
+        /// <summary>
         /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终总结原文」。
         /// PlanAgent 的探索阶段据此承接已有结论：不重新询问用户已确认过的内容，
         /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮总结。
