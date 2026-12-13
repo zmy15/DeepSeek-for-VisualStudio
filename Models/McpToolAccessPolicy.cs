@@ -7,7 +7,7 @@ namespace DeepSeek_v4_for_VisualStudio.Models
 {
     /// <summary>
     /// Resolves per-server MCP tool access. A null agent or tool list means "allow all";
-    /// an explicitly empty agent list means no agent may use the server.
+    /// an explicitly empty agent list means no agent may use the server/tool.
     /// Blocked tool patterns always take precedence over the allow list.
     /// </summary>
     public static class McpToolAccessPolicy
@@ -45,7 +45,99 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         }
 
         public static bool IsAllowed(McpServerConfig? config, string agentName, string toolName)
-            => IsAgentAllowed(config, agentName) && IsToolAllowed(config, toolName);
+            => IsAgentAllowedForTool(config, agentName, toolName) && IsToolAllowed(config, toolName);
+
+        public static bool IsAgentAllowedForTool(
+            McpServerConfig? config,
+            string agentName,
+            string toolName)
+        {
+            IReadOnlyList<string> allowedAgents = GetAllowedAgentsForTool(config, toolName);
+            return allowedAgents.Contains(agentName, StringComparer.OrdinalIgnoreCase);
+        }
+
+        public static IReadOnlyList<string> GetAllowedAgentsForTool(
+            McpServerConfig? config,
+            string toolName)
+        {
+            if (!IsToolAllowed(config, toolName))
+                return Array.Empty<string>();
+
+            IReadOnlyList<string> serverAgents = config?.AllowedAgents == null
+                ? AgentNames
+                : NormalizeAgentList(config.AllowedAgents);
+
+            if (config?.ToolAgentPolicies == null ||
+                !TryGetToolAgentPolicy(config.ToolAgentPolicies, toolName, out List<string> toolAgents))
+            {
+                return serverAgents;
+            }
+
+            var toolAgentSet = new HashSet<string>(
+                NormalizeAgentList(toolAgents),
+                StringComparer.OrdinalIgnoreCase);
+            return serverAgents
+                .Where(toolAgentSet.Contains)
+                .ToList();
+        }
+
+        public static void SetToolAgentPolicy(
+            McpServerConfig config,
+            string toolName,
+            IEnumerable<string> allowedAgents)
+        {
+            if (config == null || string.IsNullOrWhiteSpace(toolName))
+                return;
+
+            config.ToolAgentPolicies ??= new Dictionary<string, List<string>>(
+                StringComparer.OrdinalIgnoreCase);
+
+            var normalized = NormalizeAgentList(allowedAgents);
+            if (normalized.Count == AgentNames.Count)
+            {
+                config.ToolAgentPolicies.Remove(toolName);
+                if (config.ToolAgentPolicies.Count == 0)
+                    config.ToolAgentPolicies = null;
+                return;
+            }
+
+            config.ToolAgentPolicies[toolName] = normalized.ToList();
+        }
+
+        public static Dictionary<string, List<string>>? CloneToolAgentPolicies(
+            Dictionary<string, List<string>>? policies)
+        {
+            if (policies == null)
+                return null;
+
+            var clone = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in policies)
+            {
+                clone[pair.Key] = new List<string>(pair.Value ?? new List<string>());
+            }
+            return clone;
+        }
+
+        private static bool TryGetToolAgentPolicy(
+            Dictionary<string, List<string>> policies,
+            string toolName,
+            out List<string> allowedAgents)
+        {
+            if (policies.TryGetValue(toolName, out allowedAgents))
+                return true;
+
+            foreach (var pair in policies)
+            {
+                if (string.Equals(pair.Key, toolName, StringComparison.OrdinalIgnoreCase))
+                {
+                    allowedAgents = pair.Value;
+                    return true;
+                }
+            }
+
+            allowedAgents = null;
+            return false;
+        }
 
         /// <summary>
         /// Supports exact names and simple glob patterns such as <c>get_*</c> or <c>search_?</c>.
@@ -73,30 +165,6 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 regexPattern,
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         }
-
-        public static IReadOnlyList<string> ParsePatternList(string? value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return Array.Empty<string>();
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var patterns = new List<string>();
-            foreach (string part in value.Split(
-                new[] { '\r', '\n', ',', ';', '，', '；' },
-                StringSplitOptions.RemoveEmptyEntries))
-            {
-                string pattern = part.Trim();
-                if (pattern.Length > 0 && seen.Add(pattern))
-                    patterns.Add(pattern);
-            }
-
-            return patterns;
-        }
-
-        public static string FormatPatternList(IEnumerable<string>? patterns)
-            => patterns == null
-                ? string.Empty
-                : string.Join(Environment.NewLine, patterns.Where(p => !string.IsNullOrWhiteSpace(p)));
 
         public static IReadOnlyList<string> NormalizeAgentList(IEnumerable<string>? agents)
         {

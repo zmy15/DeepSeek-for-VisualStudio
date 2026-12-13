@@ -1,0 +1,251 @@
+<Window x:Class="DeepSeek_v4_for_VisualStudio.View.McpToolPermissionsDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        mc:Ignorable="d"
+        Title="MCP Tool Permissions"
+        Height="720" Width="980"
+        MinHeight="520" MinWidth="820"
+        WindowStartupLocation="CenterOwner"
+        Background="#2D2D2D"
+        Foreground="#D4D4D4"
+        ResizeMode="CanResizeWithGrip">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Padding" Value="12,6"/>
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+        <Style x:Key="ToolbarButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="3"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#3C3C3C"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter Property="Background" Value="#505050"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="PrimaryButton" TargetType="Button">
+            <Setter Property="Background" Value="#264F78"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Padding" Value="14,7"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="#2D5A8C"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#D4D4D4"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock x:Name="TitleLabel" Text="MCP Tool Permissions"
+                           FontSize="19" FontWeight="Bold" Margin="0,0,0,5"/>
+                <TextBlock x:Name="DescriptionLabel"
+                           Foreground="#888888" FontSize="12"
+                           TextWrapping="Wrap" MaxWidth="760" HorizontalAlignment="Left"/>
+            </StackPanel>
+            <Button Grid.Column="1" x:Name="RefreshButton" Content="Refresh"
+                    Style="{StaticResource ToolbarButton}"
+                    VerticalAlignment="Top" Click="RefreshButton_Click"/>
+        </Grid>
+
+        <Border Grid.Row="1" Background="#252526" CornerRadius="6"
+                BorderBrush="#3C3C3C" BorderThickness="1" Padding="10">
+            <Grid>
+                <TextBlock x:Name="EmptyHintText" Visibility="Collapsed"
+                           Foreground="#888888" FontSize="13"
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Text="No MCP servers configured."/>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl x:Name="ServerGroupsItemsControl">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#2D2D2D" CornerRadius="5"
+                                        BorderBrush="#3C3C3C" BorderThickness="1"
+                                        Padding="12" Margin="0,0,0,10">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+
+                                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding ServerName}"
+                                                           FontSize="15" FontWeight="SemiBold"
+                                                           VerticalAlignment="Center"/>
+                                                <Border Background="#264F78" CornerRadius="3"
+                                                        Height="18"
+                                                        Padding="6,0" Margin="8,0,0,0"
+                                                        VerticalAlignment="Center"
+                                                        HorizontalAlignment="Left">
+                                                    <TextBlock Text="{Binding TransportText}"
+                                                               FontSize="10" Foreground="#FFFFFF"
+                                                               VerticalAlignment="Center"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Grid.Column="1" Text="{Binding StatusText}"
+                                                       Foreground="#888888" FontSize="11"
+                                                       VerticalAlignment="Center" Margin="12,0"
+                                                       MaxWidth="420"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       ToolTip="{Binding StatusText}"/>
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal">
+                                                <Button Content="{Binding LblSelectAll, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                        Style="{StaticResource ToolbarButton}"
+                                                        Tag="{Binding}"
+                                                        Click="SelectAllToolsButton_Click"/>
+                                                <Button Content="{Binding LblClearAll, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                        Style="{StaticResource ToolbarButton}"
+                                                        Tag="{Binding}"
+                                                        Click="ClearAllToolsButton_Click"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <Grid Grid.Row="1" Height="26"
+                                              Background="#252526" Margin="0,0,0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="58"/>
+                                                <ColumnDefinition Width="58"/>
+                                                <ColumnDefinition Width="66"/>
+                                                <ColumnDefinition Width="58"/>
+                                                <ColumnDefinition Width="58"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding LblToolColumn, RelativeSource={RelativeSource AncestorType={x:Type Window}}}"
+                                                       Foreground="#888888"
+                                                       FontSize="11" Margin="8,0"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="1" Text="Ask"
+                                                       Foreground="#888888" FontSize="11"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="2" Text="Plan"
+                                                       Foreground="#888888" FontSize="11"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="3" Text="Explore"
+                                                       Foreground="#888888" FontSize="11"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="4" Text="Edit"
+                                                       Foreground="#888888" FontSize="11"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="5" Text="Build"
+                                                       Foreground="#888888" FontSize="11"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                        </Grid>
+
+                                        <ItemsControl Grid.Row="2" ItemsSource="{Binding Tools}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border BorderBrush="#3C3C3C" BorderThickness="0,0,0,1"
+                                                            Padding="0,7">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="58"/>
+                                                                <ColumnDefinition Width="58"/>
+                                                                <ColumnDefinition Width="66"/>
+                                                                <ColumnDefinition Width="58"/>
+                                                                <ColumnDefinition Width="58"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel Grid.Column="0" Margin="8,0,14,0">
+                                                                <TextBlock Text="{Binding ToolName}"
+                                                                           FontFamily="Consolas"
+                                                                           FontSize="12" FontWeight="SemiBold"/>
+                                                                <TextBlock Text="{Binding Description}"
+                                                                           Foreground="#888888" FontSize="11"
+                                                                           TextTrimming="CharacterEllipsis"
+                                                                           MaxWidth="620" HorizontalAlignment="Left"
+                                                                           ToolTip="{Binding Description}"/>
+                                                            </StackPanel>
+                                                            <CheckBox Grid.Column="1" IsChecked="{Binding Ask, Mode=TwoWay}"
+                                                                      HorizontalAlignment="Center"/>
+                                                            <CheckBox Grid.Column="2" IsChecked="{Binding Plan, Mode=TwoWay}"
+                                                                      HorizontalAlignment="Center"/>
+                                                            <CheckBox Grid.Column="3" IsChecked="{Binding Explore, Mode=TwoWay}"
+                                                                      HorizontalAlignment="Center"/>
+                                                            <CheckBox Grid.Column="4" IsChecked="{Binding Edit, Mode=TwoWay}"
+                                                                      HorizontalAlignment="Center"/>
+                                                            <CheckBox Grid.Column="5" IsChecked="{Binding Build, Mode=TwoWay}"
+                                                                      HorizontalAlignment="Center"/>
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal"
+                    HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="SaveButton" Content="Save" Style="{StaticResource PrimaryButton}"
+                    Click="SaveButton_Click" FontSize="14" Padding="18,8"/>
+            <Button x:Name="CancelButton" Content="Cancel" Style="{StaticResource ToolbarButton}"
+                    Click="CancelButton_Click" Margin="10,0,0,0" Foreground="#888888"/>
+        </StackPanel>
+    </Grid>
+</Window>

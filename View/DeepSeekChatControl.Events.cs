@@ -2237,6 +2237,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     options,
                     OpenAdvancedSettingsPage,
                     OpenMcpConfiguration,
+                    OpenMcpToolPermissions,
                     OpenModelSettings)
                 {
                     Owner = Window.GetWindow(this),
@@ -2513,6 +2514,32 @@ namespace DeepSeek_v4_for_VisualStudio.View
             catch (Exception ex)
             {
                 Logger.Error($"OpenMcpConfiguration 异常: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// 打开独立的 MCP 工具权限窗口：按服务器列出实际工具，并逐项选择 Agent。
+        /// </summary>
+        private void OpenMcpToolPermissions(Window owner)
+        {
+            try
+            {
+                var currentConfigs = McpConfigStore.Load();
+                var dialog = new McpToolPermissionsDialog(currentConfigs)
+                {
+                    Owner = owner,
+                };
+
+                if (dialog.ShowDialog() != true)
+                    return;
+
+                McpConfigStore.Save(dialog.UpdatedServers.ToList());
+                Logger.Info($"[MCP Permissions] 已保存 {dialog.UpdatedServers.Count} 个服务器的工具权限");
+                InitializeMcp();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"OpenMcpToolPermissions 异常: {ex.Message}", ex);
             }
         }
 

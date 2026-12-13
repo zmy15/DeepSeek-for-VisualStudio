@@ -510,12 +510,16 @@
                                 <TextBlock x:Name="McpLabel"
                                            Text="MCP servers"
                                            Style="{StaticResource FieldLabel}"/>
-                                <Button Grid.Column="1"
-                                        x:Name="OpenMcpSettingsButton"
-                                        Content="Manage MCP Servers…"
-                                        HorizontalAlignment="Left"
-                                        Padding="10,4"
-                                        Click="OpenMcpSettingsButton_Click"/>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button x:Name="OpenMcpSettingsButton"
+                                            Content="Manage MCP Servers…"
+                                            Padding="10,4"
+                                            Click="OpenMcpSettingsButton_Click"/>
+                                    <Button x:Name="OpenMcpToolPermissionsButton"
+                                            Content="Configure Tool Permissions…"
+                                            Padding="10,4" Margin="8,0,0,0"
+                                            Click="OpenMcpToolPermissionsButton_Click"/>
+                                </StackPanel>
                             </Grid>
                         </StackPanel>
                     </Grid>

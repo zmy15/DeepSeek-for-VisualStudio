@@ -37,7 +37,6 @@ public class McpToolAccessPolicyTests
             AllowedAgents = new List<string>(),
         };
 
-        config.AllowAskAgent.Should().BeFalse();
         McpToolAccessPolicy.IsAgentAllowed(config, "Ask").Should().BeFalse();
     }
 
@@ -68,21 +67,45 @@ public class McpToolAccessPolicyTests
     }
 
     [Fact]
-    public void AgentCheckboxes_DefaultToAllAndCanRestrictSelection()
+    public void ToolAgentPolicies_RestrictIndividualTools()
+    {
+        var config = new McpServerConfig
+        {
+            ToolAgentPolicies = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["search_objects"] = new() { "Explore", "Edit" },
+                ["put_doc_article"] = new(),
+            },
+        };
+
+        McpToolAccessPolicy.IsAllowed(config, "Explore", "search_objects").Should().BeTrue();
+        McpToolAccessPolicy.IsAllowed(config, "Edit", "search_objects").Should().BeTrue();
+        McpToolAccessPolicy.IsAllowed(config, "Ask", "search_objects").Should().BeFalse();
+        McpToolAccessPolicy.IsAllowed(config, "Ask", "put_doc_article").Should().BeFalse();
+        McpToolAccessPolicy.IsAllowed(config, "Ask", "get_code").Should().BeTrue();
+    }
+
+    [Fact]
+    public void SetToolAgentPolicy_StoresRestrictionsAndRemovesDefaultAll()
     {
         var config = new McpServerConfig();
 
-        config.AllowAskAgent.Should().BeTrue();
-        config.AllowPlanAgent.Should().BeTrue();
-        config.AllowExploreAgent.Should().BeTrue();
-        config.AllowEditAgent.Should().BeTrue();
-        config.AllowBuildAgent.Should().BeTrue();
+        McpToolAccessPolicy.SetToolAgentPolicy(
+            config,
+            "compile_check",
+            new[] { "Edit", "Build" });
 
-        config.AllowPlanAgent = false;
-        config.AllowBuildAgent = false;
+        config.ToolAgentPolicies.Should().ContainKey("compile_check");
+        McpToolAccessPolicy.IsAllowed(config, "Build", "compile_check").Should().BeTrue();
+        McpToolAccessPolicy.IsAllowed(config, "Ask", "compile_check").Should().BeFalse();
 
-        config.AllowPlanAgent.Should().BeFalse();
-        config.AllowedAgents.Should().BeEquivalentTo("Ask", "Explore", "Edit");
+        McpToolAccessPolicy.SetToolAgentPolicy(
+            config,
+            "compile_check",
+            McpToolAccessPolicy.AgentNames);
+
+        config.ToolAgentPolicies.Should().BeNull();
+        McpToolAccessPolicy.IsAllowed(config, "Ask", "compile_check").Should().BeTrue();
     }
 
     [Fact]
@@ -95,6 +118,10 @@ public class McpToolAccessPolicyTests
             AllowedAgents = new List<string> { "Explore", "Edit" },
             AllowedTools = new List<string> { "get_*", "compile_check" },
             BlockedTools = new List<string> { "get_secret_*" },
+            ToolAgentPolicies = new Dictionary<string, List<string>>
+            {
+                ["compile_check"] = new() { "Edit", "Build" },
+            },
         };
 
         string json = McpConfigParser.SerializeToClaudeFormat(new List<McpServerConfig> { server });
@@ -103,5 +130,7 @@ public class McpToolAccessPolicyTests
         parsed.AllowedAgents.Should().BeEquivalentTo("Explore", "Edit");
         parsed.AllowedTools.Should().BeEquivalentTo("get_*", "compile_check");
         parsed.BlockedTools.Should().BeEquivalentTo("get_secret_*");
+        parsed.ToolAgentPolicies.Should().ContainKey("compile_check");
+        parsed.ToolAgentPolicies!["compile_check"].Should().BeEquivalentTo("Edit", "Build");
     }
 }

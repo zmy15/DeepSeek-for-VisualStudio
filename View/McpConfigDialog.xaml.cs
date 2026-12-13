@@ -87,6 +87,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ParseJsonButton.Content = L["mcp.detectAndAdd"];
             ClearJsonButton.Content = L["general.delete"];
             AddServerButton.Content = "+ "+ L["mcp.addServer"];
+            ToolPermissionsButton.Content = L["mcp.permissions.open"];
             SaveButton.Content = L["mcp.save"];
             CancelButton.Content = L["general.cancel"];
 
@@ -115,9 +116,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             nameof(LblTestTip), nameof(LblDelete), nameof(LblDeleteTip),
             nameof(LblCommand), nameof(LblArgs), nameof(LblUrl), nameof(LblUrlTip),
             nameof(LblEnvironment), nameof(LblEnvFormatTip), nameof(LblTransport),
-            nameof(LblPasteJsonTip), nameof(LblToolAccess), nameof(LblToolAccessHint),
-            nameof(LblAllowedAgents), nameof(LblAllowedTools), nameof(LblAllowedToolsHint),
-            nameof(LblBlockedTools), nameof(LblBlockedToolsHint),
+            nameof(LblPasteJsonTip),
         };
 
         /// <summary>实现属性变更通知，供模板内绑定刷新（本窗口仅用于本地化标签）。</summary>
@@ -142,13 +141,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
         public string LblEnvFormatTip => LocalizationService.Instance["mcp.envFormatTip"];
         public string LblTransport => LocalizationService.Instance["mcp.transport"];
         public string LblPasteJsonTip => LocalizationService.Instance["mcp.pasteJsonTip"];
-        public string LblToolAccess => LocalizationService.Instance["mcp.toolAccess.title"];
-        public string LblToolAccessHint => LocalizationService.Instance["mcp.toolAccess.hint"];
-        public string LblAllowedAgents => LocalizationService.Instance["mcp.toolAccess.allowedAgents"];
-        public string LblAllowedTools => LocalizationService.Instance["mcp.toolAccess.allowedTools"];
-        public string LblAllowedToolsHint => LocalizationService.Instance["mcp.toolAccess.allowedToolsHint"];
-        public string LblBlockedTools => LocalizationService.Instance["mcp.toolAccess.blockedTools"];
-        public string LblBlockedToolsHint => LocalizationService.Instance["mcp.toolAccess.blockedToolsHint"];
 
         /// <summary>
         /// 克隆配置并确保环境变量在 UI 的 Environment 文本框中可见。
@@ -168,6 +160,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 AllowedAgents = src.AllowedAgents != null ? new List<string>(src.AllowedAgents) : null,
                 AllowedTools = src.AllowedTools != null ? new List<string>(src.AllowedTools) : null,
                 BlockedTools = src.BlockedTools != null ? new List<string>(src.BlockedTools) : null,
+                ToolAgentPolicies = McpToolAccessPolicy.CloneToolAgentPolicies(src.ToolAgentPolicies),
             };
 
             // 将 Env 字典展开为 Environment 字符串（用于 UI 文本框显示）
@@ -227,30 +220,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Enabled = src.Enabled,
                 Env = envDict.Count > 0 ? envDict : null,
                 Environment = string.Empty, // 清空扁平格式，统一用 Env 字典
-                AllowedAgents = NormalizeAgentsForSave(src.AllowedAgents),
-                AllowedTools = NormalizeToolPatternsForSave(src.AllowedTools, src.AllowedToolsText),
-                BlockedTools = NormalizeToolPatternsForSave(src.BlockedTools, src.BlockedToolsText),
+                AllowedAgents = src.AllowedAgents != null
+                    ? new List<string>(src.AllowedAgents)
+                    : null,
+                AllowedTools = src.AllowedTools != null
+                    ? new List<string>(src.AllowedTools)
+                    : null,
+                BlockedTools = src.BlockedTools != null
+                    ? new List<string>(src.BlockedTools)
+                    : null,
+                ToolAgentPolicies = McpToolAccessPolicy.CloneToolAgentPolicies(src.ToolAgentPolicies),
             };
-        }
-
-        private static List<string>? NormalizeAgentsForSave(List<string>? agents)
-        {
-            if (agents == null)
-                return null;
-
-            var normalized = McpToolAccessPolicy.NormalizeAgentList(agents).ToList();
-            return normalized.Count == McpToolAccessPolicy.AgentNames.Count
-                ? null
-                : normalized;
-        }
-
-        private static List<string>? NormalizeToolPatternsForSave(List<string>? existing, string text)
-        {
-            if (existing == null)
-                return null;
-
-            var normalized = McpToolAccessPolicy.ParsePatternList(text).ToList();
-            return normalized.Count > 0 ? normalized : null;
         }
 
         #region Event Handlers
@@ -298,6 +278,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         existing.BlockedTools = server.BlockedTools != null
                             ? new List<string>(server.BlockedTools)
                             : null;
+                        existing.ToolAgentPolicies = McpToolAccessPolicy.CloneToolAgentPolicies(
+                            server.ToolAgentPolicies);
                         // 合并 env：将新解析的 Env 也显示到 Environment 文本框
                         existing.Env = server.Env;
                         existing.Environment = CloneForDisplay(server).Environment;
@@ -351,6 +333,42 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // 滚动到新增项
             ServersItemsControl.UpdateLayout();
+        }
+
+        private void ToolPermissionsButton_Click(object sender, RoutedEventArgs e)
+        {
+            var snapshot = _servers.Select(NormalizeForSave).ToList();
+            var dialog = new McpToolPermissionsDialog(snapshot)
+            {
+                Owner = this,
+            };
+
+            if (dialog.ShowDialog() != true)
+                return;
+
+            foreach (McpServerConfig updated in dialog.UpdatedServers)
+            {
+                McpServerConfig? existing = _servers.FirstOrDefault(server =>
+                    string.Equals(server.Name, updated.Name, StringComparison.OrdinalIgnoreCase));
+                if (existing == null)
+                    continue;
+
+                existing.AllowedAgents = updated.AllowedAgents != null
+                    ? new List<string>(updated.AllowedAgents)
+                    : null;
+                existing.AllowedTools = updated.AllowedTools != null
+                    ? new List<string>(updated.AllowedTools)
+                    : null;
+                existing.BlockedTools = updated.BlockedTools != null
+                    ? new List<string>(updated.BlockedTools)
+                    : null;
+                existing.ToolAgentPolicies = McpToolAccessPolicy.CloneToolAgentPolicies(
+                    updated.ToolAgentPolicies);
+            }
+
+            ServersItemsControl.Items.Refresh();
+            JsonPasteTextBox.Text = McpConfigParser.SerializeToClaudeFormat(
+                _servers.Select(NormalizeForSave).ToList());
         }
 
         #pragma warning disable VSTHRD100 // async void 用于 WPF 按钮事件

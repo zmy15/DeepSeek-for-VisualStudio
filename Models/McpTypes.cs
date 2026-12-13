@@ -418,91 +418,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<string>? BlockedTools { get; set; }
 
-        [JsonIgnore]
-        public bool AllowAskAgent
-        {
-            get => IsAgentAllowedForDisplay("Ask");
-            set => SetAgentAllowedForDisplay("Ask", value);
-        }
-
-        [JsonIgnore]
-        public bool AllowPlanAgent
-        {
-            get => IsAgentAllowedForDisplay("Plan");
-            set => SetAgentAllowedForDisplay("Plan", value);
-        }
-
-        [JsonIgnore]
-        public bool AllowExploreAgent
-        {
-            get => IsAgentAllowedForDisplay("Explore");
-            set => SetAgentAllowedForDisplay("Explore", value);
-        }
-
-        [JsonIgnore]
-        public bool AllowEditAgent
-        {
-            get => IsAgentAllowedForDisplay("Edit");
-            set => SetAgentAllowedForDisplay("Edit", value);
-        }
-
-        [JsonIgnore]
-        public bool AllowBuildAgent
-        {
-            get => IsAgentAllowedForDisplay("Build");
-            set => SetAgentAllowedForDisplay("Build", value);
-        }
-
-        [JsonIgnore]
-        public string AllowedToolsText
-        {
-            get => McpToolAccessPolicy.FormatPatternList(AllowedTools);
-            set
-            {
-                var patterns = McpToolAccessPolicy.ParsePatternList(value);
-                AllowedTools = patterns.Count > 0 ? patterns.ToList() : null;
-            }
-        }
-
-        [JsonIgnore]
-        public string BlockedToolsText
-        {
-            get => McpToolAccessPolicy.FormatPatternList(BlockedTools);
-            set
-            {
-                var patterns = McpToolAccessPolicy.ParsePatternList(value);
-                BlockedTools = patterns.Count > 0 ? patterns.ToList() : null;
-            }
-        }
-
-        private bool IsAgentAllowedForDisplay(string agentName)
-        {
-            if (AllowedAgents == null)
-                return true;
-            return AllowedAgents.Any(agent =>
-                string.Equals(agent?.Trim(), "*", StringComparison.Ordinal) ||
-                string.Equals(agent?.Trim(), agentName, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private void SetAgentAllowedForDisplay(string agentName, bool allowed)
-        {
-            var selected = AllowedAgents == null
-                ? new HashSet<string>(McpToolAccessPolicy.AgentNames, StringComparer.OrdinalIgnoreCase)
-                : new HashSet<string>(
-                    McpToolAccessPolicy.NormalizeAgentList(AllowedAgents),
-                    StringComparer.OrdinalIgnoreCase);
-
-            if (allowed)
-                selected.Add(agentName);
-            else
-                selected.Remove(agentName);
-
-            AllowedAgents = selected.Count == McpToolAccessPolicy.AgentNames.Count
-                ? null
-                : McpToolAccessPolicy.AgentNames
-                    .Where(selected.Contains)
-                    .ToList();
-        }
+        /// <summary>
+        /// Per-tool Agent permissions. A missing entry means all Agents; an entry
+        /// with an empty list means no Agents may use that tool.
+        /// Keys are MCP tool names.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Dictionary<string, List<string>>? ToolAgentPolicies { get; set; }
 
         /// <summary>
         /// 获取统一的环境变量字典（合并多来源）。
