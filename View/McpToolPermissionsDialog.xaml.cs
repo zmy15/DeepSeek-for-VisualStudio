@@ -5,28 +5,31 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 
 namespace DeepSeek_v4_for_VisualStudio.View
 {
     /// <summary>
-    /// Standalone permission editor that discovers each MCP server's tools and
-    /// lets the user choose which Agents may call every tool.
+    /// Standalone permission editor that renders the MCP tool cache captured at
+    /// startup (or the last explicit reconnect) and lets the user choose which
+    /// Agents may call every tool.
     /// </summary>
     public partial class McpToolPermissionsDialog : Window
     {
         private readonly List<McpServerConfig> _servers;
         private readonly ObservableCollection<McpServerToolPermissionGroup> _serverGroups;
-        private CancellationTokenSource? _loadCts;
+        private readonly Func<IReadOnlyList<McpServerToolSnapshot>> _snapshotProvider;
 
-        public McpToolPermissionsDialog(List<McpServerConfig> servers)
+        public McpToolPermissionsDialog(
+            List<McpServerConfig> servers,
+            Func<IReadOnlyList<McpServerToolSnapshot>>? snapshotProvider = null)
         {
             InitializeComponent();
 
             _servers = servers?.Select(CloneServer).ToList() ?? new List<McpServerConfig>();
+            _snapshotProvider = snapshotProvider
+                ?? (() => Array.Empty<McpServerToolSnapshot>());
             _serverGroups = new ObservableCollection<McpServerToolPermissionGroup>(
                 _servers.Select(config => new McpServerToolPermissionGroup(config)));
 
@@ -73,27 +76,23 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }));
         }
 
-        #pragma warning disable VSTHRD100 // WPF lifecycle events are async void
-        private async void OnLoaded(object sender, RoutedEventArgs e)
+        private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            await LoadAllServersAsync();
+            RefreshFromCache();
         }
-        #pragma warning restore VSTHRD100
 
-        private async Task LoadAllServersAsync()
+        private void RefreshFromCache()
         {
-            _loadCts?.Cancel();
-            _loadCts?.Dispose();
-            _loadCts = new CancellationTokenSource();
-            CancellationToken token = _loadCts.Token;
-
             var L = LocalizationService.Instance;
-            var failures = new List<(string ServerName, string Reason)>();
+            Dictionary<string, McpServerToolSnapshot> snapshots = _snapshotProvider()
+                .GroupBy(snapshot => snapshot.ServerName, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.First(),
+                    StringComparer.OrdinalIgnoreCase);
+
             foreach (McpServerToolPermissionGroup group in _serverGroups)
             {
-                if (token.IsCancellationRequested)
-                    return;
-
                 group.Tools.Clear();
                 group.HasError = false;
 
@@ -103,67 +102,23 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     continue;
                 }
 
-                group.IsLoading = true;
-                group.StatusText = L["mcp.permissions.loading"];
-
-                try
+                if (snapshots.TryGetValue(group.Config.Name, out McpServerToolSnapshot? snapshot))
                 {
-                    using var client = CreateClient(group.Config);
-                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
-                    await client.ConnectAsync(timeoutCts.Token);
-
-                    group.SetTools(client.Tools);
+                    group.SetTools(snapshot.Tools);
                     group.StatusText = string.Format(
                         L["mcp.permissions.toolCount"],
                         group.Tools.Count);
-                    Logger.Info($"[MCP Permissions] '{group.ServerName}' 加载 {group.Tools.Count} 个工具");
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                else
                 {
-                    return;
+                    group.StatusText = L["mcp.permissions.noCache"];
                 }
-                catch (Exception ex)
-                {
-                    string reason = McpConnectionFailureFormatter.Format(ex, group.Config.Command);
-                    group.HasError = true;
-                    group.StatusText = string.Format(L["mcp.permissions.loadFailed"], reason);
-                    failures.Add((group.ServerName, reason));
-                    Logger.Error($"[MCP Permissions] '{group.ServerName}' 加载工具失败: {ex.Message}", ex);
-                }
-                finally
-                {
-                    group.IsLoading = false;
-                }
-            }
-
-            if (failures.Count > 0)
-            {
-                string message = string.Join(
-                    Environment.NewLine,
-                    failures.Select(failure => string.Format(
-                        L["mcp.permissions.failureDetail"],
-                        failure.ServerName,
-                        failure.Reason)));
-                LocalizedMessageBox.ShowInfo(
-                    this,
-                    L["mcp.permissions.failureTitle"],
-                    message);
             }
         }
 
-        #pragma warning disable VSTHRD100 // WPF button events are async void
-        private async void RefreshButton_Click(object sender, RoutedEventArgs e)
+        private void RefreshButton_Click(object sender, RoutedEventArgs e)
         {
-            await LoadAllServersAsync();
-        }
-        #pragma warning restore VSTHRD100
-
-        private static IMcpClient CreateClient(McpServerConfig config)
-        {
-            return string.Equals(config.Transport, "http", StringComparison.OrdinalIgnoreCase)
-                ? new McpHttpClient(config)
-                : new McpStdioClient(config);
+            RefreshFromCache();
         }
 
         private void SelectAllToolsButton_Click(object sender, RoutedEventArgs e)
@@ -219,9 +174,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void OnClosed(object? sender, EventArgs e)
         {
             LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
-            _loadCts?.Cancel();
-            _loadCts?.Dispose();
-            _loadCts = null;
         }
 
         private static McpServerConfig CloneServer(McpServerConfig source)

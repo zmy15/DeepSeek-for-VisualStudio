@@ -121,7 +121,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 更新 MCP 管理器引用并注入到所有已创建的 Agent。
         /// </summary>
-        public void UpdateMcpManager(McpManagerService mcpManager)
+        public void UpdateMcpManager(McpManagerService? mcpManager)
         {
             _mcpManager = mcpManager;
             if (_askAgent != null) _askAgent.McpManager = mcpManager;

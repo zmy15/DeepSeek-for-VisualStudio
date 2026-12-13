@@ -19,6 +19,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     {
         private readonly List<IMcpClient> _clients = new();
         private readonly Dictionary<IMcpClient, McpServerConfig> _clientConfigs = new();
+        private readonly List<McpServerInitializationFailure> _initializationFailures = new();
         private readonly object _lock = new();
         private bool _isInitialized;
 
@@ -33,6 +34,32 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     return _clients.SelectMany(c => c.Tools).ToList();
                 }
+            }
+        }
+
+        public IReadOnlyList<McpServerInitializationFailure> InitializationFailures
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _initializationFailures.ToList();
+                }
+            }
+        }
+
+        public IReadOnlyList<McpServerToolSnapshot> GetServerToolsSnapshot()
+        {
+            lock (_lock)
+            {
+                return _clients
+                    .Select(client => new McpServerToolSnapshot
+                    {
+                        ServerName = client.ServerName,
+                        Transport = client.Transport,
+                        Tools = client.Tools.ToList(),
+                    })
+                    .ToList();
             }
         }
 
@@ -74,6 +101,38 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     })
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
+            }
+        }
+
+        public void UpdateToolPolicies(IReadOnlyList<McpServerConfig> configs)
+        {
+            if (configs == null)
+                return;
+
+            lock (_lock)
+            {
+                foreach (var pair in _clientConfigs.ToList())
+                {
+                    McpServerConfig? updated = configs.FirstOrDefault(config =>
+                        string.Equals(
+                            config.Name,
+                            pair.Value.Name,
+                            StringComparison.OrdinalIgnoreCase));
+                    if (updated == null)
+                        continue;
+
+                    pair.Value.AllowedAgents = updated.AllowedAgents != null
+                        ? new List<string>(updated.AllowedAgents)
+                        : null;
+                    pair.Value.AllowedTools = updated.AllowedTools != null
+                        ? new List<string>(updated.AllowedTools)
+                        : null;
+                    pair.Value.BlockedTools = updated.BlockedTools != null
+                        ? new List<string>(updated.BlockedTools)
+                        : null;
+                    pair.Value.ToolAgentPolicies =
+                        McpToolAccessPolicy.CloneToolAgentPolicies(updated.ToolAgentPolicies);
+                }
             }
         }
 
@@ -155,6 +214,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (_isInitialized) return;
 
             var enabledConfigs = configs.Where(c => c.Enabled).ToList();
+            lock (_lock)
+            {
+                _initializationFailures.Clear();
+            }
             Logger.Info($"[MCP] 正在初始化 {enabledConfigs.Count} 个 MCP 服务器...");
 
             foreach (var config in enabledConfigs)
@@ -175,6 +238,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
                 catch (Exception ex)
                 {
+                    lock (_lock)
+                    {
+                        _initializationFailures.Add(new McpServerInitializationFailure
+                        {
+                            ServerName = config.Name,
+                            Command = config.Command,
+                            Exception = ex,
+                        });
+                    }
                     Logger.Error($"[MCP] 服务器 '{config.Name}' 连接失败: {ex.Message}", ex);
                 }
             }
@@ -310,6 +382,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
                 _clients.Clear();
                 _clientConfigs.Clear();
+                _initializationFailures.Clear();
             }
             _isInitialized = false;
         }

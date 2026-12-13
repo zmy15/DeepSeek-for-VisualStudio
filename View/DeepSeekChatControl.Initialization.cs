@@ -501,7 +501,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// 失败不影响核心聊天功能。
         /// </summary>
         #pragma warning disable VSTHRD100 // async void 用于 fire-and-forget 初始化
-        private async void InitializeMcp()
+        private async void InitializeMcp(bool showFailurePrompt = false)
         {
             try
             {
@@ -511,6 +511,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (enabledConfigs.Count == 0)
                 {
+                    _mcpManager?.Dispose();
+                    _mcpManager = null;
+                    OcrService.McpManager = null;
+                    _builtInToolService?.UpdateMcpManager(null,
+                        onCacheInvalidated: () =>
+                        {
+                            _agentFactory?.InvalidateFullToolSetCache();
+                        });
+                    _agentFactory?.UpdateMcpManager(null);
+                    StatusLabel.Text = string.Empty;
                     Logger.Info("[MCP] 没有启用的 MCP 服务器，跳过初始化。可在快速设置中配置。");
                     return;
                 }
@@ -522,6 +532,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
                 await _mcpManager.InitializeAsync(enabledConfigs, cts.Token);
+
+                if (showFailurePrompt)
+                    ShowMcpInitializationFailures();
 
                 // ── 更新 BuiltInToolService 的 MCP 引用，使 Agent 工具集包含 MCP 工具 ──
                 if (_builtInToolService != null)
@@ -547,6 +560,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 Logger.Error($"[MCP] MCP 初始化失败: {ex.Message}", ex);
             }
+        }
+
+        private void ShowMcpInitializationFailures()
+        {
+            var failures = _mcpManager?.InitializationFailures;
+            if (failures == null || failures.Count == 0)
+                return;
+
+            var L = LocalizationService.Instance;
+            string message = string.Join(
+                Environment.NewLine,
+                failures.Select(failure => string.Format(
+                    L["mcp.permissions.failureDetail"],
+                    failure.ServerName,
+                    McpConnectionFailureFormatter.Format(
+                        failure.Exception,
+                        failure.Command))));
+
+            LocalizedMessageBox.ShowInfo(
+                Window.GetWindow(this),
+                L["mcp.permissions.failureTitle"],
+                message);
         }
         #pragma warning restore VSTHRD100
 

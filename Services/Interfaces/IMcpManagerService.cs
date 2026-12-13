@@ -12,8 +12,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     public interface IMcpManagerService : IDisposable
     {
         IReadOnlyList<McpTool> AllTools { get; }
+        IReadOnlyList<McpServerToolSnapshot> GetServerToolsSnapshot();
+        IReadOnlyList<McpServerInitializationFailure> InitializationFailures { get; }
 
         IReadOnlyList<string> GetToolNamesForAgent(AgentType agentType);
+        void UpdateToolPolicies(IReadOnlyList<McpServerConfig> configs);
         List<ToolDefinition> GetToolDefinitions();
         List<ToolDefinition> GetFilteredToolDefinitions(List<string>? allowedTools);
         Task InitializeAsync(List<McpServerConfig> configs, CancellationToken cancellationToken = default);

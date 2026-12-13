@@ -7,6 +7,20 @@ using System.Runtime.CompilerServices;
 
 namespace DeepSeek_v4_for_VisualStudio.Models
 {
+    public sealed class McpServerToolSnapshot
+    {
+        public string ServerName { get; set; } = string.Empty;
+        public string Transport { get; set; } = string.Empty;
+        public IReadOnlyList<McpTool> Tools { get; set; } = Array.Empty<McpTool>();
+    }
+
+    public sealed class McpServerInitializationFailure
+    {
+        public string ServerName { get; set; } = string.Empty;
+        public string Command { get; set; } = string.Empty;
+        public Exception Exception { get; set; } = new InvalidOperationException();
+    }
+
     public sealed class McpToolPermissionItem : INotifyPropertyChanged
     {
         private bool _ask;

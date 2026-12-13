@@ -21,13 +21,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
     {
         private ObservableCollection<McpServerConfig> _servers;
         private readonly Action<List<McpServerConfig>> _onSaved;
+        private readonly Func<IReadOnlyList<McpServerToolSnapshot>> _toolSnapshotProvider;
 
         /// <summary>
         /// 构造函数。
         /// </summary>
         /// <param name="currentServers">当前已配置的服务器列表</param>
         /// <param name="onSaved">保存后的回调，用于触发 MCP 重连</param>
-        public McpConfigDialog(List<McpServerConfig> currentServers, Action<List<McpServerConfig>> onSaved)
+        public McpConfigDialog(
+            List<McpServerConfig> currentServers,
+            Action<List<McpServerConfig>> onSaved,
+            Func<IReadOnlyList<McpServerToolSnapshot>>? toolSnapshotProvider = null)
         {
             InitializeComponent();
 
@@ -48,6 +52,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             ServersItemsControl.ItemsSource = _servers;
             _onSaved = onSaved;
+            _toolSnapshotProvider = toolSnapshotProvider
+                ?? (() => Array.Empty<McpServerToolSnapshot>());
 
             // 加载现有配置到 JSON 文本框（Claude Desktop 格式预览）
             if (_servers.Count > 0)
@@ -338,7 +344,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void ToolPermissionsButton_Click(object sender, RoutedEventArgs e)
         {
             var snapshot = _servers.Select(NormalizeForSave).ToList();
-            var dialog = new McpToolPermissionsDialog(snapshot)
+            var dialog = new McpToolPermissionsDialog(snapshot, _toolSnapshotProvider)
             {
                 Owner = this,
             };
