@@ -274,10 +274,6 @@ window.__askQuestionsShowPage=function(card,index){
     // 提交按钮只在最后一题显示
     var submit=document.getElementById('agent-questions-submit');
     if(submit)submit.style.display=isLast?'inline-block':'none';
-
-    // 等待用户回答期间不存在模型流式输出，清理静态重建留下的光标。
-    var streamCursors=document.querySelectorAll('.streaming-cursor');
-    for(var si=0;si<streamCursors.length;si++)streamCursors[si].style.display='none';
 };
 window.__skipCurrentQuestion=function(requestId){
     var card=document.getElementById('agent-questions');
@@ -498,9 +494,7 @@ window._showCopyFeedback=function(msgIndex){
                     _rafPending=false;
                     delete _streamBuf[msg.i];  // 清除可能残留的流式缓冲，避免 textNode 覆盖 innerHTML
 
-                    // ── 兜底：无论渲染成功与否，先清理流式状态（光标、textNode）──
-                    var cursorEl = document.getElementById('cursor-' + msg.i);
-                    if (cursorEl) cursorEl.style.display = 'none';
+                    // ── 兜底：无论渲染成功与否，先清理流式状态（textNode）──
                     var containerEl = document.getElementById('msg-body-' + msg.i);
                     // 覆盖前先停表并暂存计时起点：innerHTML 会重建 DOM，但定时器对象挂在元素上，
                     // 不清理会让纯正文消息（不含过程块）留下无人回收的 setInterval。
@@ -931,7 +925,6 @@ window._showCopyFeedback=function(msgIndex){
             if(!msg)continue;
 
             var container=document.getElementById('msg-body-'+msg.i);
-            var cursor=document.getElementById('cursor-'+msg.i);
 
             // 累积未经剥离的原始流文本：思考片段就藏在这里，正文剥离后无法反推。
             if(container&&(msg.c!==undefined||msg.cd!==undefined)){
@@ -996,11 +989,6 @@ window._showCopyFeedback=function(msgIndex){
                 if(msg.r!==undefined||msg.rd!==undefined)container._summarySource='think';
                 if(msg.c!==undefined)container._summarySource='process';
                 _updateProcessSummary(container);
-            }
-
-            // 更新光标
-            if(cursor&&msg.f!==undefined){
-                cursor.style.display=msg.f?'none':'inline-block';
             }
         }
 
