@@ -21,6 +21,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private readonly DeepSeekOptionsPage _options;
         private readonly Action _openAdvancedSettings;
         private readonly Action<Window> _openMcpSettings;
+        private readonly Action<Window> _openMcpToolPermissions;
         private readonly Func<Window, bool> _openModelSettings;
         private bool _isLoading;
 
@@ -28,11 +29,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
             DeepSeekOptionsPage options,
             Action openAdvancedSettings,
             Action<Window> openMcpSettings,
+            Action<Window> openMcpToolPermissions,
             Func<Window, bool> openModelSettings)
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _openAdvancedSettings = openAdvancedSettings ?? throw new ArgumentNullException(nameof(openAdvancedSettings));
             _openMcpSettings = openMcpSettings ?? throw new ArgumentNullException(nameof(openMcpSettings));
+            _openMcpToolPermissions = openMcpToolPermissions ?? throw new ArgumentNullException(nameof(openMcpToolPermissions));
             _openModelSettings = openModelSettings ?? throw new ArgumentNullException(nameof(openModelSettings));
 
             InitializeComponent();
@@ -73,6 +76,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             AppendModeLabel.Text = L["settings.appendMessageMode.displayName"];
             McpLabel.Text = L["settings.quick.mcpLabel"];
             OpenMcpSettingsButton.Content = L["settings.quick.manageMcp"];
+            OpenMcpToolPermissionsButton.Content = L["mcp.permissions.open"];
 
             OcrSectionLabel.Text = L["settings.quick.ocr"];
             OcrHintLabel.Text = L["settings.quick.ocrHint"];
@@ -547,6 +551,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         private void OpenMcpSettingsButton_Click(object sender, RoutedEventArgs e)
             => _openMcpSettings(this);
+
+        private void OpenMcpToolPermissionsButton_Click(object sender, RoutedEventArgs e)
+            => _openMcpToolPermissions(this);
 
         private void ScaleSlider_ValueChanged(
             object sender,

@@ -178,10 +178,16 @@
                     <TextBlock x:Name="ServersLabel" Text=" Configured MCP Servers"
                                FontSize="14" FontWeight="SemiBold"
                                VerticalAlignment="Center"/>
-                    <Button x:Name="AddServerButton" Content="+ Add Manually" HorizontalAlignment="Right"
-                            Style="{StaticResource PrimaryButton}"
-                            Click="AddServerButton_Click"
-                            FontSize="12" Padding="8,4"/>
+                    <StackPanel HorizontalAlignment="Right" Orientation="Horizontal">
+                        <Button x:Name="ToolPermissionsButton" Content="Configure Tool Permissions..."
+                                Style="{StaticResource ToolbarButton}"
+                                Click="ToolPermissionsButton_Click"
+                                FontSize="12" Foreground="#569CD6"/>
+                        <Button x:Name="AddServerButton" Content="+ Add Manually"
+                                Style="{StaticResource PrimaryButton}"
+                                Click="AddServerButton_Click"
+                                FontSize="12" Padding="8,4" Margin="8,0,0,0"/>
+                    </StackPanel>
                 </Grid>
 
                 <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
@@ -337,6 +343,7 @@
                                                 <ComboBoxItem Content="http"/>
                                             </ComboBox>
                                         </Grid>
+
                                     </Grid>
                                 </Border>
                             </DataTemplate>

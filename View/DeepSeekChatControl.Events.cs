@@ -2237,6 +2237,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     options,
                     OpenAdvancedSettingsPage,
                     OpenMcpConfiguration,
+                    OpenMcpToolPermissions,
                     OpenModelSettings)
                 {
                     Owner = Window.GetWindow(this),
@@ -2496,23 +2497,56 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 // 从文件加载当前配置
                 var currentConfigs = McpConfigStore.Load();
+                Func<IReadOnlyList<McpServerToolSnapshot>> snapshotProvider =
+                    () => _mcpManager?.GetServerToolsSnapshot()
+                          ?? Array.Empty<McpServerToolSnapshot>();
 
                 var dialog = new McpConfigDialog(currentConfigs, savedServers =>
                 {
                     // 保存到文件
                     McpConfigStore.Save(savedServers);
                     Logger.Info($"[MCP Config] 已保存 {savedServers.Count} 个 MCP 服务器配置");
-                });
+                }, snapshotProvider);
 
                 dialog.Owner = owner;
-                dialog.ShowDialog();
+                bool? result = dialog.ShowDialog();
 
-                // 重新初始化 MCP 连接
-                InitializeMcp();
+                // 仅在“保存并重连”成功返回后重连；取消或关闭窗口只复用现有缓存。
+                if (result == true)
+                    InitializeMcp(showFailurePrompt: true);
             }
             catch (Exception ex)
             {
                 Logger.Error($"OpenMcpConfiguration 异常: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// 打开独立的 MCP 工具权限窗口：按服务器列出实际工具，并逐项选择 Agent。
+        /// </summary>
+        private void OpenMcpToolPermissions(Window owner)
+        {
+            try
+            {
+                var currentConfigs = McpConfigStore.Load();
+                var dialog = new McpToolPermissionsDialog(
+                    currentConfigs,
+                    () => _mcpManager?.GetServerToolsSnapshot()
+                          ?? Array.Empty<McpServerToolSnapshot>())
+                {
+                    Owner = owner,
+                };
+
+                if (dialog.ShowDialog() != true)
+                    return;
+
+                McpConfigStore.Save(dialog.UpdatedServers.ToList());
+                _mcpManager?.UpdateToolPolicies(dialog.UpdatedServers);
+                Logger.Info($"[MCP Permissions] 已保存 {dialog.UpdatedServers.Count} 个服务器的工具权限");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"OpenMcpToolPermissions 异常: {ex.Message}", ex);
             }
         }
 

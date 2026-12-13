@@ -18,6 +18,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     public class McpManagerService : IMcpManagerService
     {
         private readonly List<IMcpClient> _clients = new();
+        private readonly Dictionary<IMcpClient, McpServerConfig> _clientConfigs = new();
+        private readonly List<McpServerInitializationFailure> _initializationFailures = new();
         private readonly object _lock = new();
         private bool _isInitialized;
 
@@ -32,6 +34,32 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     return _clients.SelectMany(c => c.Tools).ToList();
                 }
+            }
+        }
+
+        public IReadOnlyList<McpServerInitializationFailure> InitializationFailures
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _initializationFailures.ToList();
+                }
+            }
+        }
+
+        public IReadOnlyList<McpServerToolSnapshot> GetServerToolsSnapshot()
+        {
+            lock (_lock)
+            {
+                return _clients
+                    .Select(client => new McpServerToolSnapshot
+                    {
+                        ServerName = client.ServerName,
+                        Transport = client.Transport,
+                        Tools = client.Tools.ToList(),
+                    })
+                    .ToList();
             }
         }
 
@@ -52,6 +80,60 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public List<ToolDefinition> GetToolDefinitions()
         {
             return GetFilteredToolDefinitions(null);
+        }
+
+        /// <summary>
+        /// Returns tool names exposed to the specified Agent after applying each
+        /// server's Agent and tool restrictions. Empty policy lists expose everything.
+        /// </summary>
+        public IReadOnlyList<string> GetToolNamesForAgent(AgentType agentType)
+        {
+            string agentName = agentType.ToString();
+            lock (_lock)
+            {
+                return _clients
+                    .SelectMany(client =>
+                    {
+                        _clientConfigs.TryGetValue(client, out McpServerConfig? config);
+                        return client.Tools
+                            .Where(tool => McpToolAccessPolicy.IsAllowed(config, agentName, tool.Name))
+                            .Select(tool => tool.Name);
+                    })
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+
+        public void UpdateToolPolicies(IReadOnlyList<McpServerConfig> configs)
+        {
+            if (configs == null)
+                return;
+
+            lock (_lock)
+            {
+                foreach (var pair in _clientConfigs.ToList())
+                {
+                    McpServerConfig? updated = configs.FirstOrDefault(config =>
+                        string.Equals(
+                            config.Name,
+                            pair.Value.Name,
+                            StringComparison.OrdinalIgnoreCase));
+                    if (updated == null)
+                        continue;
+
+                    pair.Value.AllowedAgents = updated.AllowedAgents != null
+                        ? new List<string>(updated.AllowedAgents)
+                        : null;
+                    pair.Value.AllowedTools = updated.AllowedTools != null
+                        ? new List<string>(updated.AllowedTools)
+                        : null;
+                    pair.Value.BlockedTools = updated.BlockedTools != null
+                        ? new List<string>(updated.BlockedTools)
+                        : null;
+                    pair.Value.ToolAgentPolicies =
+                        McpToolAccessPolicy.CloneToolAgentPolicies(updated.ToolAgentPolicies);
+                }
+            }
         }
 
         /// <summary>
@@ -132,6 +214,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (_isInitialized) return;
 
             var enabledConfigs = configs.Where(c => c.Enabled).ToList();
+            lock (_lock)
+            {
+                _initializationFailures.Clear();
+            }
             Logger.Info($"[MCP] 正在初始化 {enabledConfigs.Count} 个 MCP 服务器...");
 
             foreach (var config in enabledConfigs)
@@ -143,11 +229,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         : new McpStdioClient(config);
 
                     await client.ConnectAsync(cancellationToken);
-                    lock (_lock) { _clients.Add(client); }
+                    lock (_lock)
+                    {
+                        _clients.Add(client);
+                        _clientConfigs[client] = config;
+                    }
                     Logger.Info($"[MCP] 服务器 '{config.Name}' ({client.Transport}) 连接成功, {client.Tools.Count} 个工具");
                 }
                 catch (Exception ex)
                 {
+                    lock (_lock)
+                    {
+                        _initializationFailures.Add(new McpServerInitializationFailure
+                        {
+                            ServerName = config.Name,
+                            Command = config.Command,
+                            Exception = ex,
+                        });
+                    }
                     Logger.Error($"[MCP] 服务器 '{config.Name}' 连接失败: {ex.Message}", ex);
                 }
             }
@@ -282,6 +381,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     catch (Exception ex) { Logger.Info($"[MCP] 清理客户端异常: {ex.Message}"); }
                 }
                 _clients.Clear();
+                _clientConfigs.Clear();
+                _initializationFailures.Clear();
             }
             _isInitialized = false;
         }

@@ -1436,10 +1436,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     effectiveWhitelist = effectiveWhitelist.Where(t => !modifyingTools.Contains(t)).ToList();
                 }
 
-                // ── 自动注入未重叠的 MCP 工具（按 Agent 类型分类）──
-                if (McpManager != null && McpManager.AllTools.Count > 0 && effectiveWhitelist != null)
+                // ── 自动注入当前 Agent 可用的 MCP 工具（默认全部开放）──
+                if (McpManager != null && McpManager.AllTools.Count > 0 &&
+                    effectiveWhitelist != null && effectiveWhitelist.Count > 0)
                 {
-                    var autoMcpNames = GetAutoMcpToolNames(McpManager, Definition.Type);
+                    var autoMcpNames = GetMcpToolNamesForAgent(McpManager, Definition.Type);
                     if (autoMcpNames.Count > 0)
                     {
                         effectiveWhitelist = new List<string>(effectiveWhitelist);

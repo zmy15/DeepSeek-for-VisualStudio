@@ -398,6 +398,35 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public Dictionary<string, string>? Env { get; set; }
 
         /// <summary>
+        /// Agents allowed to use tools from this server. Null means all Agents;
+        /// an explicitly empty list means none.
+        /// Supported names: Ask, Plan, Explore, Edit, Build.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? AllowedAgents { get; set; }
+
+        /// <summary>
+        /// Tool names or glob patterns exposed by this server. Empty means all tools.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? AllowedTools { get; set; }
+
+        /// <summary>
+        /// Tool names or glob patterns blocked from this server. Takes precedence over
+        /// <see cref="AllowedTools"/>.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? BlockedTools { get; set; }
+
+        /// <summary>
+        /// Per-tool Agent permissions. A missing entry means all Agents; an entry
+        /// with an empty list means no Agents may use that tool.
+        /// Keys are MCP tool names.
+        /// </summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Dictionary<string, List<string>>? ToolAgentPolicies { get; set; }
+
+        /// <summary>
         /// 获取统一的环境变量字典（合并多来源）。
         /// 优先级: Env 字典 > Environment 扁平字符串
         /// </summary>
