@@ -88,6 +88,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             CancellationToken token = _loadCts.Token;
 
             var L = LocalizationService.Instance;
+            var failures = new List<(string ServerName, string Reason)>();
             foreach (McpServerToolPermissionGroup group in _serverGroups)
             {
                 if (token.IsCancellationRequested)
@@ -124,14 +125,30 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
                 catch (Exception ex)
                 {
+                    string reason = McpConnectionFailureFormatter.Format(ex, group.Config.Command);
                     group.HasError = true;
-                    group.StatusText = string.Format(L["mcp.permissions.loadFailed"], ex.Message);
+                    group.StatusText = string.Format(L["mcp.permissions.loadFailed"], reason);
+                    failures.Add((group.ServerName, reason));
                     Logger.Error($"[MCP Permissions] '{group.ServerName}' 加载工具失败: {ex.Message}", ex);
                 }
                 finally
                 {
                     group.IsLoading = false;
                 }
+            }
+
+            if (failures.Count > 0)
+            {
+                string message = string.Join(
+                    Environment.NewLine,
+                    failures.Select(failure => string.Format(
+                        L["mcp.permissions.failureDetail"],
+                        failure.ServerName,
+                        failure.Reason)));
+                LocalizedMessageBox.ShowInfo(
+                    this,
+                    L["mcp.permissions.failureTitle"],
+                    message);
             }
         }
 

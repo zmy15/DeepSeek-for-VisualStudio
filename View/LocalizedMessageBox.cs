@@ -11,6 +11,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
     internal static class LocalizedMessageBox
     {
         public static bool Confirm(Window? owner, string title, string message)
+            => Show(owner, title, message, withCancelButton: true);
+
+        public static void ShowInfo(Window? owner, string title, string message)
+            => Show(owner, title, message, withCancelButton: false);
+
+        private static bool Show(
+            Window? owner,
+            string title,
+            string message,
+            bool withCancelButton)
         {
             var dialog = new Window
             {
@@ -66,20 +76,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Content = LocalizationService.Instance["general.ok"],
                 MinWidth = 84,
                 Height = 28,
-                Margin = new Thickness(0, 0, 10, 0),
-                IsDefault = false,
-            };
-            var cancelButton = new Button
-            {
-                Content = LocalizationService.Instance["general.cancel"],
-                MinWidth = 84,
-                Height = 28,
-                IsCancel = true,
-                IsDefault = true,
+                Margin = new Thickness(0, 0, withCancelButton ? 10 : 0, 0),
+                IsDefault = !withCancelButton,
             };
 
             okButton.Click += (_, _) => dialog.DialogResult = true;
-            cancelButton.Click += (_, _) => dialog.DialogResult = false;
 
             var buttonPanel = new StackPanel
             {
@@ -88,7 +89,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Margin = new Thickness(0, 20, 0, 0),
             };
             buttonPanel.Children.Add(okButton);
-            buttonPanel.Children.Add(cancelButton);
+            Button? cancelButton = null;
+            if (withCancelButton)
+            {
+                cancelButton = new Button
+                {
+                    Content = LocalizationService.Instance["general.cancel"],
+                    MinWidth = 84,
+                    Height = 28,
+                    IsCancel = true,
+                    IsDefault = true,
+                };
+                cancelButton.Click += (_, _) => dialog.DialogResult = false;
+                buttonPanel.Children.Add(cancelButton);
+            }
 
             Grid.SetColumn(buttonPanel, 0);
             Grid.SetColumnSpan(buttonPanel, 2);
@@ -96,7 +110,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             root.Children.Add(buttonPanel);
 
             dialog.Content = root;
-            dialog.Loaded += (_, _) => cancelButton.Focus();
+            dialog.Loaded += (_, _) => (cancelButton ?? (Button)okButton).Focus();
 
             return dialog.ShowDialog() == true;
         }
