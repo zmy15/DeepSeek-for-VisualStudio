@@ -1074,7 +1074,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
 
                 // 过程内容平铺常显，与流式终态路径（BuildStreamEndJson）保持同一结构
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds) + finalHtml;
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds, isRunning: isStreaming)
+                    + finalHtml;
             }
             else
             {
@@ -1095,10 +1096,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            string streamingCursor = isStreaming
-                ? "<span class='streaming-cursor' id='cursor-" + idx + "'></span>"
-                : "";
-
             string retryBtnHtml = !isStreaming && !msg.IsHtml
                 ? $"<button id='retry-btn-{idx}' class='msg-action-btn retry-btn' onclick='window.__retryMessage({idx})' title='{L["chat.html.retryButtonTitle"]}'>{EscapeHtml(L["chat.html.retryButton"])}</button>"
                 : "";
@@ -1118,7 +1115,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string encodedRawContent = System.Net.WebUtility.HtmlEncode(displayContent);
             // footer 拼在 .msg-content 内部，容器结构由 BuildFooterContainerHtml 统一提供。
             sb.Append($"<div class='msg-content' id='msg-body-{idx}' data-raw-content='{encodedRawContent}'>{bodyHtml}{BuildFooterContainerHtml(msg.CacheFooterHtml)}</div>");
-            sb.Append(streamingCursor);
             // ── 统一 action 行：flex 容器保证重来/复制按钮水平对齐、尺寸一致 ──
             if (retryBtnHtml.Length > 0 || copyBtnHtml.Length > 0 || branchNavHtml.Length > 0)
             {
@@ -1142,19 +1138,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 本轮耗时（秒）。大于 0 时摘要行输出「已完成，用时 xx s」；为 0 时退化为
         /// 只有「已完成」——历史会话没有该字段，属于正常降级。
         /// </param>
+        /// <param name="isRunning">
+        /// 本轮是否仍在执行。为 true 时摘要行输出「进行中」而不是完成态：
+        /// 切回正在执行的会话时静态重建也会走到这里，不区分就会提前显示「已完成」。
+        /// </param>
         /// <returns>过程折叠块的 HTML 片段。</returns>
-        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0)
+        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0,
+            bool isRunning = false)
         {
             // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
-            // 摘要行预填完成态：耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
+            // 摘要行按执行状态取值：仍在执行时显示「进行中」（前端计时器随后会接管为「用时 xx s」），
+            // 否则预填完成态——耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
             // 旧会话没有耗时字段时只显示「已完成」，避免出现「用时 0s」。
             // .turn-process-latest 仍留空，由前端按需填充滚动的最新一行内容。
-            string completedText = turnDurationSeconds > 0
-                ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
-                : L["chat.html.turnProcessCompletedShort"];
-            completedText = EscapeHtml(completedText);
+            string stateText = isRunning
+                ? L["chat.html.turnProcessRunningShort"]
+                : turnDurationSeconds > 0
+                    ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
+                    : L["chat.html.turnProcessCompletedShort"];
+            stateText = EscapeHtml(stateText);
             return "<details class='turn-process'>" +
-                   "<summary><span class='turn-process-state'>" + completedText + "</span>" +
+                   "<summary><span class='turn-process-state'>" + stateText + "</span>" +
                    "<span class='turn-process-latest'></span></summary>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
                    "</details>";
@@ -2319,9 +2323,6 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
         window.__insertBeforeTaskPanel(div);
         // 初始化分页状态：进度文本 / 箭头可见性 / 提交按钮仅在最后一题显示
         window.__askQuestionsShowPage(div,0);
-        // 已进入等待用户回答阶段，隐藏重建静态页面时留下的流式光标。
-        var streamCursors=document.querySelectorAll('.streaming-cursor');
-        for(var si=0;si<streamCursors.length;si++)streamCursors[si].style.display='none';
         window.__scrollToBottom('smooth');
         window.__sendToHost({{type:'diagnostic',msg:'questions:injected OK'}});
     }}catch(e){{

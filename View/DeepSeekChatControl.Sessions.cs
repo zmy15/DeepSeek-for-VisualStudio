@@ -928,6 +928,25 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 清除当前消息列表中残留的流式标记。
+        /// <para>
+        /// 仅在该会话没有活跃运行态时调用：任务可能已在后台结束并移出注册表，
+        /// 但会话快照仍带着 <c>IsStreaming = true</c>，整页重建后会渲染出常驻的闪烁光标。
+        /// </para>
+        /// </summary>
+        private void ClearStaleStreamingFlags()
+        {
+            lock (_lock)
+            {
+                for (int i = 0; i < _messages.Count; i++)
+                {
+                    if (_messages[i].IsStreaming)
+                        _messages[i].IsStreaming = false;
+                }
+            }
+        }
+
+        /// <summary>
         /// 把运行态中已累积但未推送的内容补齐到页面：正文气泡、思考时间线、任务面板。
         /// <para>
         /// 采用整页重建而非逐条脚本追加：切回时页面刚刚重灌，逐条追加依赖 DOM 已就绪的时序，
@@ -1077,6 +1096,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     RebindRunToActiveTree(resumedRun);
                     ApplyRunBuffersToMessage(resumedRun);
+                }
+                else
+                {
+                    // ── 该会话没有活跃任务：清掉快照里遗留的流式态 ──
+                    // 后台任务可能已结束并移出注册表，而快照仍记着 IsStreaming=true，
+                    // 整页重建后就会渲染出常驻的闪烁光标。
+                    ClearStaleStreamingFlags();
                 }
 
                 // ── 若无对话消息（新会话/空会话），补上欢迎语 ──

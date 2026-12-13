@@ -555,6 +555,7 @@
 	"chat.html.terminalConfirm": "此命令将修改系统状态，是否允许执行？",
 	"chat.html.terminalWarning": "AI 请求在终端中执行以下命令：",
 	"chat.html.turnProcessRunning": "用时 {0} · ",
+	"chat.html.turnProcessRunningShort": "进行中",
 	"chat.html.turnProcessCompleted": "已完成，用时 {0}",
 	"chat.html.turnProcessCompletedShort": "已完成",
 	"chat.html.thinkingLoading": "思考中...",

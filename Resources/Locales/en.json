@@ -660,6 +660,7 @@
 	"chat.html.terminalConfirm": "This command will modify system state. Allow execution?",
 	"chat.html.terminalWarning": "AI requests executing the following command in terminal:",
 	"chat.html.turnProcessRunning": "Running {0} · ",
+	"chat.html.turnProcessRunningShort": "Running",
 	"chat.html.turnProcessCompleted": "Completed in {0}",
 	"chat.html.turnProcessCompletedShort": "Completed",
 	"chat.html.thinkingLoading": "Thinking...",
