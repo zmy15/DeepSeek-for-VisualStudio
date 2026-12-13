@@ -37,16 +37,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
 
         public DeepSeekProvider(string apiKey, string model = "",
             int? requestTimeoutSeconds = null, string? baseUrl = null,
-            bool isVision = false, bool isCustom = false)
+            bool isVision = false, bool isCustom = false,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
             : base(apiKey, model, requestTimeoutSeconds, baseUrl, isVision, isCustom,
-                DefaultBaseUrl, "DeepSeek")
+                DefaultBaseUrl, "DeepSeek", protocol)
         {
         }
 
         public DeepSeekProvider(HttpClient httpClient, string model = "",
-            string? baseUrl = null, bool isVision = false, bool isCustom = false)
+            string? baseUrl = null, bool isVision = false, bool isCustom = false,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
             : base(httpClient, model, baseUrl, isVision, isCustom,
-                DefaultBaseUrl, "DeepSeek")
+                DefaultBaseUrl, "DeepSeek", protocol)
         {
         }
 
@@ -71,10 +73,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         public long TotalFimCompletionTokens => Interlocked.Read(ref _totalFimCompletionTokens);
 
         /// <summary>配置思考模式和 reasoning effort。</summary>
-        public void ConfigureThinking(bool enabled, string effort = "high")
+        public override void ConfigureThinking(bool enabled, string? reasoningEffort = "high")
         {
             _thinkingEnabled = enabled;
-            _reasoningEffort = effort;
+            // 未指定强度时保持 DeepSeek 的既有默认值 high
+            _reasoningEffort = reasoningEffort ?? "high";
         }
 
         /// <summary>

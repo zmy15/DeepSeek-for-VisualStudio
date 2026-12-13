@@ -15,11 +15,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>Provider 标识，例如 DeepSeek 或 OpenAI-compatible。</summary>
         string ProviderId { get; }
 
+        /// <summary>当前 Provider 使用的线上协议（OpenAI Chat / Anthropic Messages / OpenAI Responses）。</summary>
+        ApiProtocol Protocol { get; }
+
         /// <summary>最近一次 API 调用的 Usage 信息。</summary>
         DeepSeekUsage? LastUsage { get; }
 
         /// <summary>最近一次 Chat 调用实际发送的消息快照。</summary>
         IReadOnlyList<ChatApiMessage>? LastSentMessages { get; }
+
+        /// <summary>
+        /// 一次请求完成（含流自然结束）后触发。
+        /// UI 据此刷新上下文长度与 Token 统计，不必关心具体协议实现。
+        /// </summary>
+        event Action? RequestCompleted;
 
         /// <summary>累计 Cache 命中 token 数。</summary>
         long TotalCacheHitTokens { get; }
@@ -54,6 +63,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>重置累计统计。</summary>
         void ResetAccumulatedStats();
 
+        /// <summary>
+        /// 对当前累计值拍摄快照，供后续用 <see cref="GetCacheDelta"/> 计算单轮增量。
+        /// </summary>
+        void TakeCacheSnapshot();
+
+        /// <summary>
+        /// 获取自上次快照以来的 Cache / Token 增量（命中、未命中、prompt、completion）。
+        /// </summary>
+        (long Hit, long Miss, long Prompt, long Completion) GetCacheDelta();
+
         /// <summary>从持久化数据恢复累计统计。</summary>
         void RestoreAccumulatedStats(
             long hitTokens,
@@ -71,6 +90,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>运行时更新 API Base URL。</summary>
         void UpdateBaseUrl(string? baseUrl);
+
+        /// <summary>
+        /// 运行期配置思考能力与思考强度。
+        /// 各协议自行决定映射方式（DeepSeek 写 thinking 参数、Anthropic 换算 budget_tokens、
+        /// Responses 写 reasoning.effort），不支持思考的协议可忽略。
+        /// </summary>
+        /// <param name="enabled">是否启用思考。</param>
+        /// <param name="reasoningEffort">思考强度（low / medium / high），可为 null。</param>
+        void ConfigureThinking(bool enabled, string? reasoningEffort = "high");
 
         /// <summary>运行时一次性应用端点配置。</summary>
         void UpdateEndpoint(DeepSeekEndpointConfig config);

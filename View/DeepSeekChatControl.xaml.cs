@@ -148,6 +148,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private DeepSeekOptionsPage? _options;
         private RuntimeSettingsSnapshot? _lastAppliedSettings;
         private DeepSeekProvider? _apiService;
+        /// <summary>
+        /// 当前生效的聊天 Provider（协议无关）。Agent 与流式请求均使用本字段；
+        /// <see cref="_apiService"/> 仅在 OpenAI Chat 协议下有值，用于余额/计价等 DeepSeek 专有能力。
+        /// </summary>
+        private IChatCompletionProvider? _chatProvider;
         private WebSearchService? _webSearchService;
         private McpManagerService? _mcpManager;
         private BuiltInToolService? _builtInToolService;
@@ -752,7 +757,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private int _lastReportedStepIndex;
         private string _lastReportedStepStatus = string.Empty;
 
-        private DeepSeekProvider? _requestCompletedSubscribedService;
+        private IChatCompletionProvider? _requestCompletedSubscribedService;
 
         // ── 主题服务 ──
         private ThemeService _themeService = ThemeService.Instance;
@@ -1714,7 +1719,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 订阅底层 API 服务的单次请求完成事件。ApiService 重建时先解绑旧实例。
         /// </summary>
-        private void SubscribeApiRequestCompletion(DeepSeekProvider? service)
+        private void SubscribeApiRequestCompletion(IChatCompletionProvider? service)
         {
             if (ReferenceEquals(_requestCompletedSubscribedService, service))
                 return;
@@ -1894,7 +1899,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
             StopConversationElapsedTimer();
             _conversationElapsedTimer = null;
             SubscribeApiRequestCompletion(null);
-            _apiService?.Dispose();
+            // 同一实例可能同时被 _apiService 与 _chatProvider 引用，只释放一次
+            _chatProvider?.Dispose();
+            _chatProvider = null;
+            _apiService = null;
             _webSearchService?.Dispose();
             _mcpManager?.Dispose();
 

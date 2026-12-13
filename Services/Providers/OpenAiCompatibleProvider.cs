@@ -28,11 +28,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         // 注意：相对路径不能以 / 开头 —— HttpClient 对以 / 开头的相对 URI 会
         // 从主机根开始拼接，丢失 BaseAddress 中的路径段（如自定义端点的 /v1）。
         protected const string ChatEndpoint = "chat/completions";
+
+        /// <summary>
+        /// 聊天补全端点相对路径。基类为 OpenAI Chat Completions 的 chat/completions，
+        /// 协议子类覆写为 messages（Anthropic）或 responses（OpenAI Responses）。
+        /// </summary>
+        protected virtual string ChatEndpointPath => ChatEndpoint;
+
         private readonly string _defaultBaseUrl;
         protected readonly string ProviderName;
 
+        /// <summary>当前 API Key。协议子类在请求级注入认证头时需要（如 Anthropic 的 x-api-key）。</summary>
+        private string _apiKey = string.Empty;
+
+        /// <summary>本次流式请求实际使用的模型名，供默认流解析实现做成本统计。</summary>
+        private string _currentRequestModel = string.Empty;
+
         /// <summary>Provider 标识，供路由、诊断和后续协议选择使用。</summary>
         public string ProviderId => ProviderName;
+
+        /// <summary>当前 Provider 使用的线上协议，默认 OpenAI Chat 兼容协议。</summary>
+        public ApiProtocol Protocol { get; protected set; } = ApiProtocol.OpenAiChat;
 
         /// <summary>当前使用的 API 端点 Base URL（实例级别，支持运行时热切换）。</summary>
         private volatile string _baseUrl;
@@ -57,8 +73,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
 
         /// <summary>
         /// 最近一次流式调用的结束原因（stop / tool_calls / length 等）。
+        /// 协议子类在解析自家事件时写入，基类收尾逻辑统一读取。
         /// </summary>
-        public string? LastFinishReason { get; private set; }
+        public string? LastFinishReason { get; protected set; }
 
         /// <summary>
         /// 每次 ChatStreamAsync 正常完成后触发。UI 可据此刷新上下文与 Token 统计。
@@ -235,18 +252,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
 
         public OpenAiCompatibleProvider(string apiKey, string model = "gpt-4o-mini",
             int? requestTimeoutSeconds = null, string? baseUrl = null,
-            bool isVision = false, bool isCustom = false)
+            bool isVision = false, bool isCustom = false,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
             : this(apiKey, model, requestTimeoutSeconds, baseUrl, isVision, isCustom,
-                DefaultOpenAiBaseUrl, "OpenAI-compatible")
+                DefaultOpenAiBaseUrl, "OpenAI-compatible", protocol)
         {
         }
 
         protected OpenAiCompatibleProvider(string apiKey, string model,
             int? requestTimeoutSeconds, string? baseUrl, bool isVision, bool isCustom,
-            string defaultBaseUrl, string providerName)
+            string defaultBaseUrl, string providerName,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
         {
             _defaultBaseUrl = defaultBaseUrl;
             ProviderName = providerName;
+            Protocol = protocol;
             _model = model;
             CurrentIsVision = isVision;
             CurrentIsCustom = isCustom;
@@ -273,6 +293,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 Timeout = TimeSpan.FromSeconds(timeoutSeconds)
             };
 
+            _apiKey = apiKey ?? string.Empty;
             _httpClient.DefaultRequestHeaders.Authorization =
                 new AuthenticationHeaderValue("Bearer", apiKey);
 
@@ -287,18 +308,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         /// 测试用构造函数 — 接受外部 HttpClient（用于 Mock HTTP 处理程序）。
         /// </summary>
         public OpenAiCompatibleProvider(HttpClient httpClient, string model = "gpt-4o-mini",
-            string? baseUrl = null, bool isVision = false, bool isCustom = false)
+            string? baseUrl = null, bool isVision = false, bool isCustom = false,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
             : this(httpClient, model, baseUrl, isVision, isCustom,
-                DefaultOpenAiBaseUrl, "OpenAI-compatible")
+                DefaultOpenAiBaseUrl, "OpenAI-compatible", protocol)
         {
         }
 
         protected OpenAiCompatibleProvider(HttpClient httpClient, string model,
             string? baseUrl, bool isVision, bool isCustom,
-            string defaultBaseUrl, string providerName)
+            string defaultBaseUrl, string providerName,
+            ApiProtocol protocol = ApiProtocol.OpenAiChat)
         {
             _defaultBaseUrl = defaultBaseUrl;
             ProviderName = providerName;
+            Protocol = protocol;
             _model = model;
             CurrentIsVision = isVision;
             CurrentIsCustom = isCustom;
@@ -328,6 +352,148 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         public string BaseUrl => _baseUrl;
 
         protected virtual void ApplyProviderHeaders(HttpClient httpClient, string baseUrl) { }
+
+        // ── 协议扩展点 ─────────────────────────────────────────────────────────
+        // 设计意图：ChatStreamAsync 的重试、读超时、诊断转储、内容缓冲等骨架逻辑
+        // 对所有协议一致；各协议（OpenAI Chat / Anthropic Messages / OpenAI Responses）
+        // 的差异只体现在端点路径、请求体形状、请求头、SSE 行格式与事件解析上。
+        // 因此子类只覆写下列钩子，不得整体重写 ChatStreamAsync —— 否则会绕过
+        // 读超时保护与统一重试策略。
+        // ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// 流开始前的重置钩子。协议子类在此清理事件名状态与累积缓冲；
+        /// 基类本身无跨行状态，故默认实现为空。
+        /// </summary>
+        protected virtual void OnStreamStarting()
+        {
+        }
+
+        /// <summary>
+        /// 把协议中立的请求对象映射为线上请求体。
+        /// 默认原样返回，即发送 OpenAI Chat Completions 形状。
+        /// </summary>
+        /// <param name="request">已由基类填充并完成消息规范化的协议中立请求。</param>
+        /// <param name="isStreaming">是否为流式调用，决定 stream 字段取值。</param>
+        /// <returns>待序列化的线上请求体对象。</returns>
+        protected virtual object BuildRequestBody(DeepSeekChatRequest request, bool isStreaming) => request;
+
+        /// <summary>
+        /// 在具体 HTTP 请求上注入协议专有请求头（认证方式、API 版本等）。
+        /// 必须落在请求级而非 HttpClient 默认头上，避免多协议 Provider 之间相互污染。
+        /// </summary>
+        /// <param name="httpRequest">即将发送的 HTTP 请求。</param>
+        /// <param name="apiKey">当前 API Key。</param>
+        protected virtual void ApplyProtocolHeaders(HttpRequestMessage httpRequest, string apiKey)
+        {
+        }
+
+        /// <summary>
+        /// 预处理一行 SSE 文本，输出待解析的 JSON 载荷。
+        /// 默认仅接受 OpenAI 兼容的 "data: " 前缀格式。
+        /// </summary>
+        /// <param name="line">原始行，可能为空行、event 行或注释行。</param>
+        /// <param name="jsonData">待解析的 JSON 载荷；返回 false 时无意义。</param>
+        /// <returns>该行是否携带可解析载荷。</returns>
+        protected virtual bool HandleSseLine(string line, out string? jsonData)
+        {
+            jsonData = null;
+            if (string.IsNullOrEmpty(line) || !line.StartsWith("data: "))
+                return false;
+
+            jsonData = line.Substring(6);
+            return true;
+        }
+
+        /// <summary>
+        /// 是否为本协议的流终止标记。基类为 OpenAI 的 [DONE]；
+        /// 无 [DONE] 的协议覆写为 false，由终止事件收尾。
+        /// </summary>
+        /// <param name="jsonData">已剥离前缀的 JSON 载荷。</param>
+        /// <returns>为 true 时结束流并执行收尾。</returns>
+        protected virtual bool IsStreamDone(string jsonData) => jsonData == "[DONE]";
+
+        /// <summary>
+        /// 解析一条 JSON 载荷并填充中立结果。
+        /// 默认实现解析 OpenAI Chat Completions 的 chunk 形状，并在此完成用量记账
+        /// （<c>LastUsage</c>、累计统计与缓存遥测）。
+        /// </summary>
+        /// <param name="jsonData">SSE 行内的 JSON 载荷。</param>
+        /// <param name="result">待填充的中立结果，调用前已由基类 Reset。</param>
+        /// <returns>该行是否产生可产出的内容或状态；false 表示跳过。</returns>
+        /// <exception cref="System.Text.Json.JsonException">
+        /// 载荷不是合法 JSON 时抛出，由调用方捕获并跳过该行。
+        /// </exception>
+        protected virtual bool TryParseStreamLine(string jsonData, StreamParseResult result)
+        {
+            var chunk = JsonSerializer.Deserialize<DeepSeekStreamChunk>(jsonData);
+
+            // P3-7：空 choices 数组（如仅携带 usage 的尾包）会令索引器抛
+            // ArgumentOutOfRangeException 且不在调用方 catch 白名单内，直接击穿流迭代器。
+            if (chunk?.Choices is { Count: > 0 })
+            {
+                string? finishReason = chunk.Choices[0]?.FinishReason;
+                if (!string.IsNullOrEmpty(finishReason))
+                {
+                    result.FinishReason = finishReason;
+                    LastFinishReason = finishReason;
+                    Logger.Info($"[API] 流式响应结束原因: {finishReason}");
+                }
+            }
+
+            var delta = chunk?.Choices is { Count: > 0 } ? chunk.Choices[0]?.Delta : null;
+            if (delta != null)
+            {
+                result.ReasoningDelta = delta.ReasoningContent;
+                result.ContentDelta = delta.Content;
+                result.Title = delta.Title;
+                if (delta.ToolCalls != null && delta.ToolCalls.Count > 0)
+                    result.ToolCallJson = JsonSerializer.Serialize(delta.ToolCalls);
+            }
+
+            if (chunk?.Usage != null)
+            {
+                LastUsage = chunk.Usage;
+                result.Usage = chunk.Usage;
+                AccumulateStats(chunk.Usage, _currentRequestModel);
+                // [CACHE] 伪前缀已移除：缓存统计改由遥测接收端消费，不再进入字符串流
+                CacheHitTelemetrySink.Instance.OnCacheStats(
+                    (int)chunk.Usage.EffectiveHitTokens,
+                    (int)chunk.Usage.PromptTokens);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 流收尾钩子，用于协议特有的结束处理（如 Anthropic 两段式 usage 合并）。
+        /// 基类随后统一执行缓存诊断、转储摘要与 <c>RequestCompleted</c> 事件，
+        /// 因此默认实现为空。
+        /// </summary>
+        /// <param name="finishReason">本次流的结束原因。</param>
+        /// <param name="usage">本次流捕获到的用量快照，未捕获时为 null。</param>
+        /// <param name="hadTerminalEvent">是否由协议终止事件结束（而非流自然结束）。</param>
+        protected virtual void OnStreamCompleted(string? finishReason, DeepSeekUsage? usage, bool hadTerminalEvent)
+        {
+        }
+
+        /// <summary>
+        /// 描述协议映射对请求体做的结构性改写（system 抽取、工具折叠、图片处理等），
+        /// 供诊断日志定位跨协议的前缀漂移。基类不做映射，返回空字符串。
+        /// </summary>
+        /// <param name="request">已填充完成的协议中立请求。</param>
+        /// <returns>单行摘要；返回空字符串表示无需输出。</returns>
+        protected virtual string DescribeProtocolMapping(DeepSeekChatRequest request) => string.Empty;
+
+        /// <summary>
+        /// 图片加载 400 的降级入口：从协议中立请求中剥离图片块。
+        /// 默认剥离 image_url 内容块；协议子类按自家图片块形状覆写。
+        /// </summary>
+        /// <param name="request">待就地修改的协议中立请求。</param>
+        /// <param name="strippedCount">被剥离的图片块数量。</param>
+        /// <returns>确实剥离了图片时返回 true。</returns>
+        protected virtual bool TryStripImageBlocksFromRequest(DeepSeekChatRequest request, out int strippedCount)
+            => TryStripImageBlocks(request.Messages, out strippedCount);
 
         /// <summary>
         /// 全局 ServicePointManager 一次性配置 — 优化 TCP 连接复用。
@@ -398,7 +564,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             UpdateModel(config.Model);
             CurrentIsCustom = config.IsCustom;
             CurrentIsVision = config.IsVision;
-            Logger.Info($"[API] 端点配置已更新: model={config.Model}, isCustom={config.IsCustom}, isVision={config.IsVision}");
+            Protocol = config.Protocol;
+            Logger.Info($"[API] 端点配置已更新: model={config.Model}, isCustom={config.IsCustom}, isVision={config.IsVision}, protocol={config.Protocol}");
+        }
+
+        /// <summary>
+        /// 运行期配置思考能力与思考强度。基类忽略该配置，
+        /// 由支持思考的协议子类（DeepSeek / Anthropic / Responses）覆写。
+        /// </summary>
+        /// <param name="enabled">是否启用思考。</param>
+        /// <param name="reasoningEffort">思考强度（low / medium / high），可为 null。</param>
+        public virtual void ConfigureThinking(bool enabled, string? reasoningEffort = "high")
+        {
         }
 
         /// <summary>由具体 Provider 按协议写入思考相关请求参数。</summary>
@@ -436,6 +613,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         /// <summary>运行时更新 API Key（P1：选项页保存后即时生效，无需重启）。</summary>
         public void UpdateApiKey(string apiKey)
         {
+            _apiKey = apiKey ?? string.Empty;
             _httpClient.DefaultRequestHeaders.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey ?? string.Empty);
         }
@@ -517,6 +695,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             bool requestConversationTitle = false)
         {
             LastFinishReason = null;
+            // 协议子类在此重置事件名状态与累积缓冲；基类无跨行状态，默认实现为空。
+            OnStreamStarting();
 
             // ── 工具 Schema 规范化：按名称排序，消除注册顺序对缓存的影响 ──
             //     参考 CodeWhale prefix_cache.rs:316-331
@@ -529,6 +709,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 ?? (normalizedTools != null && normalizedTools.Count > 0 ? "auto" : null);
 
             string effectiveModel = model ?? _model;
+            // 供默认流解析实现做成本统计（显式传入的 model 优先于实例模型）。
+            _currentRequestModel = effectiveModel;
             var request = new DeepSeekChatRequest
             {
                 Model = effectiveModel,
@@ -575,7 +757,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             LastSentMessages = ChatMessageCloner.CloneAll(request.Messages);
 
             // ── 预序列化请求体，供重试时复用 ──
-            var requestJson = SerializeRequest(request);
+            // 协议中立请求 → 线上请求体：基类默认原样返回，保持 OpenAI 行为不变。
+            var requestBody = BuildRequestBody(request, isStreaming: true);
+            var requestJson = SerializeRequest(requestBody);
             var requestBodyBytes = Encoding.UTF8.GetBytes(requestJson);
 
             // ── 开发者调试：为本次调用分配转储文件（未开启时零开销）──
@@ -583,6 +767,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             var callStopwatch = System.Diagnostics.Stopwatch.StartNew();
             // LastUsage 承载的是「上一次调用」的值，转储摘要必须只认本次真正收到的 usage。
             bool usageCaptured = false;
+            // 本次流中解析到的用量快照。收尾时必须用它而非 LastUsage：
+            // 异构协议（Anthropic / Responses）在收尾回调里才把用量写入 LastUsage。
+            DeepSeekUsage? capturedUsage = null;
             if (dumpScope.Enabled)
             {
                 ApiDebugDumpService.WriteRequest(dumpScope, requestJson);
@@ -601,7 +788,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                     sb.AppendLine($"outcome={outcome}");
                     sb.AppendLine($"provider={ProviderName}");
                     sb.AppendLine($"model={request.Model}");
-                    sb.AppendLine($"endpoint={BuildRequestUri(ChatEndpoint)}");
+                    sb.AppendLine($"endpoint={BuildRequestUri(ChatEndpointPath)}");
                     sb.AppendLine($"requestBytes={requestBodyBytes.Length}");
                     sb.AppendLine($"messages={request.Messages.Count}");
                     sb.AppendLine($"tools={normalizedTools?.Count ?? 0}");
@@ -654,6 +841,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 .Append(", assistant=").Append(diagAst)
                 .Append(", tool=").Append(diagTool)
                 .Append(" (含工具调用=").Append(diagAstTc).Append(')');
+
+            // ── 协议映射摘要：跨协议排查前缀漂移时，先确认线上请求体是否发生结构性改写 ──
+            string protocolSummary = DescribeProtocolMapping(request);
+            if (!string.IsNullOrEmpty(protocolSummary))
+                diag.Append("\n[API] 协议映射: ").Append(protocolSummary);
 
             // ── messages 前缀分段诊断（DeepSeek 缓存仅匹配 messages 字段）──
             int msg0Length = 0;   // 供 FlushCacheDiagnostics 估算 messages[0] 的 token 占比
@@ -751,18 +943,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             {
                 response = null;
                 string requestContext =
-                    $"provider={ProviderName}, model={request.Model}, endpoint={BuildRequestUri(ChatEndpoint)}, " +
+                    $"provider={ProviderName}, model={request.Model}, endpoint={BuildRequestUri(ChatEndpointPath)}, " +
                     $"messages={request.Messages.Count}, tools={normalizedTools?.Count ?? 0}, " +
                     $"requestBytes={requestBodyBytes.Length}, attempt={sendAttempt + 1}/{maxSendAttempts}";
 
                 try
                 {
-                    var req = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpoint))
+                    var req = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpointPath))
                     {
                         Content = new ByteArrayContent(requestBodyBytes)
                     };
                     req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
                     req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    // 协议专有头（如 Anthropic 的 x-api-key / anthropic-version）在请求级注入，
+                    // 不放 HttpClient 默认头，避免多协议 Provider 共享实例时相互污染。
+                    ApplyProtocolHeaders(req, _apiKey);
 
                     response = await _httpClient.SendAsync(
                         req,
@@ -806,14 +1001,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                     if (statusCode == (int)HttpStatusCode.BadRequest &&
                         !imageBlocksStripped &&
                         IsImageLoadingError(details) &&
-                        TryStripImageBlocks(request.Messages, out int strippedCount))
+                        TryStripImageBlocksFromRequest(request, out int strippedCount))
                     {
                         imageBlocksStripped = true;
                         response?.Dispose();
                         response = null;
 
                         // 剥离后请求体变化，需重新序列化并重算字节数（前缀缓存诊断用）。
-                        string strippedRequestJson = SerializeRequest(request);
+                        string strippedRequestJson = SerializeRequest(BuildRequestBody(request, isStreaming: true));
                         requestBodyBytes = Encoding.UTF8.GetBytes(strippedRequestJson);
                         ApiDebugDumpService.WriteRequest(dumpScope, strippedRequestJson);
                         Logger.Warn(
@@ -907,6 +1102,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
             // ── 缓冲聚合：减少 yield return 迭代次数 ──
             var contentBatch = new StringBuilder(512);
             const int ContentFlushThreshold = 100;
+            // 单实例复用，避免每行一次分配；由 TryParseStreamLine 钩子填充。
+            var streamParseResult = new StreamParseResult();
 
             // ── 本地函数：输出缓存诊断 + 磁盘转储 ──
             void FlushCacheDiagnostics()
@@ -981,11 +1178,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 if (dumpScope.Enabled)
                     ApiDebugDumpService.AppendResponseLine(dumpScope, line);
 
-                if (string.IsNullOrEmpty(line) || !line.StartsWith("data: "))
+                // 行前缀识别交由协议钩子处理（Anthropic 需要 event: 与 data: 配对）。
+                if (!HandleSseLine(line, out var jsonData) || jsonData == null)
                     continue;
 
-                var jsonData = line.Substring(6);
-                if (jsonData == "[DONE]")
+                if (IsStreamDone(jsonData))
                 {
                     // 结束前刷出残余缓冲
                     if (contentBatch.Length > 0)
@@ -994,6 +1191,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                         contentBatch.Clear();
                     }
                     // ── 在 [DONE] 处立即输出缓存诊断 + 磁盘转储 ──
+                    // 协议特有收尾（如 Anthropic 两段式 usage 合并）先执行，基类随后统一收尾。
+                    OnStreamCompleted(LastFinishReason, capturedUsage, hadTerminalEvent: true);
                     FlushCacheDiagnostics();
                     FlushDumpSummary("stream-done");
                     RaiseRequestCompleted();
@@ -1005,39 +1204,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 string? content = null;
                 string? toolCallJson = null;
                 string? conversationTitle = null;
+                // 协议中立解析：基类默认解析 OpenAI chunk，子类覆写钩子解析自家事件。
+                streamParseResult.Reset();
                 try
                 {
-                    var chunk = JsonSerializer.Deserialize<DeepSeekStreamChunk>(jsonData);
-                    // P3-7：空 choices 数组（如仅携带 usage 的尾包）会令索引器抛
-                    // ArgumentOutOfRangeException 且不在下方 catch 白名单内，直接击穿流迭代器。
-                    string? finishReason = null;
-                    var delta = chunk?.Choices is { Count: > 0 } ? chunk.Choices[0]?.Delta : null;
-                    if (chunk?.Choices is { Count: > 0 })
+                    if (!TryParseStreamLine(jsonData, streamParseResult))
+                        continue;
+
+                    reasoning = streamParseResult.ReasoningDelta;
+                    content = streamParseResult.ContentDelta;
+                    toolCallJson = streamParseResult.ToolCallJson;
+                    conversationTitle = streamParseResult.Title;
+                    if (streamParseResult.Usage != null)
                     {
-                        finishReason = chunk.Choices[0]?.FinishReason;
-                        if (!string.IsNullOrEmpty(finishReason))
-                        {
-                            LastFinishReason = finishReason;
-                            Logger.Info($"[API] 流式响应结束原因: {finishReason}");
-                        }
-                    }
-                    if (delta != null)
-                    {
-                        reasoning = delta.ReasoningContent;
-                        content = delta.Content;
-                        conversationTitle = delta.Title;
-                        if (delta.ToolCalls != null && delta.ToolCalls.Count > 0)
-                            toolCallJson = JsonSerializer.Serialize(delta.ToolCalls);
-                    }
-                    if (chunk?.Usage != null)
-                    {
-                        LastUsage = chunk.Usage;
+                        capturedUsage = streamParseResult.Usage;
                         usageCaptured = true;
-                        AccumulateStats(chunk.Usage, model);
-                        // [CACHE] 伪前缀已移除：缓存统计改由遥测接收端消费，不再进入字符串流
-                        CacheHitTelemetrySink.Instance.OnCacheStats(
-                            (int)chunk.Usage.EffectiveHitTokens,
-                            (int)chunk.Usage.PromptTokens);
                     }
                 }
                 catch (Exception ex) when (ex is JsonException || ex is FormatException || ex is InvalidOperationException)
@@ -1109,6 +1290,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 yield return contentBatch.ToString();
 
             // ── 流正常结束（无 [DONE] 时）输出缓存诊断 ──
+            OnStreamCompleted(LastFinishReason, capturedUsage, hadTerminalEvent: false);
             FlushCacheDiagnostics();
             FlushDumpSummary("stream-end");
             RaiseRequestCompleted();
@@ -1141,9 +1323,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
 
         #region 请求序列化与图片降级
 
-        /// <summary>序列化请求体（统一选项，供首发与降级重发复用）。</summary>
-        private static string SerializeRequest(DeepSeekChatRequest request)
-            => JsonSerializer.Serialize(request, RequestJsonOptions);
+        /// <summary>
+        /// 序列化线上请求体（统一选项，供首发与降级重发复用）。
+        /// 按对象的运行时类型序列化，使协议子类返回的自定义 DTO 形状真正生效。
+        /// </summary>
+        /// <param name="requestBody">待序列化的请求体对象。</param>
+        /// <returns>UTF-8 JSON 文本。</returns>
+        private static string SerializeRequest(object requestBody)
+            => requestBody == null
+                ? "{}"
+                : JsonSerializer.Serialize(requestBody, requestBody.GetType(), RequestJsonOptions);
 
         private static readonly JsonSerializerOptions RequestJsonOptions = new JsonSerializerOptions
         {
@@ -1338,7 +1527,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         /// <param name="messages">消息列表</param>
         /// <param name="cancellationToken">取消令牌</param>
         /// <returns>AI 返回的完整文本内容</returns>
-        public async Task<string> CompleteAsync(
+        public virtual async Task<string> CompleteAsync(
             IEnumerable<ChatApiMessage> messages,
             CancellationToken cancellationToken = default)
         {
@@ -1362,18 +1551,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 }
             }
 
-            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpoint))
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpointPath))
             {
-                Content = JsonContent.Create(request, options: new JsonSerializerOptions
-                {
-                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-                })
+                // 非流式路径同样走协议映射，避免子类的请求体形状被绕过。
+                Content = new StringContent(
+                    SerializeRequest(BuildRequestBody(request, isStreaming: false)),
+                    Encoding.UTF8,
+                    "application/json")
             };
+            ApplyProtocolHeaders(httpRequest, _apiKey);
 
             using var response = await _httpClient.SendAsync(httpRequest, cancellationToken);
             await ValidateResponseStatusAsync(
                 response,
-                $"model={request.Model}, endpoint={BuildRequestUri(ChatEndpoint)}, messages={request.Messages.Count}");
+                $"model={request.Model}, endpoint={BuildRequestUri(ChatEndpointPath)}, messages={request.Messages.Count}");
             response.EnsureSuccessStatusCode();
 
             var responseJson = await response.Content.ReadAsStringAsync();
@@ -1394,7 +1585,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
         /// 验证 API Key 是否有效。发送一个最小请求，检查响应。
         /// </summary>
         /// <returns>null 表示有效，否则返回错误描述</returns>
-        public async Task<string?> ValidateApiKeyAsync()
+        public virtual async Task<string?> ValidateApiKeyAsync()
         {
             try
             {
@@ -1411,18 +1602,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Providers
                 ApplyProviderRequestOptions(request, thinkingEnabled: false);
                 ApplyProviderEndpointShaping(request, isStreaming: false);
 
-                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpoint))
+                using var httpRequest = new HttpRequestMessage(HttpMethod.Post, BuildRequestUri(ChatEndpointPath))
                 {
-                    Content = JsonContent.Create(request, options: new JsonSerializerOptions
-                    {
-                        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
-                    })
+                    // 验证密钥同样按协议映射请求体与认证头（Anthropic 需要 x-api-key）。
+                    Content = new StringContent(
+                        SerializeRequest(BuildRequestBody(request, isStreaming: false)),
+                        Encoding.UTF8,
+                        "application/json")
                 };
+                ApplyProtocolHeaders(httpRequest, _apiKey);
 
                 using var response = await _httpClient.SendAsync(httpRequest);
                 await ValidateResponseStatusAsync(
                     response,
-                    $"model={request.Model}, endpoint={BuildRequestUri(ChatEndpoint)}");
+                    $"model={request.Model}, endpoint={BuildRequestUri(ChatEndpointPath)}");
                 return null; // 有效
             }
             catch (ApiKeyInvalidException ex)

@@ -2321,13 +2321,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                     // 下拉框切换不只是换模型名：来源切换时必须同步 Base URL、API Key 与视觉标记。
                     var config = DeepSeekEndpointResolver.Resolve(_options);
-                    _apiService.UpdateEndpoint(config);
+                    _chatProvider?.UpdateEndpoint(config);
                     UpdateEndpointCapabilityControls();
                     ApplyContextBudgetFromSettings(config.Model);
 
                     // 模型/来源切换影响 capture_window 等工具可见性 → 使 Agent 完整工具集缓存失效
                     _agentFactory?.InvalidateFullToolSetCache();
-                    Logger.Info($"模型端点切换为: source={targetSource}, baseUrl={_apiService.BaseUrl}, model={config.Model}");
+                    Logger.Info($"模型端点切换为: source={targetSource}, baseUrl={_chatProvider?.BaseUrl}, model={config.Model}");
 
                     // 官方 ↔ 自定义来源切换会改变联网搜索的下拉项（DeepSeek 官方仅在官方来源提供）
                     // 与官方 Search / Fetch 的可用性，必须重新按新来源刷新搜索配置。
@@ -2382,11 +2382,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             if (_isRefreshingCoreControls) return;
 
-            if (_apiService != null)
+            if (_chatProvider != null)
             {
                 bool enabled = ThinkingCheckBox.IsChecked == true;
                 string effort = EffortComboBox.SelectedItem as string ?? "high";
-                _apiService.ConfigureThinking(enabled, effort);
+                _chatProvider.ConfigureThinking(enabled, effort);
                 if (_options != null && _options.IsThinkingEnabled != enabled)
                 {
                     _options.IsThinkingEnabled = enabled;
@@ -2402,10 +2402,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             if (_isRefreshingCoreControls) return;
 
-            if (_apiService != null && EffortComboBox.SelectedItem is string effort)
+            if (_chatProvider != null && EffortComboBox.SelectedItem is string effort)
             {
                 bool enabled = ThinkingCheckBox.IsChecked == true;
-                _apiService.ConfigureThinking(enabled, effort);
+                _chatProvider.ConfigureThinking(enabled, effort);
                 // 持久化到设置
                 if (_options != null && _options.ReasoningEffort != effort)
                 {

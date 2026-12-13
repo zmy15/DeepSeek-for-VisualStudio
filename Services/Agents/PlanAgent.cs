@@ -92,7 +92,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
         }
 
-        public PlanAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Plan)
+        public PlanAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Plan)
         {
             var explore = new ExploreAgent(apiService);
             RegisterExploreAgent(explore, ref _exploreAgent);

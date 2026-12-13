@@ -1070,6 +1070,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         private readonly TextBox _nameBox;
         private readonly TextBox _baseUrlBox;
         private readonly TextBox _apiKeyBox;
+        /// <summary>协议选择下拉框：决定该端点使用哪套线上 API 协议。</summary>
+        private readonly ComboBox _protocolCombo;
         private readonly Button _removeButton;
         private readonly Label _hintLabel;
         private readonly List<CustomEndpointConfig> _endpoints;
@@ -1097,7 +1099,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             MinimizeBox = false;
             MaximizeBox = false;
             ShowInTaskbar = false;
-            ClientSize = new Size(760, 480);
+            ClientSize = new Size(760, 530);
             Font = new Font("Segoe UI", 9f);
 
             var descriptionLabel = new Label
@@ -1169,10 +1171,30 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             };
             _apiKeyBox.TextChanged += (_, _) => UpdateSelectedEndpoint();
 
+            // ── 协议选择：决定请求体与端点路径（OpenAI Chat / Anthropic Messages / OpenAI Responses）──
+            var protocolLabel = new Label
+            {
+                Text = l["settings.protocol.label"],
+                Location = new Point(312, 242),
+                AutoSize = true,
+            };
+            _protocolCombo = new ComboBox
+            {
+                Location = new Point(312, 262),
+                Width = 436,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+            };
+            foreach (var protocol in ApiProtocolExtensions.All)
+            {
+                _protocolCombo.Items.Add(new ProtocolComboItem(
+                    protocol, l["settings.protocol." + protocol.ToResourceKey()]));
+            }
+            _protocolCombo.SelectedIndexChanged += (_, _) => UpdateSelectedEndpoint();
+
             _hintLabel = new Label
             {
                 Text = l["settings.customEndpoints.modelsHint"],
-                Location = new Point(312, 242),
+                Location = new Point(312, 310),
                 Size = new Size(436, 70),
                 ForeColor = SystemColors.GrayText,
             };
@@ -1180,7 +1202,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             var okButton = new Button
             {
                 Text = l["settings.modelPicker.ok"],
-                Location = new Point(568, 436),
+                Location = new Point(568, 486),
                 Size = new Size(84, 28),
             };
             okButton.Click += OnOkClick;
@@ -1188,7 +1210,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             {
                 Text = l["settings.modelPicker.cancel"],
                 DialogResult = DialogResult.Cancel,
-                Location = new Point(664, 436),
+                Location = new Point(664, 486),
                 Size = new Size(84, 28),
             };
             AcceptButton = okButton;
@@ -1198,7 +1220,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             {
                 descriptionLabel, _endpointList, addButton, _removeButton,
                 nameLabel, _nameBox, baseUrlLabel, _baseUrlBox,
-                apiKeyLabel, _apiKeyBox, _hintLabel, okButton, cancelButton,
+                apiKeyLabel, _apiKeyBox, protocolLabel, _protocolCombo,
+                _hintLabel, okButton, cancelButton,
             });
 
             RefreshEndpointList();
@@ -1291,6 +1314,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                     _nameBox.Clear();
                     _baseUrlBox.Clear();
                     _apiKeyBox.Clear();
+                    _protocolCombo.Enabled = false;
                     _removeButton.Enabled = false;
                     return;
                 }
@@ -1303,6 +1327,9 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                         "settings.customEndpoints.officialName"];
                     _baseUrlBox.Text = DeepSeekProvider.DefaultBaseUrl;
                     _apiKeyBox.Text = _officialApiKey;
+                    // 官方端点恒为 OpenAI Chat 兼容协议，不允许用户改选
+                    _protocolCombo.Enabled = false;
+                    SelectProtocol(ApiProtocol.OpenAiChat);
                     _removeButton.Enabled = false;
                     _hintLabel.Text = LocalizationService.Instance[
                         "settings.customEndpoints.officialHint"];
@@ -1319,6 +1346,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                 _nameBox.Text = endpoint.Name;
                 _baseUrlBox.Text = endpoint.BaseUrl;
                 _apiKeyBox.Text = endpoint.ApiKey;
+                _protocolCombo.Enabled = true;
+                SelectProtocol(endpoint.Protocol);
                 _removeButton.Enabled = true;
                 _hintLabel.Text = LocalizationService.Instance[
                     "settings.customEndpoints.modelsHint"];
@@ -1349,7 +1378,51 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             endpoint.Name = _nameBox.Text.Trim();
             endpoint.BaseUrl = _baseUrlBox.Text.Trim();
             endpoint.ApiKey = _apiKeyBox.Text.Trim();
+            endpoint.Protocol = GetSelectedProtocol();
             UpdateEndpointListItem(index);
+        }
+
+        /// <summary>按协议值选中下拉项；找不到时回退到默认协议。</summary>
+        private void SelectProtocol(ApiProtocol protocol)
+        {
+            for (int i = 0; i < _protocolCombo.Items.Count; i++)
+            {
+                if (_protocolCombo.Items[i] is ProtocolComboItem item && item.Protocol == protocol)
+                {
+                    _protocolCombo.SelectedIndex = i;
+                    return;
+                }
+            }
+
+            if (_protocolCombo.Items.Count > 0)
+                _protocolCombo.SelectedIndex = 0;
+        }
+
+        /// <summary>读取下拉框当前选中的协议；未选中时回退到默认协议。</summary>
+        private ApiProtocol GetSelectedProtocol()
+            => _protocolCombo.SelectedItem is ProtocolComboItem item
+                ? item.Protocol
+                : ApiProtocol.OpenAiChat;
+
+        /// <summary>协议下拉项：值 + 本地化显示名。</summary>
+        private sealed class ProtocolComboItem
+        {
+            /// <summary>协议值。</summary>
+            public ApiProtocol Protocol { get; }
+
+            private readonly string _display;
+
+            /// <summary>构造下拉项。</summary>
+            /// <param name="protocol">协议值。</param>
+            /// <param name="display">本地化显示名。</param>
+            public ProtocolComboItem(ApiProtocol protocol, string display)
+            {
+                Protocol = protocol;
+                _display = display;
+            }
+
+            /// <summary>返回显示名，供 WinForms ComboBox 直接渲染。</summary>
+            public override string ToString() => _display;
         }
 
         private void OnOkClick(object? sender, EventArgs e)

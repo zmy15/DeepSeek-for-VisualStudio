@@ -23,7 +23,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public class AskAgent : BaseAgent
     {
-        public AskAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Ask) { }
+        public AskAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Ask) { }
 
         // ExploreAgent 引用由基类 BaseAgent.ExploreAgent 提供，
         // 由 AgentFactory 统一注入。不再使用 new 隐藏基类属性，

@@ -133,12 +133,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
 
             try
             {
-                using var apiService = new DeepSeekProvider(
-                    _config.ApiKey,
-                    _config.Model,
-                    baseUrl: _config.BaseUrl,
-                    isVision: _config.IsVision,
-                    isCustom: _config.IsCustom);
+                // 按端点声明的协议创建 Provider，确保测试连接与真实请求走同一套协议映射。
+                using var apiService = ChatProviderFactory.Create(_config, null);
                 string? error = await apiService.ValidateApiKeyAsync();
 
                 if (string.IsNullOrWhiteSpace(error))

@@ -29,7 +29,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public class ExploreAgent : BaseAgent
     {
-        public ExploreAgent(DeepSeekProvider apiService) : base(apiService, AgentType.Explore) { }
+        public ExploreAgent(IChatCompletionProvider apiService) : base(apiService, AgentType.Explore) { }
 
         #region Agent Definition
 

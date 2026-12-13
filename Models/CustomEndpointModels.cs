@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Serialization;
 
 namespace DeepSeek_v4_for_VisualStudio.Models
 {
@@ -18,6 +19,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string ApiKey { get; set; } = string.Empty;
 
         public List<string> Models { get; set; } = new();
+
+        /// <summary>
+        /// 该端点使用的线上协议；旧配置文件缺少该字段时回退 OpenAI Chat 兼容协议。
+        /// </summary>
+        [JsonPropertyName("protocol")]
+        [JsonConverter(typeof(ApiProtocolJsonConverter))]
+        public ApiProtocol Protocol { get; set; } = ApiProtocol.OpenAiChat;
 
         public CustomEndpointConfig()
         {
@@ -42,7 +50,8 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         }
 
         public CustomEndpointConfig Clone()
-            => new(Id, Name, BaseUrl, ApiKey, Models);
+            // 克隆必须保留协议，否则设置界面的复制/规范化流程会把协议重置为默认值。
+            => new(Id, Name, BaseUrl, ApiKey, Models) { Protocol = Protocol };
     }
 
     /// <summary>

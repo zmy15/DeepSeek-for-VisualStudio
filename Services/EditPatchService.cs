@@ -20,9 +20,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
     /// </summary>
     public class EditPatchService : IEditPatchService
     {
-        private readonly DeepSeekProvider _apiService;
+        /// <summary>聊天 Provider。本类当前只使用静态解析/匹配工具，保留引用以便后续扩展。</summary>
+        private readonly IChatCompletionProvider _apiService;
 
-        public EditPatchService(DeepSeekProvider apiService)
+        /// <summary>
+        /// 构造编辑补丁服务。
+        /// </summary>
+        /// <param name="apiService">聊天 Provider（协议无关接口）。</param>
+        /// <exception cref="ArgumentNullException"><paramref name="apiService"/> 为 null 时抛出。</exception>
+        public EditPatchService(IChatCompletionProvider apiService)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
         }

@@ -17,7 +17,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
     /// </summary>
     public class AgentFactory : IDisposable
     {
-        private readonly DeepSeekProvider _apiService;
+        /// <summary>聊天 Provider（协议无关）。所有 Agent 通过该接口发起请求。</summary>
+        private readonly IChatCompletionProvider _apiService;
         private BuiltInToolService? _builtInToolService;
         private McpManagerService? _mcpManager;
         private readonly IMemoryService? _memoryService;
@@ -103,10 +104,23 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
         }
 
-        public AgentFactory(DeepSeekProvider apiService,
+        /// <summary>
+        /// 构造 Agent 工厂。
+        /// </summary>
+        /// <param name="apiService">聊天 Provider（协议无关接口）。</param>
+        /// <param name="builtInToolService">内置工具服务。</param>
+        /// <param name="mcpManager">MCP 管理器。</param>
+        /// <param name="memoryService">记忆服务。</param>
+        /// <param name="deepSeekSpecific">
+        /// DeepSeek 专有能力引用（余额 / 计价 / FIM）。非 OpenAI Chat 协议下为 null，
+        /// 此时 apply_patch Healing 降级为不启用。
+        /// </param>
+        /// <exception cref="ArgumentNullException"><paramref name="apiService"/> 为 null 时抛出。</exception>
+        public AgentFactory(IChatCompletionProvider apiService,
             BuiltInToolService? builtInToolService = null,
             McpManagerService? mcpManager = null,
-            IMemoryService? memoryService = null)
+            IMemoryService? memoryService = null,
+            DeepSeekProvider? deepSeekSpecific = null)
         {
             _apiService = apiService ?? throw new ArgumentNullException(nameof(apiService));
             _builtInToolService = builtInToolService;
@@ -115,7 +129,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // ── 注入 ApiService 到 BuiltInToolService 以启用 apply_patch Healing ──
             if (_builtInToolService != null)
-                _builtInToolService.ApiService = _apiService;
+            {
+                _builtInToolService.ApiService = deepSeekSpecific ?? apiService as DeepSeekProvider;
+            }
         }
 
         /// <summary>
