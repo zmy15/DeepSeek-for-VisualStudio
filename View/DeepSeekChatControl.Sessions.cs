@@ -909,6 +909,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (run.StreamingReasoning.Length > 0)
                     msg.ReasoningContent = run.StreamingReasoning.ToString();
 
+                // ── 过程标记必须与时间线一起回填 ──
+                // 控件级「本轮是否产生过程」在切走后会被别的任务重置，只有时间线本身是该 run
+                // 独占的证据：非空即说明这一轮跑过思考或工具调用。
+                // 漏掉这一步会让静态重建与收尾都退化为「时间线 + 正文整体走 Markdown」，
+                // ⟦think⟧ 标记与工具调用行会原样裸露在气泡里。
+                if (run.TimelineContent.Length > 0)
+                {
+                    msg.IsProcessMessage = true;
+                    if (!string.IsNullOrEmpty(run.TurnId))
+                        msg.TurnId = run.TurnId;
+                }
+
                 // 仍在执行的保持流式样式，否则切回后气泡状态与停止按钮会互相矛盾。
                 msg.IsStreaming = run.IsActive;
                 msg.IsRendered = true;

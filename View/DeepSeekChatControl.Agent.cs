@@ -905,6 +905,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         runMessage,
                         routing?.TargetAgent ?? _activeAgent?.Definition.Type ?? AgentType.Ask);
 
+                    // 轮次标识随运行态一起保存：切走后控件级 _currentAgentTurnId 会被新任务覆盖，
+                    // 切回时必须能从 run 上取回本轮标识，否则过程折叠块无法正确归属。
+                    newRun.TurnId = _currentAgentTurnId;
+
                     if (!TryRegisterRun(newRun))
                     {
                         // A 阶段单任务上限的防御性兜底：入口处已拦截，这里防止并发路径绕过。
@@ -1640,6 +1644,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 更新消息状态为最终完成态（下标无效时跳过更新，与旧分支行为一致）──
             string timelineContent;
+            ChatMessage? finalizedMessage = null;
             // 收尾前补一次思考入线：本轮若没有工具调用，思考此前从未被 flush 过，
             // 不补这一次它就只能躺在 ReasoningContent 里，界面上完全不显示
             FlushStreamingReasoningToTimeline(msgIndex);
@@ -1649,6 +1654,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (msgIndex >= 0 && msgIndex < _messages.Count)
                 {
                     var msg = _messages[msgIndex];
+                    finalizedMessage = msg;
                     msg.Content = content;
                     msg.TimelineContent = timelineContent;
                     msg.ToolCallCount = _agentTurnToolCallCount;
@@ -1675,7 +1681,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             BatchStreamingUpdate(msgIndex, timelineContent, reasoning, isComplete: true, finalContent: content);
 
             // ── 使用非阻塞 PostWebMessageAsString 发送最终渲染 ──
-            PostStreamEnd(msgIndex, content, reasoning, combinedFooter);
+            PostStreamEnd(msgIndex, content, reasoning, combinedFooter, finalizedMessage);
         }
 
         /// <summary>

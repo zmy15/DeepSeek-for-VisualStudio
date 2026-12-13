@@ -94,6 +94,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
         public bool NeedsUiSync { get; set; }
 
         /// <summary>
+        /// 本轮执行分配到的轮次标识，与助手消息的 <c>TurnId</c> 同源。
+        /// <para>
+        /// 必须由运行态自己持有：切走会话后控件级「当前轮次」会被新任务覆盖，
+        /// 切回时若从控件字段取值，会把这一轮的过程折叠块错挂到别的轮次上。
+        /// </para>
+        /// </summary>
+        public string? TurnId { get; set; }
+
+        /// <summary>
         /// 上一次已序列化写入消息 <c>PlanJson</c> 的计划快照。
         /// 用于比较节流：只在计划内容真正变化时才重新序列化，避免每个流式增量都付出序列化开销。
         /// </summary>

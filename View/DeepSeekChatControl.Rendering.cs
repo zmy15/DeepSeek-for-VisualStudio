@@ -2178,12 +2178,61 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private PendingStreamEnd? _pendingStreamEnd;
 
         /// <summary>
+        /// 按消息身份解析 streamEnd 要写入的下标。
+        /// <para>
+        /// 会话切换会从快照整体重建 <c>_messages</c>，切换前捕获的下标随之失效；
+        /// 因此优先用消息实例在当前列表中的位置，实例已不在列表时退回按 <c>NodeId</c>
+        /// 匹配（快照反序列化会替换对象实例），都找不到则返回 -1，表示不该渲染。
+        /// </para>
+        /// </summary>
+        /// <param name="identity">期望写入的消息实例，可为 null（此时沿用原始下标）。</param>
+        /// <param name="fallbackIndex">身份缺失时使用的下标。</param>
+        /// <returns>可用于渲染的下标；-1 表示目标消息已不在当前列表。</returns>
+        private int ResolveStreamEndIndex(Models.ChatMessage? identity, int fallbackIndex)
+        {
+            if (identity == null)
+                return fallbackIndex;
+
+            lock (_lock)
+            {
+                for (int i = 0; i < _messages.Count; i++)
+                {
+                    if (ReferenceEquals(_messages[i], identity))
+                        return i;
+                }
+
+                if (!string.IsNullOrEmpty(identity.NodeId))
+                {
+                    for (int i = 0; i < _messages.Count; i++)
+                    {
+                        if (string.Equals(_messages[i].NodeId, identity.NodeId, StringComparison.Ordinal))
+                            return i;
+                    }
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>
         /// 通过 PostWebMessageAsString 非阻塞推送流式完成（含 Markdown 渲染 HTML）。
         /// 若消息过大导致 PostWebMessageAsString 失败，自动降级为全量页面刷新。
         /// 页面尚在重建时不能静默丢弃，否则气泡会永远停在占位/纯文本状态。
         /// </summary>
-        private void PostStreamEnd(int messageIndex, string fullContent, string reasoningContent, string? extraFooterHtml = null)
+        private void PostStreamEnd(int messageIndex, string fullContent, string reasoningContent,
+            string? extraFooterHtml = null, Models.ChatMessage? expectedMessage = null)
         {
+            // ── 按消息身份校准下标 ──
+            // 会话切换会整体重建 _messages（SwitchToSession），切换前捕获的下标可能已指向
+            // 另一条消息；直接沿用会把这一轮的终态 HTML 写进别人的气泡。
+            messageIndex = ResolveStreamEndIndex(expectedMessage, messageIndex);
+            if (messageIndex < 0)
+            {
+                Logger.Warn("[Render] streamEnd 目标消息已不在当前列表，跳过渲染"
+                    + $" (expectedNode={expectedMessage?.NodeId ?? "-"})");
+                return;
+            }
+
             if (ChatWebView?.CoreWebView2 == null || !_pageReady)
             {
                 // ── 页面重建窗口（主题/语言切换、WebView 重建、会话切换）──
@@ -2311,7 +2360,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             Logger.Info($"[Render] 页面就绪，补发被丢弃的 streamEnd (idx={snapshot.MessageIndex})");
             try
             {
-                PostStreamEnd(snapshot.MessageIndex, snapshot.FullContent, snapshot.ReasoningContent, snapshot.FooterHtml);
+                PostStreamEnd(snapshot.MessageIndex, snapshot.FullContent, snapshot.ReasoningContent,
+                    snapshot.FooterHtml, snapshot.Message);
             }
             catch (Exception ex)
             {

@@ -749,12 +749,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 int streamingIdx;
                 string partialContent;
                 string partialReasoning;
+                ChatMessage? stoppedMessage = null;
                 lock (_lock)
                 {
                     streamingIdx = _currentStreamingMsgIndex;
                     if (streamingIdx >= 0 && streamingIdx < _messages.Count)
                     {
                         var msg = _messages[streamingIdx];
+                        stoppedMessage = msg;
                         partialContent = msg.Content ?? string.Empty;
                         partialReasoning = msg.ReasoningContent ?? string.Empty;
                         msg.IsStreaming = false;
@@ -781,7 +783,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 发送 streamEnd 以渲染 Markdown 并注入重试按钮 ──
                 if (streamingIdx >= 0 && !string.IsNullOrEmpty(partialContent))
                 {
-                    PostStreamEnd(streamingIdx, partialContent, partialReasoning);
+                    PostStreamEnd(streamingIdx, partialContent, partialReasoning, expectedMessage: stoppedMessage);
                 }
             }
             catch (Exception ex) { Logger.Error($"StopGeneration 异常: {ex.Message}", ex); }

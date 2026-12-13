@@ -369,7 +369,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             //    否则流式结束的 innerHTML 覆盖会丢掉过程容器结构 ──
             string bodyHtml;
             string processTimeline = (timelineContent ?? string.Empty).Trim();
-            if (isProcessMessage && processTimeline.Length > 0)
+            // ── 时间线非空即视为过程内容 ──
+            // isProcessMessage 是「本轮跑过工具/步骤」的语义标记，但历史消息与会话切换恢复出的
+            // 消息可能缺失该标记；此时若仍按 false 处理，整段「时间线 + 正文」会被拼成普通 Markdown，
+            // ⟦think⟧ 标记与工具调用行原样裸露。时间线本身才是过程存在的直接证据。
+            if (processTimeline.Length > 0)
             {
                 string processHtml = RenderTimelineHtml(processTimeline);
                 string finalHtml = string.IsNullOrWhiteSpace(fullContent)
@@ -1050,7 +1054,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 过程内容（Agent 时间线）与最终总结分开渲染：
             //    时间线平铺常显，最终总结排在其后 ──
             string timelineContent = (msg.TimelineContent ?? string.Empty).Trim();
-            bool hasProcessPanel = msg.IsProcessMessage && timelineContent.Length > 0;
+            // ── 时间线非空即渲染过程块 ──
+            // IsProcessMessage 可能因历史数据或会话切换恢复而缺失；若此时按 false 处理，
+            // 「时间线 + 正文」会被整体交给 Markdown 渲染，⟦think⟧ 标记与工具调用行裸露在气泡里。
+            // 时间线本身即为过程存在的直接证据，不能只依赖语义标记。
+            bool hasProcessPanel = timelineContent.Length > 0;
 
             // 复制/重试按钮与 data-raw-content 使用「过程 + 总结」的完整文本，保持原有语义
             string displayContent = BuildAssistantDisplayContent(msg.TimelineContent, msg.Content);

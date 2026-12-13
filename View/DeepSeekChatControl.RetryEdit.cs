@@ -250,6 +250,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _activeSession,
                     thinkingMsg,
                     AgentType.Edit);
+                // 同 Agent 主流程：本轮标识落到运行态，供会话切换切回时回填消息使用。
+                newRun.TurnId = _currentAgentTurnId;
                 if (!TryRegisterRun(newRun))
                 {
                     lock (_lock)
@@ -1589,7 +1591,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
-                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
+                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent,
+                        expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }
@@ -1602,7 +1605,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
-                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
+                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent,
+                        expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }
@@ -1615,7 +1619,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
                     PostStreamEnd(newAssistantIdx,
-                        assistantMsg.Content, assistantMsg.ReasoningContent);
+                        assistantMsg.Content, assistantMsg.ReasoningContent, expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }
