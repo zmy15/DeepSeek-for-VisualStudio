@@ -19,6 +19,117 @@ namespace DeepSeek_v4_for_VisualStudio.View
     /// </summary>
     public partial class DeepSeekChatControl
     {
+        #region 会话输入草稿（运行期内存缓存）
+
+        /// <summary>
+        /// 按会话 Id 缓存的输入区草稿（输入框文本 + 待发附件路径）。
+        /// <para>
+        /// 仅存在于控件生命周期内的内存中，不写入 sessions.json，也不在
+        /// <see cref="ChatSession"/> 上新增字段：需求只要求「切换会话再切回能保留」，
+        /// 不做跨重启恢复，避免为了 UI 草稿污染会话持久化格式。
+        /// </para>
+        /// <para>
+        /// 键为 <see cref="ChatSession.Id"/>，使用序数比较与会话查找口径保持一致。
+        /// </para>
+        /// </summary>
+        private readonly Dictionary<string, SessionInputDraft> _sessionInputDrafts
+            = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// 单个会话的输入区草稿快照。
+        /// </summary>
+        private sealed class SessionInputDraft
+        {
+            /// <summary>输入框文本。</summary>
+            public string Text { get; init; } = string.Empty;
+
+            /// <summary>待发送的附件路径快照，保留用户添加顺序。</summary>
+            public List<string> FilePaths { get; init; } = new();
+        }
+
+        /// <summary>
+        /// 把当前输入区的文本与附件保存为当前活跃会话的草稿。
+        /// <para>
+        /// 文本与附件同时为空时直接移除条目而不是存空快照，
+        /// 否则长期使用后字典里会堆积大量无意义的空草稿。
+        /// </para>
+        /// </summary>
+        private void SaveActiveSessionInputDraft()
+        {
+            string? sessionId = _activeSession?.Id;
+            if (string.IsNullOrEmpty(sessionId)) return;
+
+            string text = InputTextBox.Text ?? string.Empty;
+            var filePaths = _attachedFilePaths.ToList();
+
+            if (text.Length == 0 && filePaths.Count == 0)
+            {
+                _sessionInputDrafts.Remove(sessionId!);
+                return;
+            }
+
+            _sessionInputDrafts[sessionId!] = new SessionInputDraft
+            {
+                Text = text,
+                FilePaths = filePaths,
+            };
+        }
+
+        /// <summary>
+        /// 从内存缓存恢复指定会话的输入区草稿；该会话没有草稿时清空输入区。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id；为空时按「无草稿」处理。</param>
+        private void RestoreSessionInputDraft(string? sessionId)
+        {
+            SessionInputDraft? draft = null;
+            if (!string.IsNullOrEmpty(sessionId))
+                _sessionInputDrafts.TryGetValue(sessionId!, out draft);
+
+            // 赋值会触发 InputTextBox_TextChanged：占位提示显隐、@ / 补全检测都会随之刷新。
+            // 但若草稿末尾正好是 @ 或 /，补全弹框会被自动打开，切会话时属于误弹，这里主动关闭。
+            InputTextBox.Text = draft?.Text ?? string.Empty;
+            InputTextBox.CaretIndex = InputTextBox.Text.Length;
+            if (SkillSuggestionPopup.IsOpen)
+                SkillSuggestionPopup.IsOpen = false;
+            if (AgentSuggestionPopup.IsOpen)
+                AgentSuggestionPopup.IsOpen = false;
+
+            // _attachedFilePaths 是 readonly 集合，只能原地清空后再回填，不能替换引用。
+            _attachedFilePaths.Clear();
+            if (draft != null && draft.FilePaths.Count > 0)
+                _attachedFilePaths.AddRange(draft.FilePaths);
+
+            RefreshAttachedFilesUI();
+            UpdatePlaceholderVisibility();
+        }
+
+        /// <summary>
+        /// 清除当前会话的草稿缓存，并清空输入框与附件列表。
+        /// <para>
+        /// 发送成功后必须调用：否则切走再切回会把已经发送出去的内容重新填回输入框。
+        /// </para>
+        /// </summary>
+        private void ClearActiveSessionInputDraft()
+        {
+            DiscardSessionInputDraft(_activeSession?.Id);
+
+            InputTextBox.Text = string.Empty;
+            ClearAttachedFiles();
+            UpdatePlaceholderVisibility();
+        }
+
+        /// <summary>
+        /// 删除指定会话的草稿缓存。会话被删除时调用，避免字典随会话数量无限增长。
+        /// </summary>
+        /// <param name="sessionId">要清理的会话 Id；为空时忽略。</param>
+        private void DiscardSessionInputDraft(string? sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return;
+            _sessionInputDrafts.Remove(sessionId!);
+        }
+
+        #endregion
+
         #region Private Methods - Session Management
 
         /// <summary>
@@ -1012,6 +1123,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
 
+                // ── 保存当前输入区草稿（文本 + 附件）──
+                // 必须在 _activeSession 仍指向旧会话时调用；放到 _activeSession = session 之后
+                // 会把旧会话的草稿错存到新会话名下。
+                SaveActiveSessionInputDraft();
+
                 // 保存当前会话
                 SaveCurrentSession();
 
@@ -1197,6 +1313,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框选中项
                 PopulateSessionComboBox();
+
+                // ── 恢复目标会话的输入区草稿 ──
+                // 放在此处而非 _activeSession 赋值处：PopulateSessionComboBox 已完成程序化选中，
+                // 不会因 SelectionChanged 再次触发切换，此时恢复不会被后续流程覆盖。
+                RestoreSessionInputDraft(_activeSession?.Id);
 
                 // 完整刷新浏览器
                 // 页面壳未变，只要求重绘消息容器：**不置 _pageReady**。
@@ -1509,6 +1630,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
 
+                // 新会话会让输入框清空，故先把旧会话的草稿（文本 + 附件）存进内存缓存
+                SaveActiveSessionInputDraft();
+
                 // 把树/历史/累计统计写回旧会话，但先不落盘：
                 // 下面登记新会话后会统一提交一次，避免整个容器被完整序列化并写盘两遍。
                 SaveCurrentSession(persist: false);
@@ -1564,8 +1688,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _webSearchService?.ResetOfficialToolStats();
             OcrService.ResetOfficialOcrStats();
 
-            // 清空附件列表
-            ClearAttachedFiles();
+            // 新会话没有草稿：输入框与附件一起清空（该方法内部会刷新附件 UI）
+            ClearActiveSessionInputDraft();
 
             // 刷新浏览器
             RebuildMessagesHtml();
@@ -1675,6 +1799,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string deletedSessionId = _activeSession.Id;
                 _sessionsContainer.Sessions.Remove(_activeSession);
                 TryDeleteSessionMemory(deletedSessionId);
+                // 会话已删除，对应内存草稿一并丢弃，避免字典里留下访问不到的孤儿条目
+                DiscardSessionInputDraft(deletedSessionId);
 
                 // 切换到「最近活跃」的会话，而非列表中的第一个。
                 // _sessionsContainer.Sessions 是按创建顺序追加的（最旧在前），
@@ -1766,6 +1892,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框并持久化
                 PopulateSessionComboBox();
+
+                // 接替会话可能存有未发送的草稿，切换后一并恢复
+                RestoreSessionInputDraft(_activeSession?.Id);
                 ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 // 刷新浏览器

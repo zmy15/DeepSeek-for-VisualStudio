@@ -1247,6 +1247,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
             UpdateButtonsState();
             InputTextBox.Text = string.Empty;
+            // 编辑重发不消费附件，只清空文本；同步草稿缓存避免切走再切回时把这段文本填回输入框
+            SaveActiveSessionInputDraft();
             StatusLabel.Text = LocalizationService.Instance["agent.status.regenerating"];
 
             bool canProceed = await CheckAndRevertFileChangesAsync(userMsgIndex);
