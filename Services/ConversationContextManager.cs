@@ -1013,8 +1013,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 只在请求副本上临时存在、从不落库：
         ///   1. Handoff 分支插入的 volatile 上下文块（当前解决方案 / Git / IDE 快照）；
         ///   2. Handoff 目标 Agent 的任务提示（「[当前任务目标] 你是一个 Edit Agent…」）；
-        ///   3. 显式 @Agent 路由的 doNotHandoff 边界指令；
-        ///   4. Agent 专属行为指令（末尾 system）。
+        ///   3. Agent 专属行为指令（末尾 system）。
         /// 这些一旦不入库，从 <c>_entries</c> 重建历史的链路（子任务、会话持久化、重启恢复）
         /// 就会看到一份「缺了几条」的历史：既丢上下文，也让前缀缓存从缺失点断裂。
         ///

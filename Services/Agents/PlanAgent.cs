@@ -398,7 +398,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             context.ToolHistoryInsertIndex = messages.Count;
             if (!string.IsNullOrWhiteSpace(stageSystemPrompt))
                 messages.Add(new ChatApiMessage { Role = "system", Content = stageSystemPrompt });
-            AppendExplicitRouteInstruction(messages);
             return messages;
         }
 

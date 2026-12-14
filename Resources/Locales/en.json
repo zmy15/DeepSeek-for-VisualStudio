@@ -1131,7 +1131,6 @@
 	"agent.edit.newProjectFile": "New project file: {0}",
 	"agent.edit.projectConfigChange": "Make necessary configuration changes to `{0}`",
 	"agent.edit.textOnlyRetryPrompt": "Your previous reply contained text only and did not call any tool. Directly call tools to complete this step. If you confirm the step is already complete, reply with exactly DONE.",
-	"agent.explicitRoute.doNotHandoff": "The user explicitly selected @{0} as the starting agent. Start directly from this node, and do not hand off merely because of task complexity, scope, or reclassification. Only hand off when the current agent lacks the tool permissions required to complete an explicit user request. After completing this node, continue with the normal downstream workflow, including verification, build, and summary.",
 	"agent.handoff.defaultLabel": "Handoff Task",
 	"agent.log.answersReceived": "Received user answers: {0}",
 	"agent.log.askCancelled": "Answer cancelled",

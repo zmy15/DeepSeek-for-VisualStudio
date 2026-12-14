@@ -1938,6 +1938,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private void TryScheduleAutoMemoryRecord()
         {
+            if (!ShouldRunAutoMemoryExtraction(_activeAgent?.Definition.Type))
+            {
+                Logger.Info("[Memory] Plan 不执行自动记忆提取，已跳过");
+                return;
+            }
+
             // ── 一次回答结束后根据需要自动记录 memory ──
             _ = Task.Run(async () =>
             {
@@ -1985,6 +1991,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private async Task AutoRecordMemoryAsync()
         {
             if (_activeAgent == null || _contextManager == null || _memoryService == null) return;
+            if (!ShouldRunAutoMemoryExtraction(_activeAgent.Definition.Type)) return;
 
             try
             {
@@ -2015,6 +2022,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private bool TryStartParallelMemoryExtraction(AgentHandoff summaryHandoff, AgentResult sourceResult)
         {
+            if (!ShouldRunAutoMemoryExtraction(
+                    summaryHandoff.SourceAgent ?? _activeAgent?.Definition.Type))
+            {
+                return false;
+            }
+
             if (!summaryHandoff.IsSummaryOnly
                 || _memoryService == null
                 || summaryHandoff.ForwardedMessages is not { Count: > 0 })
@@ -2074,6 +2087,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             return true;
         }
+
+        /// <summary>
+        /// 判断某种 Agent 完成后是否允许执行自动记忆提取。
+        /// Plan 的产物是待执行计划而非对话结论，不进入记忆提取链路。
+        /// </summary>
+        /// <param name="agentType">完成本轮工作的 Agent 类型；空值按允许处理。</param>
+        /// <returns>允许自动提取时返回 true；Plan 返回 false。</returns>
+        internal static bool ShouldRunAutoMemoryExtraction(AgentType? agentType)
+            => agentType != AgentType.Plan;
 
         /// <summary>
         /// 使用总结 Handoff 的精确前缀构建记忆提取消息，确保复用相同缓存前缀。

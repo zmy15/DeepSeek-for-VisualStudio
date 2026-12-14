@@ -1064,7 +1064,6 @@
 	"agent.edit.newProjectFile": "新建项目文件: {0}",
 	"agent.edit.projectConfigChange": "对 `{0}` 进行必要的配置变更",
 	"agent.edit.textOnlyRetryPrompt": "上一条回复只有文字说明，没有调用任何工具。请直接调用工具完成当前步骤；如果你确认当前步骤已经完成，只回复 DONE。",
-	"agent.explicitRoute.doNotHandoff": "用户通过 @{0} 显式指定了起始 Agent。请从当前节点直接开始执行，不要仅因任务复杂度、范围大小或重新分类而移交。只有当前 Agent 受工具权限限制无法完成用户明确要求的操作时，才允许进行必要的能力边界移交。完成当前节点后，继续遵循正常的下游流程（如验证、构建和总结）。",
 	"agent.exploreFailed": "Error: ExploreAgent 失败: {0}",
 	"agent.exploreNoContent": "(ExploreAgent 完成但无内容)",
 	"agent.exploreResultTruncated": "\n>  探索结果已截断（总量超限），完整内容见对话历史。",
