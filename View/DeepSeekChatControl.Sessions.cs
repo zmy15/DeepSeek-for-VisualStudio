@@ -1314,6 +1314,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 更新下拉框选中项
                 PopulateSessionComboBox();
 
+                // ── 按新会话重算按钮状态 ──
+                // 切换前那次 UpdateButtonsState（DetachRunFromUi 之后）的判据仍是旧会话 Id，
+                // 切到一个正在后台运行的会话时会把停止按钮判成 Collapsed；
+                // 此处 _activeSession 已指向目标会话，必须重算一次，
+                // 停止按钮与「清空」禁用态才会反映真实运行状态。
+                UpdateButtonsState();
+
                 // ── 恢复目标会话的输入区草稿 ──
                 // 放在此处而非 _activeSession 赋值处：PopulateSessionComboBox 已完成程序化选中，
                 // 不会因 SelectionChanged 再次触发切换，此时恢复不会被后续流程覆盖。
@@ -1892,6 +1899,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框并持久化
                 PopulateSessionComboBox();
+
+                // ── 按接替会话重算按钮状态 ──
+                // 删除前那次 UpdateButtonsState 的判据还是被删掉的会话；接替会话若正在后台运行，
+                // 停止按钮会被判成 Collapsed。此处 _activeSession 已切换到接替会话，必须重算一次。
+                UpdateButtonsState();
 
                 // 接替会话可能存有未发送的草稿，切换后一并恢复
                 RestoreSessionInputDraft(_activeSession?.Id);
