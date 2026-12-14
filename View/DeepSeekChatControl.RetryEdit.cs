@@ -264,6 +264,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     return;
                 }
                 handoffRun = newRun;
+                // 按钮判据是运行态注册表（IsActiveSessionGenerating），冷启动路径不经过
+                // SendMessageCoreAsync，没有发送入口的那次刷新；注册成功后必须补刷一次，
+                // 否则整个生成期间停止按钮会一直停在 Collapsed。
+                UpdateButtonsState();
                 // 锚定到消息对象本身：消息列表若被整体替换（加载会话/解决方案重载），
                 // 下标会失效，锚点可让后续写回安全失败而不是改错消息。
                 SetAgentStreamingTarget(_messages.Count - 1);

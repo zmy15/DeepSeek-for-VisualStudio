@@ -921,6 +921,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                     registeredRun = newRun;
 
+                    // 停止按钮/清空按钮的判据是运行态注册表（IsActiveSessionGenerating），
+                    // 而发送入口那次刷新发生在 run 注册之前，判据必然为 false；注册成功后
+                    // 必须再刷一次，否则整个生成期间停止按钮会一直停在 Collapsed。
+                    UpdateButtonsState();
+
                     // 重新绑定流式目标：此时注册表已有该 run，锚点才能绑定到它。
                     SetAgentStreamingTarget(_agentStreamingMsgIndex);
                 }
