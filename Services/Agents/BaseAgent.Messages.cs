@@ -26,7 +26,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 构建上下文感知的消息列表，将 Agent 的 system prompt 与对话历史合并。
         /// 
         /// ── 消息结构（v1.1.12）──
-        ///   messages[0] = 稳定 system（SharedImmutablePrefix + fixedPrompt）
+        ///   messages[0] = 稳定 system（fixedPrompt + SharedImmutablePrefix，拼接顺序与
+        ///                 <c>ConversationContextManager.BuildStableSystemPrompt</c> 一致）
         ///   messages[1] = 可选用户记忆（会话级固定前缀）
         ///   messages[2] = 可选 dynamicBlock（压缩摘要）
         ///   messages[3..N] = 对话历史（来自 ContextManager，起始位置固定）
@@ -181,8 +182,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
             else
             {
-                if (ctxManager != null)
+                // ── 优先复用父会话稳定前缀快照（子代理缓存命中）──
+                //   拒绝共享 ContextManager 的子代理（如 Explore）只拿得到空 CM，
+                //   其 BuildContextPrefix() 仅产出共享前缀，messages[0] 与主会话不同，
+                //   前缀缓存因此无法命中。父级派发时已投递稳定前缀快照
+                //   （稳定 system + 用户记忆 + 动态块，不含历史），此处直接复用，
+                //   使子代理请求自 messages[0] 起与主会话逐字节一致。
+                //   快照由派发方按次新建且仅本次消费，无需克隆。
+                var sharedPrefix = Context?.SharedPrefixMessages;
+                if (sharedPrefix != null && sharedPrefix.Count > 0)
+                {
+                    messages.AddRange(sharedPrefix);
+                }
+                else if (ctxManager != null)
+                {
                     messages.AddRange(ctxManager.BuildContextPrefix());
+                }
 
                 if (messages.Count == 0)
                     messages.Add(new ChatApiMessage { Role = "system", Content = GetSharedImmutablePrefix() });

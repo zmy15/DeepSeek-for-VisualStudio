@@ -105,6 +105,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                             // Explore 的 assistant/tool 链插入父 assistant(tool_calls) 与
                             // 对应 tool 结果之间，破坏 API 要求的严格配对顺序。
                             ContextManager = new ConversationContextManager(),
+                            // 隔离 CM 实例的代价是子代理拿不到父会话前缀：空 CM 的
+                            // BuildContextPrefix() 只能产出共享前缀，messages[0] 与主会话不同，
+                            // 前缀缓存因此无法命中。这里额外投递父级稳定前缀快照
+                            // （稳定 system + 用户记忆 + 动态块，不含历史），
+                            // 让 Explore 请求自 messages[0] 起与主会话逐字节一致。
+                            // 快照只读，不回写父 CM。
+                            SharedPrefixMessages = Context?.ContextManager?.BuildContextPrefix(),
                             ExecutionDepth = (Context?.ExecutionDepth ?? 0) + 1,
                             FileReadCache = exploreFileCache,
                         };

@@ -185,6 +185,16 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public Services.ConversationContextManager? ContextManager { get; set; }
 
         /// <summary>
+        /// 父会话稳定缓存前缀的只读快照（由 <c>ConversationContextManager.BuildContextPrefix()</c> 生成）。
+        /// 存储的消息依次为：稳定 system（固定提示词 + 共享前缀）、可选用户记忆块、可选动态上下文块，
+        /// 不含任何对话历史。供不允许共享 <see cref="ContextManager"/> 实例的子代理（如 Explore）
+        /// 复用父会话的前缀，使其请求自 messages[0] 起与主会话逐字节一致，从而命中 DeepSeek 前缀缓存。
+        /// 该快照生成后不再修改，子代理只读消费，绝不回写父上下文管理器。
+        /// </summary>
+        [JsonIgnore]
+        public List<ChatApiMessage>? SharedPrefixMessages { get; set; }
+
+        /// <summary>
         /// 当前用户消息附带的视觉内容块（仅 deepseek-v4-flash-vision-exp 使用）。
         /// BaseAgent 会把它们和当前用户文本合成为 content 数组。
         /// </summary>

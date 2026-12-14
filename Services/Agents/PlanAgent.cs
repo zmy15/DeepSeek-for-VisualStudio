@@ -159,12 +159,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 因此后一阶段能看到前面阶段的提示词、assistant 结论与工具结果。
         /// </para>
         /// <para>
-        /// 与其他 Agent / 主会话仍不共享任何消息前缀：<see cref="AgentContext.ForwardedMessages"/>
+        /// 与其他 Agent 不共享历史窗口与阶段尾部指令：<see cref="AgentContext.ForwardedMessages"/>
         /// 在入口处被阻断；用户进入 Plan 之前的主会话轮次也不在窗口内，
         /// 需要的外部信息一律以字段显式携带
         /// （<see cref="AgentContext.ExploredFindings"/>、
         /// <see cref="AgentContext.PreviousTurnSummary"/>、
         /// <see cref="AgentContext.FileContext"/>）。
+        /// 注意：系统前缀并非独占。Plan 复用主会话的 <c>ConversationContextManager</c> 实例，
+        /// messages[0]（fixedPrompt + SharedImmutablePrefix）、用户记忆块与动态块与主会话请求逐字节一致，
+        /// 因此前缀缓存自 messages[0] 起可命中；分叉点从历史窗口起点开始，而非从 messages[0]。
         /// </para>
         /// </summary>
         public override async Task<AgentResult> ExecuteAsync(string userMessage, AgentContext context)
