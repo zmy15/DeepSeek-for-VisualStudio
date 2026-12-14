@@ -385,11 +385,30 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             var run = _streamingRun;
             if (run == null) return;
+            PreserveStreamingBuffersToRun(run);
+        }
+
+        /// <summary>
+        /// 把控件级流式缓冲转存进指定运行态，避免锚点失效或会话切换时内容被丢弃。
+        /// <para>
+        /// 转存后必须清空控件缓冲：它们只代表「当前页面正在流的内容」，转存后页面侧已无对应气泡，
+        /// 继续保留会在切回时被当作仍在流的内容重复追加。
+        /// </para>
+        /// <para>调用方需持有 <see cref="_lock"/>。</para>
+        /// </summary>
+        /// <param name="run">转存目标运行态；为 null 时直接返回。</param>
+        private void PreserveStreamingBuffersToRun(AgentRun? run)
+        {
+            if (run == null) return;
+
+            bool contentMoved = false;
+            bool reasoningMoved = false;
 
             if (_streamingContent.Length > 0)
             {
                 run.StreamingContent.Append(_streamingContent);
                 _streamingContent.Clear();
+                contentMoved = true;
             }
 
             if (_agentTimelineContent.Length > 0)
@@ -402,23 +421,35 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 run.StreamingReasoning.Append(_streamingReasoning);
                 _streamingReasoning.Clear();
-
-                // 整页重建会重新推送完整推理，把游标归零才不会只推尾部。
-                run.ReasoningFlushedLength = 0;
+                reasoningMoved = true;
             }
 
-            // 尚未推送的尾部增量也要转存，否则切回后会比真实输出少最后一段。
+            // pending 增量是主缓冲的尾部子集（同一 chunk 先追加主缓冲、再追加 pending），
+            // 主缓冲已转存后再重复追加会把尾巴写成两份；只有主缓冲为空时才需要单独补转存
+            // （例如正文刚被并入时间线的路径），否则仅清空。
             if (_pendingContentDelta.Length > 0)
             {
-                run.StreamingContent.Append(_pendingContentDelta);
+                if (!contentMoved)
+                {
+                    run.StreamingContent.Append(_pendingContentDelta);
+                    contentMoved = true;
+                }
                 _pendingContentDelta.Clear();
             }
 
             if (_pendingReasoningDelta.Length > 0)
             {
-                run.StreamingReasoning.Append(_pendingReasoningDelta);
+                if (!reasoningMoved)
+                {
+                    run.StreamingReasoning.Append(_pendingReasoningDelta);
+                    reasoningMoved = true;
+                }
                 _pendingReasoningDelta.Clear();
             }
+
+            // 整页重建会重新推送完整推理，把游标归零才不会只推尾部。
+            if (reasoningMoved)
+                run.ReasoningFlushedLength = 0;
         }
 
         private string? _solutionPath;

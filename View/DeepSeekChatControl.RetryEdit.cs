@@ -640,7 +640,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     // 工具调用过程便一直平铺展开；而 Ask→Edit 走 RunAgentWorkflowAsync 的正规收尾，故正常。
                     // 不裁剪：FinalizeAgentMessage 会把它写入消息对象并最终被持久化/回传。
                     string finalReasoning = _streamingReasoning.ToString();
-                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, finalReasoning, cacheFooter);
+                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, finalReasoning, cacheFooter,
+                        run: handoffRun);
 
                     StatusLabel.Text = plan.IsCancelled
                         ? LocalizationService.Instance["status.stopped"]
@@ -668,7 +669,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         _agentStreamingMsgIndex,
                         agentResult.Content!,
                         finalReasoning,
-                        cacheFooter);
+                        cacheFooter,
+                        run: handoffRun);
                     StatusLabel.Text = LocalizationService.Instance["status.ready"];
                 }
                 else

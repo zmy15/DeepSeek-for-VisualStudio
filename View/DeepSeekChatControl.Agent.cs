@@ -1327,7 +1327,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         reasoningForRender = _streamingReasoning.ToString();
                     }
                     string cacheFooter = BuildCacheFooterAndPersist(_agentStreamingMsgIndex);
-                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, reasoningForRender, cacheFooter);
+                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, reasoningForRender, cacheFooter,
+                        run: registeredRun);
 
                     StatusLabel.Text = plan.IsCancelled
                         ? LocalizationService.Instance["agent.taskCancelled"]
@@ -1380,7 +1381,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         reasoningForRender = _streamingReasoning.ToString();
                     }
                     string cacheFooter = BuildCacheFooterAndPersist(_agentStreamingMsgIndex);
-                    FinalizeAgentMessage(_agentStreamingMsgIndex, agentResult.Content, reasoningForRender, cacheFooter);
+                    FinalizeAgentMessage(_agentStreamingMsgIndex, agentResult.Content, reasoningForRender, cacheFooter,
+                        run: registeredRun);
                     StatusLabel.Text = LocalizationService.Instance["status.ready"];
 
                     // ── P0 Telemetry：问答完成（流中取消视为 Cancelled）──
@@ -1404,7 +1406,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                     // ── 收尾（共用 helper）：Cache footer + 最终化错误消息推送 ──
                     string cacheFooter = BuildCacheFooterAndPersist(_agentStreamingMsgIndex);
-                    FinalizeAgentMessage(_agentStreamingMsgIndex, errorContent, string.Empty, cacheFooter);
+                    FinalizeAgentMessage(_agentStreamingMsgIndex, errorContent, string.Empty, cacheFooter,
+                        run: registeredRun);
                     StatusLabel.Text = string.Format(LocalizationService.Instance["status.agentError"], agentResult.ErrorMessage);
 
                     // ── P0 Telemetry：会话失败（取消 → Cancelled；其余 category 留待人工标注 Model/Context/Host）──
@@ -1636,13 +1639,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <param name="reasoning">最终推理内容。</param>
         /// <param name="footerHtml">Cache footer HTML（可为空字符串）。</param>
         /// <param name="extraFooterHtml">额外页脚 HTML（如执行过程详情），拼在 footer 前（可为空）。</param>
+        /// <param name="run">
+        /// 本次执行所属的运行态；为 null 时退回控件锚点绑定的 run。
+        /// 会话切走时控件级锚点会被清空，必须靠它定位最终内容的写入目标。
+        /// </param>
         private void FinalizeAgentMessage(int msgIndex, string content, string reasoning,
-            string footerHtml, string? extraFooterHtml = null)
+            string footerHtml, string? extraFooterHtml = null, AgentRun? run = null)
         {
             // 不裁剪：reasoning 最终会写入消息对象（_messages[idx] 是 ConversationTree 的活引用），
             // 并持久化供后续 API 请求逐条原样回传。
 
-            // ── 更新消息状态为最终完成态（下标无效时跳过更新，与旧分支行为一致）──
+            // 运行态引用决定锚点失效时写到哪：调用方传入优先，未传则用控件锚点绑定的 run。
+            var ownerRun = run ?? _streamingRun;
+
+            // ── 更新消息状态为最终完成态（下标无效时改写运行态消息，页面渲染留到切回重建）──
             string timelineContent;
             ChatMessage? finalizedMessage = null;
             // 收尾前补一次思考入线：本轮若没有工具调用，思考此前从未被 flush 过，
@@ -1650,17 +1660,36 @@ namespace DeepSeek_v4_for_VisualStudio.View
             FlushStreamingReasoningToTimeline(msgIndex);
             lock (_lock)
             {
-                timelineContent = _agentTimelineContent.ToString().Trim();
+                // 时间线以控件缓冲为准（前台执行时的权威来源）；切走后控件缓冲已被清空，
+                // 退回运行态缓冲，否则会把本轮时间线覆盖成空。
+                timelineContent = _agentTimelineContent.Length > 0
+                    ? _agentTimelineContent.ToString().Trim()
+                    : ownerRun?.TimelineContent.ToString().Trim() ?? string.Empty;
+
+                // ── 锚点失效时改为写入运行态持有的消息对象 ──
+                // 切走会话后 _messages 已换成别的会话，按下标写入会污染别人的对话；
+                // 但最终正文必须落到本 run 的消息上，否则会话数据停在旧内容，
+                // 再切回时整页重建只能带出「上一次切回时」的旧正文。
+                ChatMessage? target = null;
                 if (msgIndex >= 0 && msgIndex < _messages.Count)
+                    target = _messages[msgIndex];
+                else if (ownerRun?.AssistantMessage != null)
+                    target = ownerRun.AssistantMessage;
+
+                if (target != null)
                 {
-                    var msg = _messages[msgIndex];
-                    finalizedMessage = msg;
-                    msg.Content = content;
-                    msg.TimelineContent = timelineContent;
-                    msg.ToolCallCount = _agentTurnToolCallCount;
-                    msg.ReasoningContent = reasoning;
-                    msg.IsStreaming = false;
-                    msg.IsRendered = true;
+                    finalizedMessage = target;
+                    // content 是权威最终正文，始终写入；时间线与推理只在有内容时覆盖，
+                    // 避免后台收尾把已回填的内容清空。
+                    target.Content = content;
+                    if (timelineContent.Length > 0)
+                        target.TimelineContent = timelineContent;
+                    if (_agentTurnToolCallCount > 0)
+                        target.ToolCallCount = _agentTurnToolCallCount;
+                    if (!string.IsNullOrEmpty(reasoning))
+                        target.ReasoningContent = reasoning;
+                    target.IsStreaming = false;
+                    target.IsRendered = true;
 
                     // ── 判定本轮是否产生「可折叠过程」──
                     // 关键：不能用「收尾 Agent 是不是 Ask」来判定。Handoff 链（如 Ask→Edit→Ask）
@@ -1669,10 +1698,24 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     // 这正是「LeetCode 22」那轮时间线长达 5790 字符却始终不折叠的原因。
                     // 正确依据是本轮是否真的跑过工具/步骤（由轮次标识记录），
                     // 而非哪一棒收尾；Ask 纯问答没有轮次标识，天然保持原样。
-                    bool hasAgentProcess = timelineContent.Length > 0
-                        && _currentAgentTurnProducedProcess;
-                    TagMessageForWebView(msg, isProcess: hasAgentProcess);
+                    // 切走期间控件级标记会被别的任务重置，运行态的非空时间线同样可作证据。
+                    bool hasAgentProcess = !string.IsNullOrEmpty(target.TimelineContent)
+                        && (_currentAgentTurnProducedProcess || (ownerRun?.TimelineContent.Length ?? 0) > 0);
+                    TagMessageForWebView(target, isProcess: hasAgentProcess);
+                    // 控件级轮次标识可能已被切走后的新任务覆盖，必须改回运行态自己的标识，
+                    // 否则过程折叠块会挂到别的轮次上。
+                    if (!string.IsNullOrEmpty(ownerRun?.TurnId))
+                        target.TurnId = ownerRun.TurnId;
                 }
+            }
+
+            // ── 下标失效说明当前页面展示的不是本 run 所属会话 ──
+            // 只更新数据模型即可：页面渲染留给切回时的整页重建（此处强行推送会写进别人的气泡）。
+            if (msgIndex < 0)
+            {
+                Logger.Info("[Render] 收尾时流式锚点已失效，最终内容仅写入运行态消息"
+                    + $" (turn={ownerRun?.TurnId ?? "-"}, node={finalizedMessage?.NodeId ?? "-"})");
+                return;
             }
 
             // ── 同步批处理缓冲并强制刷新，确保增量内容已推送 ──

@@ -816,13 +816,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 若直接解绑，切回时回填的文字会比真实输出少一截。
                 run.MergePendingDeltas();
 
-                // 控件级缓冲只代表「当前页面正在流的内容」，不属于任何会话。
-                // 切走后必须清空，否则切到其它会话时会被误当成仍在流的内容重复追加。
-                _streamingContent.Clear();
-                _agentTimelineContent.Clear();
-                _streamingReasoning.Clear();
-                _pendingContentDelta.Clear();
-                _pendingReasoningDelta.Clear();
+                // ── 控件级缓冲可能持有「切回后继续流式产生」的内容 ──
+                // 切回时锚点被重建，chunk 走前台分支只写控件缓冲、不写运行态；
+                // 直接清空会让这段正文永久丢失（再切回时只能回填到上一次切走时的长度）。
+                // 因此先转存进 run，再由转存逻辑统一清空控件缓冲。
+                PreserveStreamingBuffersToRun(run);
                 _reasoningFlushedLength = 0;
 
                 // 仅当锚点确实指向该 run 的消息时才清除，
@@ -901,20 +899,27 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 run.MergePendingDeltas();
 
                 var msg = run.AssistantMessage;
-                // 缓冲为空时不覆盖消息：收尾后消息可能已持有更长/最终的正文。
-                if (run.StreamingContent.Length > 0)
-                    msg.Content = run.StreamingContent.ToString();
-                if (run.TimelineContent.Length > 0)
-                    msg.TimelineContent = run.TimelineContent.ToString();
-                if (run.StreamingReasoning.Length > 0)
-                    msg.ReasoningContent = run.StreamingReasoning.ToString();
+                // ── 覆盖策略：按长度取更完整者 ──
+                // run 缓冲可能落后于消息（收尾后消息已写入最终正文，或缓冲在某次路径下被截断），
+                // 无条件覆盖会把正文改短，切回后看到的内容反而回退。
+                string bufferContent = run.StreamingContent.ToString();
+                if (bufferContent.Length > (msg.Content ?? string.Empty).Length)
+                    msg.Content = bufferContent;
+
+                string bufferTimeline = run.TimelineContent.ToString();
+                if (bufferTimeline.Length > (msg.TimelineContent ?? string.Empty).Length)
+                    msg.TimelineContent = bufferTimeline;
+
+                string bufferReasoning = run.StreamingReasoning.ToString();
+                if (bufferReasoning.Length > (msg.ReasoningContent ?? string.Empty).Length)
+                    msg.ReasoningContent = bufferReasoning;
 
                 // ── 过程标记必须与时间线一起回填 ──
                 // 控件级「本轮是否产生过程」在切走后会被别的任务重置，只有时间线本身是该 run
                 // 独占的证据：非空即说明这一轮跑过思考或工具调用。
                 // 漏掉这一步会让静态重建与收尾都退化为「时间线 + 正文整体走 Markdown」，
                 // ⟦think⟧ 标记与工具调用行会原样裸露在气泡里。
-                if (run.TimelineContent.Length > 0)
+                if (!string.IsNullOrEmpty(msg.TimelineContent))
                 {
                     msg.IsProcessMessage = true;
                     if (!string.IsNullOrEmpty(run.TurnId))
@@ -1096,6 +1101,29 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     RebindRunToActiveTree(resumedRun);
                     ApplyRunBuffersToMessage(resumedRun);
+
+                    // ── 重建页面流式锚点 ──
+                    // 切走时 ClearAgentStreamingTarget 把 _streamingRun / _agentStreamingMessage /
+                    // _agentStreamingMsgIndex 一并清空；切回后不恢复，IsStreamingTargetForeground
+                    // 会因 _streamingRun 为 null 误判为「前台展示」，后续 chunk 只进控件级缓冲、
+                    // 不写运行态缓冲，再切走时这些内容会被清掉且无法回填。
+                    int resumedIndex = -1;
+                    lock (_lock)
+                    {
+                        for (int i = 0; i < _messages.Count; i++)
+                        {
+                            if (ReferenceEquals(_messages[i], resumedRun.AssistantMessage))
+                            {
+                                resumedIndex = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 未命中说明消息实例不在当前列表（理论不该发生）：保持锚点为 -1，
+                    // 不凭空绑定一个错误下标，避免把内容写进别的消息。
+                    if (resumedIndex >= 0)
+                        SetAgentStreamingTarget(resumedIndex);
                 }
                 else
                 {
