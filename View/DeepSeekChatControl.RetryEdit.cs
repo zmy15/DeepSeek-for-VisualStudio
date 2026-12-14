@@ -881,8 +881,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             if (clearedCount > 0)
             {
-                SaveCurrentSession();
-                Logger.Info($"[Panel] 已关闭完成任务面板: PlanId={planId}, 清除 {clearedCount} 条展示数据");
+                // 关闭已完成面板只影响 UI 展示，不立即序列化整份会话；
+                // 下一次正常保存（切换会话、关闭解决方案、退出）会一并落盘，避免重复写盘。
+                Logger.Info($"[Panel] 已关闭完成任务面板: PlanId={planId}, 清除 {clearedCount} 条展示数据（延迟落盘）");
             }
         }
 

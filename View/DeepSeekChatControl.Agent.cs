@@ -2344,8 +2344,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     }
                 }
 
-                // ── 持久化保存 ──
-                SaveCurrentSession();
+                // 最终回复已写回树与上下文；持久化统一由紧随其后的
+                // CompleteActiveRunMarker 在清除执行中标记时提交，避免重复序列化整份会话。
             }
             catch (Exception ex)
             {

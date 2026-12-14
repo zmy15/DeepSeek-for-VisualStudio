@@ -462,11 +462,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
             }
 
-            if (!changed) return;
+            // 即使没有残留标记，也必须落盘最终回复：SyncAgentResponseToTreeAndContextAsync
+            // 已把正文/树/历史写回内存，但不再单独提交保存，由这里统一完成一次收尾持久化。
+            if (ownerSession == null && _activeSession == null)
+                return;
 
             // 落盘回到标记真正所属的会话，后台任务不得写到当前显示会话上。
             SaveSession(ownerSession ?? _activeSession);
-            Logger.Info($"[任务标记] 已清除执行中标记: session={ownerSession?.Id ?? _activeSession?.Id}");
+            Logger.Info(
+                $"[任务标记] 已{(changed ? "清除执行中标记" : "完成收尾")}: " +
+                $"session={ownerSession?.Id ?? _activeSession?.Id}");
         }
 
         /// <summary>
