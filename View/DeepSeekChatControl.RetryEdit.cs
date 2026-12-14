@@ -417,6 +417,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         ea.PlanUpdated -= OnAgentPlanUpdated;
                 }
 
+                AgentTaskPlan? latestPlan = agentResult.Plan;
                 string originalUserRequest = context.CurrentUserContent ?? _pendingHandoff.Prompt;
                 _pendingHandoff = null; // 消费后清空原始 Handoff（Plan→Edit）
 
@@ -474,6 +475,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     try
                     {
                         agentResult = await _activeAgent.ExecuteHandoffAsync(nextHandoff, context, _activePlan, _agentFactory);
+                        if (agentResult.Plan != null)
+                            latestPlan = agentResult.Plan;
                     }
                     finally
                     {
@@ -508,6 +511,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             ? chainPreReasoning
                             : chainPreReasoning + "\n\n" + agentResult.ReasoningContent;
                     }
+                }
+
+                // Edit 完成计划后会 AutoSend 到 Ask 生成总结，最终 agentResult.Plan 为空。
+                // 在链式收尾前把链中最近的计划快照写回消息，避免面板已完成但 PlanJson
+                // 仍停留在最后一个未完成进度快照。
+                if (latestPlan != null && handoffRun != null)
+                {
+                    PersistRunPlanSnapshot(handoffRun, latestPlan);
+                    Logger.Info(
+                        $"[PlanContext] 最终计划快照已回写: PlanId={latestPlan.PlanId}, " +
+                        $"IsCompleted={latestPlan.IsCompleted}, IsCancelled={latestPlan.IsCancelled}");
                 }
 
                 // ── 链式处理完毕后，如有非自动 Handoff，保存供 UI 按钮触发 ──
@@ -778,6 +792,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             lock (_lock)
             {
+                var livePlan = _activePlan;
+                if (livePlan != null
+                    && string.Equals(livePlan.PlanId, planId, StringComparison.Ordinal))
+                {
+                    taskPlan = livePlan;
+                }
+
                 foreach (var msg in _messages)
                 {
                     if (string.IsNullOrWhiteSpace(msg.PlanJson))
@@ -788,7 +809,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, options);
                         if (plan != null && string.Equals(plan.PlanId, planId, StringComparison.Ordinal))
                         {
-                            taskPlan = plan;
+                            // 活跃计划是内存中的权威对象；消息 PlanJson 可能仍是节流后的旧快照。
+                            if (taskPlan == null)
+                                taskPlan = plan;
                             break;
                         }
                     }

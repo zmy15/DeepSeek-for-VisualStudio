@@ -52,6 +52,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private static readonly Dictionary<string, string> _pendingWrites = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>后台写盘合并窗口：等短时间内的连续保存请求稳定后再一次落盘。</summary>
+        private static readonly TimeSpan BackgroundWriteDebounce = TimeSpan.FromMilliseconds(700);
+
+        /// <summary>每当待写内容变化时递增，用于重置后台写盘合并窗口。</summary>
+        private static int _writeGeneration;
+
         /// <summary>后台写盘循环是否在运行，防止并发拉起多个循环。</summary>
         private static bool _writeLoopRunning;
 
@@ -192,6 +198,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 // 覆盖旧值即为合并：同一文件只有最后一个状态有意义
                 _pendingWrites[filePath] = json;
+                _writeGeneration++;
                 needStartLoop = !_writeLoopRunning;
                 if (needStartLoop)
                     _writeLoopRunning = true;
@@ -218,6 +225,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 KeyValuePair<string, string> next;
                 lock (_pendingWriteLock)
                 {
+                    _writeGeneration++;
                     if (_pendingWrites.Count == 0)
                         return;
 
@@ -237,25 +245,40 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // 先让出一次，确保调用方的 UI 线程能立刻返回，
             // 不被本循环的启动与首次写盘抢占。
             await Task.Yield();
+            int observedGeneration;
+            lock (_pendingWriteLock)
+            {
+                observedGeneration = _writeGeneration;
+            }
 
             while (true)
             {
-                KeyValuePair<string, string> next;
+                await Task.Delay(BackgroundWriteDebounce).ConfigureAwait(false);
+
+                List<KeyValuePair<string, string>> batch;
                 lock (_pendingWriteLock)
                 {
+                    // 合并窗口内又有新提交：从最后一次提交重新计时。
+                    if (_writeGeneration != observedGeneration)
+                    {
+                        observedGeneration = _writeGeneration;
+                        continue;
+                    }
+
                     if (_pendingWrites.Count == 0)
                     {
                         _writeLoopRunning = false;
                         return;
                     }
 
-                    next = _pendingWrites.First();
-                    _pendingWrites.Remove(next.Key);
+                    batch = _pendingWrites.ToList();
+                    _pendingWrites.Clear();
                 }
 
                 // WriteJsonAtomically 自行兜住异常，这里无需再包 try：
                 // 后台循环里逃逸的异常会终结进程。
-                WriteJsonAtomically(next.Key, next.Value);
+                foreach (var pending in batch)
+                    WriteJsonAtomically(pending.Key, pending.Value);
             }
         }
 
