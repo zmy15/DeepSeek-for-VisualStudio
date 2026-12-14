@@ -16,19 +16,20 @@ public class BuiltInToolServiceTests
     #region Tool Registration
 
     [Fact]
-    public void Constructor_RegistersAll30Tools()
+    public void Constructor_RegistersAllTools()
     {
         var service = new BuiltInToolService();
 
         var defs = service.GetFilteredToolDefinitions(null);
 
-        defs.Should().HaveCount(30);
+        defs.Should().HaveCount(31);
         defs.Select(d => d.Function.Name).Should().Contain("get_file_symbols");
         defs.Select(d => d.Function.Name).Should().Contain("get_file_comments");
         defs.Select(d => d.Function.Name).Should().Contain("get_current_time");
         defs.Select(d => d.Function.Name).Should().Contain("list_skills");
         defs.Select(d => d.Function.Name).Should().Contain("run_tests");
         defs.Select(d => d.Function.Name).Should().Contain("update_task_progress");
+        defs.Select(d => d.Function.Name).Should().Contain("abandon_plan");
     }
 
     [Fact]
@@ -106,7 +107,7 @@ public class BuiltInToolServiceTests
 
         var defs = service.GetFilteredToolDefinitions(new List<string>());
 
-        defs.Should().HaveCount(30);
+        defs.Should().HaveCount(31);
     }
 
     [Fact]
@@ -116,7 +117,7 @@ public class BuiltInToolServiceTests
 
         var defs = service.GetFilteredToolDefinitions(null);
 
-        defs.Should().HaveCount(30);
+        defs.Should().HaveCount(31);
     }
 
     [Theory]

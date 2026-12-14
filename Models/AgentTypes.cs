@@ -379,6 +379,19 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string? PreviousTurnSummary { get; set; }
 
         /// <summary>
+        /// 待执行计划对应的 Plan Agent 最终输出。
+        /// 仅在计划尚未执行时的后续 Ask 回合注入，供 Ask 判断用户要修改计划、执行计划还是正常提问。
+        /// </summary>
+        [JsonIgnore]
+        public string? PendingPlanOutput { get; set; }
+
+        /// <summary>
+        /// Ask 是否已通过 abandon_plan 工具判定用户放弃当前待执行计划。
+        /// </summary>
+        [JsonIgnore]
+        public bool PlanAbandoned { get; set; }
+
+        /// <summary>
         /// 历史窗口起点下限（_entries 条目索引）。
         /// 取值 &gt;= 0 时，<see cref="BaseAgent.BuildContextAwareMessages"/> 构建请求会改用
         /// Plan 专用窗口（起点不早于该索引，且落在 user 边界上）；取值 -1（默认）表示不启用，

@@ -119,6 +119,7 @@ public class AskAgentTests
         // Ask agent can delegate via runSubagent and handoff to other agents
         agent.Definition.AllowedTools.Should().Contain("runSubagent");
         agent.Definition.AllowedTools.Should().Contain("request_handoff");
+        agent.Definition.AllowedTools.Should().Contain("abandon_plan");
         agent.Definition.AllowedTools.Should().Contain("fetch_webpage");
         agent.Definition.AllowedTools.Should().Contain("memory");
         agent.Definition.AllowedTools.Should().Contain("git");
@@ -380,6 +381,25 @@ public class AskAgentTests
             message.Role == "system"
             && message.Content != null
             && message.Content.Contains("显式指定了起始 Agent", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void BuildAskSystemPrompt_WithPendingPlan_AppendsPlanOutputAndDecisionRules()
+    {
+        var context = new AgentContext
+        {
+            PendingPlanOutput = "## 原有计划\n1. 修改 A\n2. 修改 B",
+        };
+
+        string prompt = AskAgent.BuildAskSystemPrompt(context);
+
+        prompt.Should().Contain("## 原有计划");
+        prompt.Should().Contain("targetAgent=Plan");
+        prompt.Should().Contain("targetAgent=Edit");
+        prompt.Should().Contain("abandon_plan");
+        prompt.Should().Contain("直接正常回答");
+        prompt.Should().Contain("开始执行");
+        prompt.Should().EndWith(LocalizationService.Instance["agent.plan.followUpDecisionPrompt"]);
     }
 
     [Fact]

@@ -382,6 +382,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     await HandoffHandler(request);
             }));
 
+            // 待执行计划放弃工具（Ask 判断后调用）
+            Register(new AbandonPlanTool());
+
             // Edit Agent 专属：任务面板进度同步
             Register(new UpdateTaskProgressTool(async (update) =>
             {
@@ -510,6 +513,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 子代理委派 + Agent 移交工具（仅用于显示，无需真实 handler）
                 new RunSubagentTool(_ => Task.FromResult(string.Empty)),
                 new RequestHandoffTool(_ => Task.CompletedTask),
+                new AbandonPlanTool(),
                 new UpdateTaskProgressTool(_ => Task.FromResult<string?>(null)),
                 new GitTool(),
             };

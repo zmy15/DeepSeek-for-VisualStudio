@@ -30,6 +30,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         {
             toolName = NormalizeToolName(toolName);
 
+            if (string.Equals(toolName, "abandon_plan", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Definition.Type != AgentType.Ask || Context == null)
+                    return LocalizationService.Instance["tool.abandon_plan.askOnly"];
+                if (string.IsNullOrWhiteSpace(Context.PendingPlanOutput))
+                    return LocalizationService.Instance["tool.abandon_plan.noPending"];
+
+                Context.PlanAbandoned = true;
+                Logger.Info("[PlanContext] Ask 判定用户放弃待执行计划");
+                return LocalizationService.Instance["tool.abandonPlan.confirmed"];
+            }
+
             if (BuiltInTools != null)
                 BuiltInTools.CurrentSolutionPath = Context?.SolutionPath;
 

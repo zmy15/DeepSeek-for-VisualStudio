@@ -2843,7 +2843,7 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
 
     // 高亮关闭按钮
     var closeBtn=document.getElementById('agent-task-close-{pid}');
-    if(closeBtn){{closeBtn.classList.add('finished');closeBtn.title={EscapeJsString(L["chat.html.closePanelTitle"])};}}
+    if(closeBtn){{closeBtn.classList.add('finished');closeBtn.title={EscapeJsString(L["chat.html.closeCompletedPanelTitle"])};}}
 
     // 滚动到底部
     window.__scrollToBottom('smooth');

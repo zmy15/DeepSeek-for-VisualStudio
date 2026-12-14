@@ -769,16 +769,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         return null;
                     },
                 };
-                // ── 调整模式：用户要求改「已有计划」且确实能拿到原计划时，走增量修订而非四阶段重跑 ──
-                //   仅凭文本启发式不够（没有任何计划时也可能命中「调整一下」这类说法），
-                //   必须由 TryLoadExistingPlanForAdjustment 确认拿到 PlanJson 或 plan.md；
-                //   确认失败则保持 IsPlanAdjustment=false，自动回退到原有四阶段全量重跑。
-                if (routing?.TargetAgent == AgentType.Plan
-                    && routing?.NeedsPlanning == true
-                    && IsPlanModificationIntent(currentUserContent))
+                // ── 待执行计划的后续输入 ──
+                //   普通输入先交给 Ask，由 Ask 携带 Plan 最终输出自主判断；
+                //   用户显式 @plan 时也预载原计划，使目标 Plan 直接进入增量调整。
+                if ((routing?.TargetAgent == AgentType.Ask && routing?.IsExplicit != true)
+                    || routing?.TargetAgent == AgentType.Plan)
                 {
-                    if (TryLoadExistingPlanForAdjustment(context))
-                        context.IsPlanAdjustment = true;
+                    PreparePendingPlanFollowUpContext(context);
                 }
 
                 // ── 用户直接 @plan：把两类「已有信息」带入 Plan 的独立上下文 ──
@@ -1097,6 +1094,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     UnbindAgentEvents(_activeAgent);
                     if (_agentFactory.EditAgent is EditAgent ea)
                         ea.PlanUpdated -= OnAgentPlanUpdated;
+                }
+
+                if (context.PlanAbandoned)
+                {
+                    await AbandonPendingPlanAsync(
+                        planId: null,
+                        context,
+                        stopGeneration: false);
+                    agentResult.Handoff = null;
                 }
 
                 // ── Handoff 链式执行：自动跟进 AutoSend 移交，最多 10 层防止无限循环 ──

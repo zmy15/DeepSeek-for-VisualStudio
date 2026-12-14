@@ -765,41 +765,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
             => result?.Success == true && !string.IsNullOrWhiteSpace(result.Content);
 
         /// <summary>
-        /// 关闭任务面板：清除对应消息的 PlanJson，防止重启后重新显示已关闭的面板。
-        /// 通过 planId 匹配消息中的 PlanJson。
+        /// 关闭任务面板视为放弃计划：统一清除 PlanJson / HandoffJson、活动计划与后续判断上下文。
         /// </summary>
+        /// <param name="planId">被关闭面板的 PlanId。</param>
         private void DismissTaskPanel(string planId)
         {
-            int clearedCount = 0;
-            lock (_lock)
-            {
-                var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-                for (int i = _messages.Count - 1; i >= 0; i--)
-                {
-                    var msg = _messages[i];
-                    if (string.IsNullOrEmpty(msg.PlanJson)) continue;
-
-                    try
-                    {
-                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, opts);
-                        if (plan != null && plan.PlanId == planId)
-                        {
-                            msg.PlanJson = null;
-                            clearedCount++;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Warn($"[Panel] DismissTaskPanel 反序列化 PlanJson 失败: {ex.Message}");
-                    }
-                }
-                if (clearedCount > 0)
-                    _createdPlanIds.Remove(planId);
-            }
-            if (clearedCount > 0)
-                Logger.Info($"[Panel] 任务面板已关闭并清除持久化数据: PlanId={planId}, 清除 {clearedCount} 条");
-            else
-                Logger.Info($"[Panel] DismissTaskPanel: 未找到 PlanId={planId} 的消息");
+            _ = AbandonPendingPlanAsync(
+                planId,
+                context: null,
+                stopGeneration: true);
         }
 
         /// <summary>
