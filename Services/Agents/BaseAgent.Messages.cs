@@ -26,7 +26,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 构建上下文感知的消息列表，将 Agent 的 system prompt 与对话历史合并。
         /// 
         /// ── 消息结构（v1.1.12）──
-        ///   messages[0] = 稳定 system（SharedImmutablePrefix + fixedPrompt）
+        ///   messages[0] = 稳定 system（fixedPrompt + SharedImmutablePrefix，拼接顺序与
+        ///                 <c>ConversationContextManager.BuildStableSystemPrompt</c> 一致）
         ///   messages[1] = 可选用户记忆（会话级固定前缀）
         ///   messages[2] = 可选 dynamicBlock（压缩摘要）
         ///   messages[3..N] = 对话历史（来自 ContextManager，起始位置固定）
@@ -42,9 +43,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <param name="userPrompt">当前的用户消息/步骤描述</param>
         /// <param name="maxRecentTurns">
         /// 注入对话历史的最近轮次数（0 = 不注入，默认不限制）。
-        /// Plan 已改为传 <c>PlanStageRecentTurns</c>（当前为 <c>int.MaxValue</c>，即不设轮数上限，
-        /// 实际范围由 <see cref="AgentContext.HistoryWindowStartIndex"/> 从 Plan 执行起点起算）；
-        /// 「0 = 不注入」的约定仅对未启用阶段共享的 Agent 生效。
+        /// Plan 已改用私有上下文并直接构建阶段消息，不再通过本参数读取父会话历史；
+        /// 「0 = 不注入」的约定对 Explore 等独立子代理仍然有效。
         /// </param>
         /// <returns>按缓存优化顺序排列的消息列表</returns>
         protected List<ChatApiMessage> BuildContextAwareMessages(
@@ -122,7 +122,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     Context.ToolHistoryInsertIndex = result.Count;
                 if (!string.IsNullOrWhiteSpace(systemPrompt))
                     result.Add(new ChatApiMessage { Role = "system", Content = systemPrompt });
-                AppendExplicitRouteInstruction(result);
 
                 // ── 标记移交后的当前任务目标 ──
                 //   Handoff 分支在下方的前缀逻辑之前就 return 了，目标 Agent 收到的
@@ -181,8 +180,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
             else
             {
-                if (ctxManager != null)
+                // ── 优先复用父会话稳定前缀快照（子代理缓存命中）──
+                //   拒绝共享 ContextManager 的子代理（如 Explore）只拿得到空 CM，
+                //   其 BuildContextPrefix() 仅产出共享前缀，messages[0] 与主会话不同，
+                //   前缀缓存因此无法命中。父级派发时已投递稳定前缀快照
+                //   （稳定 system + 用户记忆 + 动态块，不含历史），此处直接复用，
+                //   使子代理请求自 messages[0] 起与主会话逐字节一致。
+                //   快照由派发方按次新建且仅本次消费，无需克隆。
+                var sharedPrefix = Context?.SharedPrefixMessages;
+                if (sharedPrefix != null && sharedPrefix.Count > 0)
+                {
+                    messages.AddRange(sharedPrefix);
+                }
+                else if (ctxManager != null)
+                {
                     messages.AddRange(ctxManager.BuildContextPrefix());
+                }
 
                 if (messages.Count == 0)
                     messages.Add(new ChatApiMessage { Role = "system", Content = GetSharedImmutablePrefix() });
@@ -227,7 +240,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // ── 第6层：Agent 专属行为指令（固定在最后）──
             if (!string.IsNullOrWhiteSpace(systemPrompt))
                 messages.Add(new ChatApiMessage { Role = "system", Content = systemPrompt });
-            AppendExplicitRouteInstruction(messages);
 
             // ── 标记当前用户提问：Ask 主流程（deduplicateCurrentUser=true）的
             //    当前 user 已在历史中，给最后一条 user 消息加显式前缀，
@@ -284,27 +296,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 }
                 return;
             }
-        }
-
-        /// <summary>
-        /// 将显式 @Agent 的路由边界追加为最后一条 system 消息。
-        /// 该消息优先级高于角色默认的自动移交策略，但仍允许必要的权限边界移交。
-        /// </summary>
-        private void AppendExplicitRouteInstruction(List<ChatApiMessage> messages)
-        {
-            if (Context?.IsExplicitRoute != true)
-                return;
-            if (Context.ExplicitRouteTarget.HasValue
-                && Context.ExplicitRouteTarget.Value != Definition.Type)
-                return;
-
-            messages.Add(new ChatApiMessage
-            {
-                Role = "system",
-                Content = string.Format(
-                    LocalizationService.Instance["agent.explicitRoute.doNotHandoff"],
-                    Definition.Name)
-            });
         }
 
         /// <summary>

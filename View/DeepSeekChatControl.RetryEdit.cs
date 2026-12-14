@@ -250,6 +250,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _activeSession,
                     thinkingMsg,
                     AgentType.Edit);
+                // 同 Agent 主流程：本轮标识落到运行态，供会话切换切回时回填消息使用。
+                newRun.TurnId = _currentAgentTurnId;
                 if (!TryRegisterRun(newRun))
                 {
                     lock (_lock)
@@ -262,6 +264,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     return;
                 }
                 handoffRun = newRun;
+                // 按钮判据是运行态注册表（IsActiveSessionGenerating），冷启动路径不经过
+                // SendMessageCoreAsync，没有发送入口的那次刷新；注册成功后必须补刷一次，
+                // 否则整个生成期间停止按钮会一直停在 Collapsed。
+                UpdateButtonsState();
                 // 锚定到消息对象本身：消息列表若被整体替换（加载会话/解决方案重载），
                 // 下标会失效，锚点可让后续写回安全失败而不是改错消息。
                 SetAgentStreamingTarget(_messages.Count - 1);
@@ -411,6 +417,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         ea.PlanUpdated -= OnAgentPlanUpdated;
                 }
 
+                AgentTaskPlan? latestPlan = agentResult.Plan;
                 string originalUserRequest = context.CurrentUserContent ?? _pendingHandoff.Prompt;
                 _pendingHandoff = null; // 消费后清空原始 Handoff（Plan→Edit）
 
@@ -468,6 +475,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     try
                     {
                         agentResult = await _activeAgent.ExecuteHandoffAsync(nextHandoff, context, _activePlan, _agentFactory);
+                        if (agentResult.Plan != null)
+                            latestPlan = agentResult.Plan;
                     }
                     finally
                     {
@@ -502,6 +511,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             ? chainPreReasoning
                             : chainPreReasoning + "\n\n" + agentResult.ReasoningContent;
                     }
+                }
+
+                // Edit 完成计划后会 AutoSend 到 Ask 生成总结，最终 agentResult.Plan 为空。
+                // 在链式收尾前把链中最近的计划快照写回消息，避免面板已完成但 PlanJson
+                // 仍停留在最后一个未完成进度快照。
+                if (latestPlan != null && handoffRun != null)
+                {
+                    PersistRunPlanSnapshot(handoffRun, latestPlan);
+                    Logger.Info(
+                        $"[PlanContext] 最终计划快照已回写: PlanId={latestPlan.PlanId}, " +
+                        $"IsCompleted={latestPlan.IsCompleted}, IsCancelled={latestPlan.IsCancelled}");
                 }
 
                 // ── 链式处理完毕后，如有非自动 Handoff，保存供 UI 按钮触发 ──
@@ -638,7 +658,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     // 工具调用过程便一直平铺展开；而 Ask→Edit 走 RunAgentWorkflowAsync 的正规收尾，故正常。
                     // 不裁剪：FinalizeAgentMessage 会把它写入消息对象并最终被持久化/回传。
                     string finalReasoning = _streamingReasoning.ToString();
-                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, finalReasoning, cacheFooter);
+                    FinalizeAgentMessage(_agentStreamingMsgIndex, finalContent, finalReasoning, cacheFooter,
+                        run: handoffRun);
 
                     StatusLabel.Text = plan.IsCancelled
                         ? LocalizationService.Instance["status.stopped"]
@@ -666,7 +687,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         _agentStreamingMsgIndex,
                         agentResult.Content!,
                         finalReasoning,
-                        cacheFooter);
+                        cacheFooter,
+                        run: handoffRun);
                     StatusLabel.Text = LocalizationService.Instance["status.ready"];
                 }
                 else
@@ -757,41 +779,112 @@ namespace DeepSeek_v4_for_VisualStudio.View
             => result?.Success == true && !string.IsNullOrWhiteSpace(result.Content);
 
         /// <summary>
-        /// 关闭任务面板：清除对应消息的 PlanJson，防止重启后重新显示已关闭的面板。
-        /// 通过 planId 匹配消息中的 PlanJson。
+        /// 关闭任务面板：未完成计划视为放弃；已完成或已取消计划只关闭展示并清理持久化数据。
         /// </summary>
+        /// <param name="planId">被关闭面板的 PlanId。</param>
         private void DismissTaskPanel(string planId)
         {
-            int clearedCount = 0;
+            AgentTaskPlan? taskPlan = null;
+            var options = new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+            };
+
             lock (_lock)
             {
-                var opts = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-                for (int i = _messages.Count - 1; i >= 0; i--)
+                var livePlan = _activePlan;
+                if (livePlan != null
+                    && string.Equals(livePlan.PlanId, planId, StringComparison.Ordinal))
                 {
-                    var msg = _messages[i];
-                    if (string.IsNullOrEmpty(msg.PlanJson)) continue;
+                    taskPlan = livePlan;
+                }
+
+                foreach (var msg in _messages)
+                {
+                    if (string.IsNullOrWhiteSpace(msg.PlanJson))
+                        continue;
 
                     try
                     {
-                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, opts);
-                        if (plan != null && plan.PlanId == planId)
+                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, options);
+                        if (plan != null && string.Equals(plan.PlanId, planId, StringComparison.Ordinal))
                         {
-                            msg.PlanJson = null;
-                            clearedCount++;
+                            // 活跃计划是内存中的权威对象；消息 PlanJson 可能仍是节流后的旧快照。
+                            if (taskPlan == null)
+                                taskPlan = plan;
+                            break;
                         }
                     }
                     catch (Exception ex)
                     {
-                        Logger.Warn($"[Panel] DismissTaskPanel 反序列化 PlanJson 失败: {ex.Message}");
+                        Logger.Warn($"[Panel] 关闭面板时解析 PlanJson 失败: {ex.Message}");
                     }
                 }
-                if (clearedCount > 0)
-                    _createdPlanIds.Remove(planId);
             }
+
+            if (taskPlan != null
+                && !ShouldAbandonPlanOnPanelClose(taskPlan))
+            {
+                DismissFinishedTaskPanel(planId);
+                return;
+            }
+
+            _ = AbandonPendingPlanAsync(
+                planId,
+                context: null,
+                stopGeneration: true);
+        }
+
+        /// <summary>
+        /// 判断面板关闭是否应解释为放弃计划。已完成或已取消的计划只关闭面板。
+        /// </summary>
+        /// <param name="plan">当前面板对应的计划。</param>
+        /// <returns>计划仍未完成时返回 true。</returns>
+        internal static bool ShouldAbandonPlanOnPanelClose(AgentTaskPlan? plan)
+            => plan != null && !plan.IsCompleted && !plan.IsCancelled;
+
+        /// <summary>
+        /// 关闭已完成/已取消计划面板：只清理展示持久化数据，不记录为放弃。
+        /// </summary>
+        /// <param name="planId">对应 PlanId。</param>
+        private void DismissFinishedTaskPanel(string planId)
+        {
+            int clearedCount = 0;
+            lock (_lock)
+            {
+                foreach (var msg in _messages)
+                {
+                    if (string.IsNullOrWhiteSpace(msg.PlanJson))
+                        continue;
+
+                    try
+                    {
+                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(
+                            msg.PlanJson,
+                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        if (plan != null && string.Equals(plan.PlanId, planId, StringComparison.Ordinal))
+                        {
+                            msg.PlanJson = null;
+                            msg.HandoffJson = null;
+                            clearedCount++;
+                        }
+                    }
+                    catch { }
+                }
+
+                _createdPlanIds.Remove(planId);
+                _renderedPlanRevisions.Remove(planId);
+                _pendingHandoff = null;
+                if (string.Equals(_activePlan?.PlanId, planId, StringComparison.Ordinal))
+                    _activePlan = null;
+            }
+
             if (clearedCount > 0)
-                Logger.Info($"[Panel] 任务面板已关闭并清除持久化数据: PlanId={planId}, 清除 {clearedCount} 条");
-            else
-                Logger.Info($"[Panel] DismissTaskPanel: 未找到 PlanId={planId} 的消息");
+            {
+                // 关闭已完成面板只影响 UI 展示，不立即序列化整份会话；
+                // 下一次正常保存（切换会话、关闭解决方案、退出）会一并落盘，避免重复写盘。
+                Logger.Info($"[Panel] 已关闭完成任务面板: PlanId={planId}, 清除 {clearedCount} 条展示数据（延迟落盘）");
+            }
         }
 
         /// <summary>
@@ -1239,6 +1332,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
             UpdateButtonsState();
             InputTextBox.Text = string.Empty;
+            // 编辑重发不消费附件，只清空文本；同步草稿缓存避免切走再切回时把这段文本填回输入框
+            SaveActiveSessionInputDraft();
             StatusLabel.Text = LocalizationService.Instance["agent.status.regenerating"];
 
             bool canProceed = await CheckAndRevertFileChangesAsync(userMsgIndex);
@@ -1589,7 +1684,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
-                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
+                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent,
+                        expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }
@@ -1602,7 +1698,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.Content += "\n\n*[已停止]*";
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
-                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent);
+                    PostStreamEnd(newAssistantIdx, assistantMsg.Content, assistantMsg.ReasoningContent,
+                        expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }
@@ -1615,7 +1712,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     assistantMsg.IsStreaming = false;
                     BatchStreamingUpdate(newAssistantIdx, assistantMsg.TimelineContent, assistantMsg.ReasoningContent, isComplete: true, finalContent: assistantMsg.Content);
                     PostStreamEnd(newAssistantIdx,
-                        assistantMsg.Content, assistantMsg.ReasoningContent);
+                        assistantMsg.Content, assistantMsg.ReasoningContent, expectedMessage: assistantMsg);
                     MarkAssistantMessageIncomplete(newAssistantIdx); // 标记未完成：后续重试/编辑走原地路径
                 }
             }

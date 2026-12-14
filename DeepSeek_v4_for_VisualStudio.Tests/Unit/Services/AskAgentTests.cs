@@ -119,6 +119,7 @@ public class AskAgentTests
         // Ask agent can delegate via runSubagent and handoff to other agents
         agent.Definition.AllowedTools.Should().Contain("runSubagent");
         agent.Definition.AllowedTools.Should().Contain("request_handoff");
+        agent.Definition.AllowedTools.Should().Contain("abandon_plan");
         agent.Definition.AllowedTools.Should().Contain("fetch_webpage");
         agent.Definition.AllowedTools.Should().Contain("memory");
         agent.Definition.AllowedTools.Should().Contain("git");
@@ -351,7 +352,7 @@ public class AskAgentTests
     }
 
     [Fact]
-    public void BuildContextAwareMessages_ExplicitRoute_AppendsOverrideAsLastSystemMessage()
+    public void BuildContextAwareMessages_ExplicitRoute_DoesNotAppendAdditionalSystemPrompt()
     {
         var context = new AgentContext
         {
@@ -375,36 +376,30 @@ public class AskAgentTests
             new object[] { "AskAgent system prompt", "user prompt", int.MaxValue, false })!;
 
         messages.Last().Role.Should().Be("system");
-        messages.Last().Content.Should().Contain("@Ask");
-        messages.Last().Content.Should().Contain("重新分类");
+        messages.Last().Content.Should().Be("AskAgent system prompt");
+        messages.Should().NotContain(message =>
+            message.Role == "system"
+            && message.Content != null
+            && message.Content.Contains("显式指定了起始 Agent", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void BuildContextAwareMessages_ExplicitRouteForDifferentAgent_DoesNotAppendOverride()
+    public void BuildAskSystemPrompt_WithPendingPlan_AppendsPlanOutputAndDecisionRules()
     {
         var context = new AgentContext
         {
-            IsExplicitRoute = true,
-            ExplicitRouteTarget = AgentType.Edit,
-        };
-        var agent = new AskAgent(_apiService)
-        {
-            Context = context,
+            PendingPlanOutput = "## 原有计划\n1. 修改 A\n2. 修改 B",
         };
 
-        var method = typeof(BaseAgent).GetMethod(
-            "BuildContextAwareMessages",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
-            binder: null,
-            new[] { typeof(string), typeof(string), typeof(int), typeof(bool) },
-            modifiers: null);
+        string prompt = AskAgent.BuildAskSystemPrompt(context);
 
-        var messages = (List<ChatApiMessage>)method!.Invoke(
-            agent,
-            new object[] { "AskAgent system prompt", "user prompt", int.MaxValue, false })!;
-
-        messages.Last().Role.Should().Be("system");
-        messages.Last().Content.Should().Be("AskAgent system prompt");
+        prompt.Should().Contain("## 原有计划");
+        prompt.Should().Contain("targetAgent=Plan");
+        prompt.Should().Contain("targetAgent=Edit");
+        prompt.Should().Contain("abandon_plan");
+        prompt.Should().Contain("直接正常回答");
+        prompt.Should().Contain("开始执行");
+        prompt.Should().EndWith(LocalizationService.Instance["agent.plan.followUpDecisionPrompt"]);
     }
 
     [Fact]

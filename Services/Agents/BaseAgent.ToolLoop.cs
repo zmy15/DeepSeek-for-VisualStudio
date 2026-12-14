@@ -396,7 +396,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
                         // ── 主流程发送内容对账 ──
                         //   把本次真正发出去的主流程消息（Handoff 的 volatile 块与任务提示、
-                        //   路由边界指令、Agent 行为指令）补齐进 _entries，保证重建历史不缺消息。
+                        //   Agent 行为指令）补齐进 _entries，保证重建历史不缺消息。
                         //   子任务调用（persistToHistory=false）不走这里。
                         if (persistToHistory)
                             SyncSentMessagesToHistory(sentMessages: messages);

@@ -127,6 +127,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             targetAgent.Context = context;
             context.IsSummaryOnlyHandoff = handoff.IsSummaryOnly;
+
+            // 待执行计划的后续由 Ask 自主判断；若 Ask 决定修改计划并移交 Plan，
+            // 复用已装载的原计划进入增量调整，而不是重新跑完整四阶段。
+            if (handoff.TargetAgent == AgentType.Plan
+                && !string.IsNullOrWhiteSpace(context.PendingPlanOutput)
+                && (context.ExistingPlan != null
+                    || !string.IsNullOrWhiteSpace(context.ExistingPlanMarkdown)))
+            {
+                context.IsPlanAdjustment = true;
+                Logger.Info("[PlanContext] Ask→Plan 移交使用既有计划增量调整模式");
+            }
+
             // 无条件赋值（含 null）：每次移交都重置，防止上一次移交的探索结论残留后被 Plan 误当成当前任务的已完成探索
             context.ExploredFindings = handoff.ExploredFindings;
 

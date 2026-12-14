@@ -185,6 +185,16 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public Services.ConversationContextManager? ContextManager { get; set; }
 
         /// <summary>
+        /// 父会话稳定缓存前缀的只读快照（由 <c>ConversationContextManager.BuildContextPrefix()</c> 生成）。
+        /// 存储的消息依次为：稳定 system（固定提示词 + 共享前缀）、可选用户记忆块、可选动态上下文块，
+        /// 不含任何对话历史。供不允许共享 <see cref="ContextManager"/> 实例的子代理（如 Explore）
+        /// 复用父会话的前缀，使其请求自 messages[0] 起与主会话逐字节一致，从而命中 DeepSeek 前缀缓存。
+        /// 该快照生成后不再修改，子代理只读消费，绝不回写父上下文管理器。
+        /// </summary>
+        [JsonIgnore]
+        public List<ChatApiMessage>? SharedPrefixMessages { get; set; }
+
+        /// <summary>
         /// 当前用户消息附带的视觉内容块（仅 deepseek-v4-flash-vision-exp 使用）。
         /// BaseAgent 会把它们和当前用户文本合成为 content 数组。
         /// </summary>
@@ -352,22 +362,34 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string? ExistingPlanMarkdown { get; set; }
 
         /// <summary>
-        /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终总结原文」。
+        /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终结论」。
         /// PlanAgent 的探索阶段据此承接已有结论：不重新询问用户已确认过的内容，
-        /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮总结。
+        /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮结论。
         /// <para>
         /// 与 <see cref="ExploredFindings"/> 语义不同，不可混用：本字段是对话结论，
         /// 后者是代码库探索事实；且后者在 request_handoff 移交时会被无条件重置，
         /// 本字段只服务用户直接 @plan 路径，不参与任何移交重置。
         /// </para>
         /// <para>
-        /// 定位：它是历史窗口可用时的补充信息，不再是跨阶段上下文的唯一来源——
-        /// Plan 四个阶段已通过 <see cref="HistoryWindowStartIndex"/> 共享历史窗口，
-        /// 能看到上一轮对话与工具结果；本字段只用于弥补「进入 Plan 之前那一轮不在窗口内」的缺口。
+        /// 定位：PlanAgent 只把它作为隔离上下文的 system 种子写入一次；
+        /// 四个阶段共享该私有上下文，因此都能看到这份结论，主会话历史不会随之进入 Plan。
         /// </para>
         /// </summary>
         [JsonIgnore]
         public string? PreviousTurnSummary { get; set; }
+
+        /// <summary>
+        /// 待执行计划对应的 Plan Agent 最终输出。
+        /// 仅在计划尚未执行时的后续 Ask 回合注入，供 Ask 判断用户要修改计划、执行计划还是正常提问。
+        /// </summary>
+        [JsonIgnore]
+        public string? PendingPlanOutput { get; set; }
+
+        /// <summary>
+        /// Ask 是否已通过 abandon_plan 工具判定用户放弃当前待执行计划。
+        /// </summary>
+        [JsonIgnore]
+        public bool PlanAbandoned { get; set; }
 
         /// <summary>
         /// 历史窗口起点下限（_entries 条目索引）。
@@ -375,9 +397,8 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// Plan 专用窗口（起点不早于该索引，且落在 user 边界上）；取值 -1（默认）表示不启用，
         /// 走原有 <c>BuildApiMessagesRecentTurns</c> 行为。
         /// <para>
-        /// PlanAgent 在 <c>ExecuteAsync</c> 开始时写入本次执行的条目数，四个阶段共用同一值，
-        /// 从而保证「阶段间共享历史」不会把用户进入 Plan 之前的主会话轮次也带进来。
-        /// 窗口从该索引起算一直到当前末尾，<b>不设轮数上限</b>。
+        /// 该能力保留给仍需要按会话历史局部窗口构建请求的调用方；
+        /// PlanAgent 现已改用完全隔离的私有上下文，不再依赖此字段。
         /// </para>
         /// </summary>
         [JsonIgnore]

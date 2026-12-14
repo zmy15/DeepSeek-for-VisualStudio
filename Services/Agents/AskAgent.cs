@@ -60,6 +60,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             "capture_window",     // 捕获指定窗口截图（视觉模型直接查看）
             "capture_webpage",    // 离屏渲染指定 URL 并截图（视觉模型直接查看）
             "request_handoff",    // 移交任务给其他 Agent
+            "abandon_plan",       // 用户明确放弃待执行计划
             "memory",             // 记忆管理
             "git",                // Git 只读操作（运行时禁止写操作）
         };
@@ -142,8 +143,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     : useSessionHistory
                         ? string.Empty
                         : BuildContextualPrompt(userMessage, context);
+                string askSystemPrompt = BuildAskSystemPrompt(context);
                 var messages = BuildContextAwareMessages(
-                    Definition.SystemPrompt,
+                    askSystemPrompt,
                     contextualPrompt,
                     maxRecentTurns: int.MaxValue,
                     deduplicateCurrentUser: useSessionHistory && !isChainBackContinuation,
@@ -203,6 +205,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// 构建本回合 Ask 的行为指令；存在待执行计划时，在原指令后追加 Plan 最终输出与自主判断规则。
+        /// </summary>
+        /// <param name="context">当前执行上下文。</param>
+        /// <returns>可直接作为尾部 system 指令使用的完整提示词。</returns>
+        internal static string BuildAskSystemPrompt(AgentContext context)
+        {
+            string basePrompt = BuildSystemPrompt();
+
+            if (context == null || string.IsNullOrWhiteSpace(context.PendingPlanOutput))
+                return basePrompt;
+
+            var L = LocalizationService.Instance;
+            string planContext =
+                L["agent.plan.followUpOutputHeader"] + "\n\n"
+                + context.PendingPlanOutput.Trim() + "\n\n"
+                + L["agent.plan.followUpDecisionPrompt"];
+            return basePrompt + "\n\n" + planContext;
         }
 
         /// <summary>

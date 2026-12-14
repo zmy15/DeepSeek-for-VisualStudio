@@ -155,7 +155,9 @@ public class ChatHtmlServiceTests
         result.Should().Contain("<details class='think-line'");
         result.Should().Contain("think-full");
         result.Should().NotContain("reasoning-panel");
-        result.Should().Contain("think-latest", "折叠摘要行应显示最新一行内容");
+        result.Should().Contain("think-latest", "折叠摘要行应显示首行内容");
+        result.Should().Contain("<span class='think-latest'>reason here</span>",
+            "摘要行取思考片段首行（单行片段即整段内容）");
         result.Should().Contain("reason here");
         result.Should().Contain("answer here");
     }
@@ -174,8 +176,10 @@ public class ChatHtmlServiceTests
         int start = html.IndexOf("<details class='think-line'", StringComparison.Ordinal);
         start.Should().BeGreaterThanOrEqualTo(0, "思考块应为可折叠容器");
 
-        // 摘要行显示最新一行内容，但不输出「思考」等标签文字
-        html.Should().Contain("think-latest", "折叠摘要行应显示最新一行");
+        // 摘要行显示该段思考的首行内容，但不输出「思考」等标签文字
+        html.Should().Contain("think-latest", "折叠摘要行应显示首行");
+        html.Should().Contain("<span class='think-latest'>第一行思考</span>",
+            "折叠摘要行取片段首行，而不是末行——片段定稿后用开头一句概括");
         html.Should().NotContain("思考过程", "摘要行不得输出标签文案");
 
         // 默认折叠：details 起始标签不输出 open 属性
@@ -207,7 +211,7 @@ public class ChatHtmlServiceTests
             index: 0);
 
         html.Should().Contain(">DeepSeek</div>");
-        html.Should().Contain("streaming-cursor");
+        html.Should().NotContain("streaming-cursor", "流式光标本已移除，静态渲染不再输出该元素");
         html.Should().NotContain("&#8226;");
         html.Should().NotContain("streaming-dots");
     }
@@ -606,6 +610,47 @@ public class ChatHtmlServiceTests
     }
 
     [Fact]
+    public void AppendAssistantMessageHtml_StreamingProcessTurn_ShowsRunningState()
+    {
+        // 回归：切回正在执行的会话时也会走静态重建，摘要行必须按 IsStreaming 区分状态，
+        // 否则任务还在跑就提前显示「已完成」，与下方的流式光标互相矛盾。
+        var message = new ChatMessage
+        {
+            Role = "assistant",
+            TurnId = "run00001",
+            IsProcessMessage = true,
+            TimelineContent = "调用 git status",
+            Content = string.Empty,
+            IsStreaming = true,
+        };
+
+        string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
+
+        html.Should().Contain("turn-process-state");
+        html.Should().Contain("进行中", "本轮仍在执行时摘要行应显示进行中");
+        html.Should().NotContain("已完成", "任务未结束前不得提前显示已完成");
+    }
+
+    [Fact]
+    public void AppendAssistantMessageHtml_CompletedProcessTurn_ShowsCompletedState()
+    {
+        var message = new ChatMessage
+        {
+            Role = "assistant",
+            TurnId = "run00002",
+            IsProcessMessage = true,
+            TimelineContent = "调用 git status",
+            Content = "最终总结",
+            IsStreaming = false,
+        };
+
+        string html = ChatHtmlService.BuildAssistantMessageHtml(message, 1);
+
+        html.Should().Contain("已完成", "已结束的轮次仍显示完成态");
+        html.Should().NotContain("进行中", "已结束的轮次不应显示进行中");
+    }
+
+    [Fact]
     public void BuildAssistantMessageHtml_WithTurnDuration_ShowsElapsedSeconds()
     {
         // 回归：重启后静态重渲染曾把「已完成，用时 49s」退化成只剩「已完成」，
@@ -965,28 +1010,6 @@ public class ChatHtmlServiceTests
         js.Should().NotContain("agent-questions-prev", "单题不需要切题箭头");
         js.Should().NotContain("agent-questions-progress", "单题不需要进度提示");
         js.Should().Contain("display:inline-block;background:#0e639c");
-    }
-
-    [Fact]
-    public void BuildAskQuestionsJs_HidesStaleStreamingCursor()
-    {
-        var request = new AgentQuestionRequest
-        {
-            Questions = new List<AgentQuestion>
-            {
-                new()
-                {
-                    Header = "确认",
-                    Question = "继续吗？",
-                    Options = new List<QuestionOption> { new() { Label = "是" } },
-                },
-            },
-        };
-
-        string js = ChatHtmlService.BuildAskQuestionsJs(request);
-
-        js.Should().Contain(".streaming-cursor");
-        js.Should().Contain("style.display='none'");
     }
 
     [Fact]

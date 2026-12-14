@@ -369,7 +369,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             //    否则流式结束的 innerHTML 覆盖会丢掉过程容器结构 ──
             string bodyHtml;
             string processTimeline = (timelineContent ?? string.Empty).Trim();
-            if (isProcessMessage && processTimeline.Length > 0)
+            // ── 时间线非空即视为过程内容 ──
+            // isProcessMessage 是「本轮跑过工具/步骤」的语义标记，但历史消息与会话切换恢复出的
+            // 消息可能缺失该标记；此时若仍按 false 处理，整段「时间线 + 正文」会被拼成普通 Markdown，
+            // ⟦think⟧ 标记与工具调用行原样裸露。时间线本身才是过程存在的直接证据。
+            if (processTimeline.Length > 0)
             {
                 string processHtml = RenderTimelineHtml(processTimeline);
                 string finalHtml = string.IsNullOrWhiteSpace(fullContent)
@@ -1050,7 +1054,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 过程内容（Agent 时间线）与最终总结分开渲染：
             //    时间线平铺常显，最终总结排在其后 ──
             string timelineContent = (msg.TimelineContent ?? string.Empty).Trim();
-            bool hasProcessPanel = msg.IsProcessMessage && timelineContent.Length > 0;
+            // ── 时间线非空即渲染过程块 ──
+            // IsProcessMessage 可能因历史数据或会话切换恢复而缺失；若此时按 false 处理，
+            // 「时间线 + 正文」会被整体交给 Markdown 渲染，⟦think⟧ 标记与工具调用行裸露在气泡里。
+            // 时间线本身即为过程存在的直接证据，不能只依赖语义标记。
+            bool hasProcessPanel = timelineContent.Length > 0;
 
             // 复制/重试按钮与 data-raw-content 使用「过程 + 总结」的完整文本，保持原有语义
             string displayContent = BuildAssistantDisplayContent(msg.TimelineContent, msg.Content);
@@ -1066,7 +1074,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     : msg.IsHtml ? msg.Content : RenderMarkdownToHtml(msg.Content);
 
                 // 过程内容平铺常显，与流式终态路径（BuildStreamEndJson）保持同一结构
-                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds) + finalHtml;
+                bodyHtml = RenderTurnProcessPanelHtml(processHtml, msg.TurnDurationSeconds, isRunning: isStreaming)
+                    + finalHtml;
             }
             else
             {
@@ -1087,10 +1096,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
             }
 
-            string streamingCursor = isStreaming
-                ? "<span class='streaming-cursor' id='cursor-" + idx + "'></span>"
-                : "";
-
             string retryBtnHtml = !isStreaming && !msg.IsHtml
                 ? $"<button id='retry-btn-{idx}' class='msg-action-btn retry-btn' onclick='window.__retryMessage({idx})' title='{L["chat.html.retryButtonTitle"]}'>{EscapeHtml(L["chat.html.retryButton"])}</button>"
                 : "";
@@ -1110,7 +1115,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string encodedRawContent = System.Net.WebUtility.HtmlEncode(displayContent);
             // footer 拼在 .msg-content 内部，容器结构由 BuildFooterContainerHtml 统一提供。
             sb.Append($"<div class='msg-content' id='msg-body-{idx}' data-raw-content='{encodedRawContent}'>{bodyHtml}{BuildFooterContainerHtml(msg.CacheFooterHtml)}</div>");
-            sb.Append(streamingCursor);
             // ── 统一 action 行：flex 容器保证重来/复制按钮水平对齐、尺寸一致 ──
             if (retryBtnHtml.Length > 0 || copyBtnHtml.Length > 0 || branchNavHtml.Length > 0)
             {
@@ -1134,19 +1138,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 本轮耗时（秒）。大于 0 时摘要行输出「已完成，用时 xx s」；为 0 时退化为
         /// 只有「已完成」——历史会话没有该字段，属于正常降级。
         /// </param>
+        /// <param name="isRunning">
+        /// 本轮是否仍在执行。为 true 时摘要行输出「进行中」而不是完成态：
+        /// 切回正在执行的会话时静态重建也会走到这里，不区分就会提前显示「已完成」。
+        /// </param>
         /// <returns>过程折叠块的 HTML 片段。</returns>
-        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0)
+        private static string RenderTurnProcessPanelHtml(string processHtml, int turnDurationSeconds = 0,
+            bool isRunning = false)
         {
             // 不输出 open 属性即默认收起，由浏览器按 details 语义维护折叠态。
-            // 摘要行预填完成态：耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
+            // 摘要行按执行状态取值：仍在执行时显示「进行中」（前端计时器随后会接管为「用时 xx s」），
+            // 否则预填完成态——耗时已随消息持久化，重启后仍能显示「已完成，用时 xx s」；
             // 旧会话没有耗时字段时只显示「已完成」，避免出现「用时 0s」。
             // .turn-process-latest 仍留空，由前端按需填充滚动的最新一行内容。
-            string completedText = turnDurationSeconds > 0
-                ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
-                : L["chat.html.turnProcessCompletedShort"];
-            completedText = EscapeHtml(completedText);
+            string stateText = isRunning
+                ? L["chat.html.turnProcessRunningShort"]
+                : turnDurationSeconds > 0
+                    ? string.Format(L["chat.html.turnProcessCompleted"], turnDurationSeconds + "s")
+                    : L["chat.html.turnProcessCompletedShort"];
+            stateText = EscapeHtml(stateText);
             return "<details class='turn-process'>" +
-                   "<summary><span class='turn-process-state'>" + completedText + "</span>" +
+                   "<summary><span class='turn-process-state'>" + stateText + "</span>" +
                    "<span class='turn-process-latest'></span></summary>" +
                    "<div class='turn-process-body'>" + processHtml + "</div>" +
                    "</details>";
@@ -1225,7 +1237,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 构建单条思考片段的 HTML：折叠态由 details 原生维护，摘要行只显示最新一行内容，
+        /// 构建单条思考片段的 HTML：折叠态由 details 原生维护，摘要行显示该片段的第一行内容，
         /// 不输出「思考」等任何标签文字，不用框线，仅靠灰色斜体与正文区分。
         /// </summary>
         /// <param name="thinkContent">思考片段正文，可为多行。</param>
@@ -1235,22 +1247,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string text = StripInvisibleChars(thinkContent).Trim();
             if (text.Length == 0) return string.Empty;
 
-            // 不输出 open 属性即默认折叠；摘要行放最新一行，超长由 CSS 单行省略
+            // 不输出 open 属性即默认折叠；摘要行取首行——片段已定稿，
+            // 用开头一句概括这段在想什么，超长由 CSS 单行省略。
             return "<details class='think-line'>" +
-                   "<summary><span class='think-latest'>" + EscapeHtml(GetLatestNonEmptyLine(text)) + "</span></summary>" +
+                   "<summary><span class='think-latest'>" + EscapeHtml(GetFirstNonEmptyLine(text)) + "</span></summary>" +
                    "<div class='think-full'>" + RenderReasoningContentHtml(text) + "</div>" +
                    "</details>";
         }
 
         /// <summary>
-        /// 取出文本中最后一个非空行，供折叠态摘要行显示「最新思考内容」。
+        /// 取出文本中第一个非空行，供折叠态摘要行显示该段思考的开头内容。
         /// </summary>
+        /// <remarks>
+        /// 定稿后的思考片段用首行概括「这段在想什么」；思考进行中的滚动末行由
+        /// Resources/Chat/Js/retry-edit.js 的 _applyThinkContent 单独维护，二者语义不同。
+        /// </remarks>
         /// <param name="text">思考正文。</param>
-        /// <returns>最后一个非空行（已去除首尾空白）；全为空白行时返回空字符串。</returns>
-        private static string GetLatestNonEmptyLine(string text)
+        /// <returns>第一个非空行（已去除首尾空白）；全为空白行时返回空字符串。</returns>
+        private static string GetFirstNonEmptyLine(string text)
         {
             string[] lines = text.Split('\n');
-            for (int i = lines.Length - 1; i >= 0; i--)
+            for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].Trim();
                 if (line.Length > 0) return line;
@@ -2306,9 +2323,6 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
         window.__insertBeforeTaskPanel(div);
         // 初始化分页状态：进度文本 / 箭头可见性 / 提交按钮仅在最后一题显示
         window.__askQuestionsShowPage(div,0);
-        // 已进入等待用户回答阶段，隐藏重建静态页面时留下的流式光标。
-        var streamCursors=document.querySelectorAll('.streaming-cursor');
-        for(var si=0;si<streamCursors.length;si++)streamCursors[si].style.display='none';
         window.__scrollToBottom('smooth');
         window.__sendToHost({{type:'diagnostic',msg:'questions:injected OK'}});
     }}catch(e){{
@@ -2829,7 +2843,7 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
 
     // 高亮关闭按钮
     var closeBtn=document.getElementById('agent-task-close-{pid}');
-    if(closeBtn){{closeBtn.classList.add('finished');closeBtn.title={EscapeJsString(L["chat.html.closePanelTitle"])};}}
+    if(closeBtn){{closeBtn.classList.add('finished');closeBtn.title={EscapeJsString(L["chat.html.closeCompletedPanelTitle"])};}}
 
     // 滚动到底部
     window.__scrollToBottom('smooth');

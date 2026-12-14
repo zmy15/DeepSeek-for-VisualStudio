@@ -118,7 +118,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 立即更新 UI：清空普通发送的输入框并刷新生成状态 ──
             if (!isQueuedAppend)
+            {
                 InputTextBox.Text = string.Empty;
+                // 同步当前会话草稿：附件此刻仍在发送流程中使用（稍后才 ClearAttachedFiles），
+                // 先以「空文本 + 现有附件」更新缓存，否则切走后切回会把已发送文本重新填回输入框。
+                SaveActiveSessionInputDraft();
+            }
             UpdateButtonsState();
 
             // 斜杠命令处理
@@ -355,7 +360,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
             UpdateBrowser();
             if (!isQueuedAppend)
+            {
                 ClearAttachedFiles();
+                // 附件已随本消息发出，刷新草稿缓存；文本与附件均为空时会直接移除条目
+                SaveActiveSessionInputDraft();
+            }
             TouchCurrentSessionLastActive();
             AutoTitleSession();
 
@@ -749,12 +758,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 int streamingIdx;
                 string partialContent;
                 string partialReasoning;
+                ChatMessage? stoppedMessage = null;
                 lock (_lock)
                 {
                     streamingIdx = _currentStreamingMsgIndex;
                     if (streamingIdx >= 0 && streamingIdx < _messages.Count)
                     {
                         var msg = _messages[streamingIdx];
+                        stoppedMessage = msg;
                         partialContent = msg.Content ?? string.Empty;
                         partialReasoning = msg.ReasoningContent ?? string.Empty;
                         msg.IsStreaming = false;
@@ -781,7 +792,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 发送 streamEnd 以渲染 Markdown 并注入重试按钮 ──
                 if (streamingIdx >= 0 && !string.IsNullOrEmpty(partialContent))
                 {
-                    PostStreamEnd(streamingIdx, partialContent, partialReasoning);
+                    PostStreamEnd(streamingIdx, partialContent, partialReasoning, expectedMessage: stoppedMessage);
                 }
             }
             catch (Exception ex) { Logger.Error($"StopGeneration 异常: {ex.Message}", ex); }
@@ -852,6 +863,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             InputTextBox.Text = string.Empty;
+            // 生成中提交的文本已进入追加队列，同步草稿缓存避免切走后切回时“复活”；
+            // 此时附件并未发送（仍留在输入区供下一轮使用），只更新文本部分。
+            SaveActiveSessionInputDraft();
             UpdateButtonsState();
             RefreshAppendQueuePanel();
 

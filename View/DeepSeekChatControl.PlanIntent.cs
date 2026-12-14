@@ -2,6 +2,7 @@ using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
 using DeepSeek_v4_for_VisualStudio.Utils;
+using Microsoft.VisualStudio.Shell;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -9,23 +10,21 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace DeepSeek_v4_for_VisualStudio.View
 {
     /// <summary>
-    /// 计划上下文意图检测：当存在待处理计划时，识别用户输入的执行/修改意图。
+    /// 计划上下文后续路由：存在待执行计划时，普通输入统一交给 Ask 自主判断。
     /// </summary>
     public partial class DeepSeekChatControl
     {
         #region Plan Contextual Intent Detection
 
         /// <summary>
-        /// 上下文感知意图覆盖：当存在待处理计划（_pendingHandoff）时，
-        /// 识别用户输入的执行/修改意图，覆盖 AI 路由结果。
-        /// 
-        /// 场景：
-        /// - "开始执行" / "执行计划" → 直接路由到 Edit Agent 执行计划（效果等同点击按钮）
-        /// - "修改第三步..." / "换个方案" → 路由到 Plan Agent 重新规划
+        /// 待执行计划的后续普通输入统一交给 Ask。
+        /// Ask 会携带 Plan 最终输出和判断提示，自行决定修改计划、执行计划或正常回答。
+        /// 用户显式 @Agent 时仍尊重显式路由；点击“开始执行”按钮不经过本方法。
         /// </summary>
         private AgentRoutingResult OverrideRoutingForPlanContext(string userText, AgentRoutingResult originalRouting)
         {
@@ -40,281 +39,32 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             // 仍未找到待处理计划，不覆盖路由
-            if (_pendingHandoff == null || !_pendingHandoff.ShowContinueOn)
+            if (!ShouldRoutePlanFollowUpToAsk(
+                    originalRouting.IsExplicit,
+                    _pendingHandoff?.ShowContinueOn == true))
+            {
                 return originalRouting;
-
-            // ── 执行意图：直接开始执行计划 ──
-            if (IsPlanExecutionIntent(userText))
-            {
-                Logger.Info($"[PlanContext] 检测到执行意图，路由到 Edit Agent: \"{userText.Truncate(50)}\"");
-                return new AgentRoutingResult
-                {
-                    TargetAgent = AgentType.Edit,
-                    Confidence = "high",
-                    NeedsPlanning = false,
-                    IsExplicit = true,
-                };
             }
 
-            // ── 修改计划意图：重新规划 ──
-            if (IsPlanModificationIntent(userText))
+            Logger.Info($"[PlanContext] 待执行计划的后续输入交给 Ask 判断: \"{userText.Truncate(50)}\"");
+            return new AgentRoutingResult
             {
-                Logger.Info($"[PlanContext] 检测到修改计划意图，路由到 Plan Agent: \"{userText.Truncate(50)}\"");
-                return new AgentRoutingResult
-                {
-                    TargetAgent = AgentType.Plan,
-                    Confidence = "high",
-                    NeedsPlanning = true,
-                    IsExplicit = true,
-                };
-            }
-
-            // ── 问答意图：用户可能在询问计划相关问题 ──
-            if (IsQuestionAboutPlan(userText))
-            {
-                Logger.Info($"[PlanContext] 检测到计划相关提问，路由到 Ask Agent: \"{userText.Truncate(50)}\"");
-                return new AgentRoutingResult
-                {
-                    TargetAgent = AgentType.Ask,
-                    Confidence = "high",
-                    NeedsPlanning = false,
-                    IsExplicit = true,
-                };
-            }
-
-            // ── 原路由为 Edit 但置信度不高，且无明确修改关键词 → 保守路由到 Ask ──
-            // 场景：AI 路由失败时启发式可能误判"实现"等中性别关键词为 Edit，
-            // 存在待处理计划时应保守处理，避免直接执行修改
-            if (originalRouting.TargetAgent == AgentType.Edit
-                && (originalRouting.Confidence == "medium" || originalRouting.Confidence == "low")
-                && !HasExplicitEditIntent(userText))
-            {
-                Logger.Info($"[PlanContext] Edit 路由低置信度且无明确修改意图，改为 Ask: \"{userText.Truncate(50)}\"");
-                return new AgentRoutingResult
-                {
-                    TargetAgent = AgentType.Ask,
-                    Confidence = "medium",
-                    NeedsPlanning = false,
-                    IsExplicit = true,
-                };
-            }
-
-            // ── 原路由为 Ask 时，检查后续输入是否仍在讨论计划 ──
-            // 默认路由始终是 Ask/high；如果这里继续要求低置信度，整段启发式实际上永远不会命中。
-            if (originalRouting.TargetAgent == AgentType.Ask)
-            {
-                var planDiscussionKeywords = new[]
-                {
-                    "步骤", "第", "step", "计划", "方案", "plan",
-                    "不满意", "调整", "修改", "改成", "换成", "换个",
-                    "第三步", "第二步", "第一步", "第四步", "第五步",
-                };
-                if (planDiscussionKeywords.Any(k =>
-                    userText.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                {
-                    Logger.Info($"[PlanContext] Ask 路由 + 计划关键词，改为 Plan Agent: \"{userText.Truncate(50)}\"");
-                    return new AgentRoutingResult
-                    {
-                        TargetAgent = AgentType.Plan,
-                        Confidence = "medium",
-                        NeedsPlanning = true,
-                        IsExplicit = true,
-                    };
-                }
-            }
-
-            return originalRouting;
+                TargetAgent = AgentType.Ask,
+                Confidence = "high",
+                NeedsPlanning = false,
+                IsExplicit = false,
+                TaskSize = originalRouting.TaskSize,
+            };
         }
 
         /// <summary>
-        /// 判断用户输入是否为"执行计划"意图。
+        /// 判断后续输入是否应进入 Ask 的待执行计划判断路径。
         /// </summary>
-        private static bool IsPlanExecutionIntent(string userText)
-        {
-            // 精确匹配：开始执行、执行计划 等
-            var exactMatches = new[]
-            {
-                "开始执行", "执行计划", "开始实现", "确认执行",
-                "开始吧", "执行吧", "开始实施", "开始干活",
-                "go", "execute", "run it", "start",
-            };
-
-            if (exactMatches.Any(k => string.Equals(userText.Trim(), k, StringComparison.OrdinalIgnoreCase)))
-                return true;
-
-            // 短文本包含执行关键词
-            if (userText.Length <= 10)
-            {
-                var shortExecutionKeywords = new[]
-                {
-                    "执行", "开始", "实现", "实施", "启动",
-                    "execute", "start", "run", "go ahead", "do it",
-                };
-                if (shortExecutionKeywords.Any(k =>
-                    userText.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0))
-                    return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// 判断用户输入是否为"修改计划"意图。
-        /// </summary>
-        internal static bool IsPlanModificationIntent(string userText)
-        {
-            if (string.IsNullOrWhiteSpace(userText))
-                return false;
-
-            string text = userText.Trim();
-            var explanationQuestionKeywords = new[]
-            {
-                "为什么", "为何", "什么意思", "怎么理解", "解释一下",
-                "why", "what does", "explain",
-            };
-            if (ContainsAny(text, explanationQuestionKeywords))
-                return false;
-
-            var planContextKeywords = new[]
-            {
-                "计划", "方案", "步骤", "流程", "plan", "step", "workflow",
-            };
-            bool hasPlanContext = ContainsAny(text, planContextKeywords);
-            bool hasStepReference =
-                (text.Contains("第", StringComparison.Ordinal) &&
-                 text.Contains("步", StringComparison.Ordinal)) ||
-                text.Contains("一步", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("step", StringComparison.OrdinalIgnoreCase);
-
-            // 覆盖“添加/删除/调整/排序”等计划修改动作。此前只识别少数固定短语，
-            // 导致“再添加一步”这类明确请求漏到 Ask，再经 request_handoff 转回 Plan。
-            var modificationKeywords = new[]
-            {
-                "修改", "调整", "改成", "改为", "换成", "替换",
-                "优化", "完善", "细化", "精简", "展开", "重做", "重新规划", "更新",
-                "添加", "增加", "新增", "加入", "插入", "补充", "加一", "再加", "补一",
-                "删除", "删掉", "去掉", "移除", "减少",
-                "合并", "拆分", "拆成", "拆开", "对调", "交换", "挪", "移到", "放到",
-                "放在", "插到", "重排", "排序", "顺序", "提前", "延后", "少了", "缺少", "漏了",
-                "不满意", "不合适", "不对", "不太对", "不行", "不太行", "不可行",
-                "有问题", "复杂", "太长", "太多", "不够",
-                "add", "insert", "remove", "delete", "merge", "split", "move",
-                "reorder", "replace", "change", "adjust", "revise", "update",
-                "refine", "improve",
-            };
-            if (!ContainsAny(text, modificationKeywords))
-                return false;
-
-            var standaloneModificationPhrases = new[]
-            {
-                "添加一步", "增加一步", "加一步", "补一步", "补充一步",
-                "再加一步", "再添加一步",
-                "请添加", "请增加", "请删除", "请去掉", "请调整", "请修改",
-                "帮我添加", "帮我增加", "帮我删除", "帮我调整", "帮我修改",
-                "please add", "please remove", "please adjust", "please revise",
-                "add a step", "add one step",
-            };
-            if (ContainsAny(text, standaloneModificationPhrases))
-                return true;
-
-            if (hasPlanContext || hasStepReference)
-                return true;
-
-            return !LooksLikeQuestion(text);
-        }
-
-        /// <summary>
-        /// 判断用户输入是否是在询问计划相关问题（非修改、非执行）。
-        /// 例如："第三步是什么意思"、"这个方案可行吗"、"为什么需要这样做"
-        /// </summary>
-        private static bool IsQuestionAboutPlan(string userText)
-        {
-            bool hasQuestion = LooksLikeQuestion(userText);
-
-            // 计划相关上下文词（结合疑问才算计划提问）
-            var planContextWords = new[]
-            {
-                "步骤", "第", "计划", "方案", "step",
-                "这个", "这样", "那种",
-            };
-            // 注意: "plan" 从上下文词中移除，避免匹配 @plan 显式路由前缀
-
-            bool hasPlanContext = planContextWords.Any(p =>
-                userText.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0);
-
-            return hasQuestion && hasPlanContext;
-        }
-
-        /// <summary>
-        /// 判断文本是否包含疑问句式。
-        /// </summary>
-        private static bool LooksLikeQuestion(string userText)
-        {
-            // 排除 URL 中的 ?，仅匹配中文问号或句末/空格后的英文问号
-            var questionPatterns = new[]
-            {
-                "是什么", "为什么", "怎么做", "如何", "怎么样",
-                "可行吗", "可以吗", "对吗", "好不好",
-                "什么意思", "能否", "是否", "能不能",
-                "what", "why", "how", "explain",
-                "？",  // 中文问号不会出现在 URL 中
-            };
-
-            bool hasQuestion = questionPatterns.Any(p =>
-                userText.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0);
-
-            // 英文问号单独处理：排除 URL 中的 ?（避免 ?envType=… 等被误判）
-            if (!hasQuestion)
-            {
-                int qmIdx = userText.IndexOf('?');
-                if (qmIdx >= 0)
-                {
-                    // 问号前面的字符不是 URL 分隔符（/ = & - _ .）时才算真正的疑问
-                    char prev = qmIdx > 0 ? userText[qmIdx - 1] : ' ';
-                    if (!IsUrlSeparatorChar(prev))
-                        hasQuestion = true;
-                }
-            }
-
-            return hasQuestion;
-        }
-
-        /// <summary>判断文本是否包含任一关键词（忽略大小写）。</summary>
-        private static bool ContainsAny(string text, IEnumerable<string> keywords)
-        {
-            return keywords.Any(keyword =>
-                text.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0);
-        }
-
-        /// <summary>
-        /// 判断字符是否为 URL 中常见的分隔符（用于排除 URL 中的 ? 被误判为问句）。
-        /// </summary>
-        private static bool IsUrlSeparatorChar(char c)
-        {
-            return c == '/' || c == '=' || c == '&' || c == '-' || c == '_' || c == '.'
-                || c == '?' || c == '#' || c == ':'
-                || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                || (c >= '0' && c <= '9');
-        }
-
-        /// <summary>
-        /// 判断用户输入是否包含明确的代码修改意图（如"修复"/"添加"/"删除"等强动作词）。
-        /// 用于区分"讨论计划"和"执行修改"。
-        /// </summary>
-        private static bool HasExplicitEditIntent(string userText)
-        {
-            var strongEditKeywords = new[]
-            {
-                "修复", "fix", "添加", "add", "删除", "delete", "remove",
-                "创建", "create", "修改", "change", "update",
-                "重构", "refactor", "实现", "implement",
-                "写一个", "编写", "write", "生成", "generate",
-                "改一下", "修改一下",
-            };
-
-            return strongEditKeywords.Any(k =>
-                userText.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0);
-        }
+        /// <param name="isExplicit">用户是否显式指定了 Agent。</param>
+        /// <param name="hasPendingPlan">是否存在待执行计划。</param>
+        /// <returns>非显式路由且存在待执行计划时返回 true。</returns>
+        internal static bool ShouldRoutePlanFollowUpToAsk(bool isExplicit, bool hasPendingPlan)
+            => !isExplicit && hasPendingPlan;
 
         /// <summary>
         /// 从消息列表的 HandoffJson 中恢复 _pendingHandoff（用于会话切换后的上下文感知路由）。
@@ -347,6 +97,208 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
             }
             return null;
+        }
+
+        /// <summary>
+        /// 为待执行计划的后续 Ask 回合准备上下文：
+        /// 装载 Plan 最终输出与原计划，让 Ask 自行判断用户意图。
+        /// </summary>
+        /// <param name="context">本轮 Agent 执行上下文。</param>
+        internal void PreparePendingPlanFollowUpContext(AgentContext context)
+        {
+            if (context == null) return;
+
+            string? planOutput = TryGetPendingPlanOutput();
+            if (string.IsNullOrWhiteSpace(planOutput))
+                return;
+
+            context.PendingPlanOutput = planOutput.Trim();
+            if (TryLoadExistingPlanForAdjustment(context))
+            {
+                // 只预置“可调整”能力，不强制 Ask 移交；最终由 Ask 根据用户输入自行判断。
+                context.IsPlanAdjustment = true;
+                Logger.Info($"[PlanContext] 已为 Ask 装载待执行计划输出与原计划（{planOutput.Length} 字符）");
+            }
+            else
+            {
+                Logger.Warn("[PlanContext] 已找到 Plan 最终输出，但未装载到结构化计划或 plan.md");
+            }
+        }
+
+        /// <summary>
+        /// 查找尚未执行计划对应的 Plan Agent 最终 assistant 输出。
+        /// </summary>
+        /// <returns>Plan 最终输出；不存在待执行计划输出时返回 null。</returns>
+        private string? TryGetPendingPlanOutput()
+        {
+            var options = new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+            };
+
+            lock (_lock)
+            {
+                for (int i = _messages.Count - 1; i >= 0; i--)
+                {
+                    var msg = _messages[i];
+                    if (msg.Role != "assistant"
+                        || string.IsNullOrWhiteSpace(msg.Content)
+                        || string.IsNullOrWhiteSpace(msg.HandoffJson))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var handoff = JsonSerializer.Deserialize<AgentHandoff>(msg.HandoffJson, options);
+                        if (handoff?.ShowContinueOn == true
+                            && handoff.TargetAgent == AgentType.Edit)
+                        {
+                            return msg.Content;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn($"[PlanContext] 查找待执行计划输出时解析 HandoffJson 失败: {ex.Message}");
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 放弃待执行计划：清除 PlanJson / HandoffJson、活动计划与后续判断上下文。
+        /// 面板关闭按钮和 Ask 的 abandon_plan 工具共用此清理入口。
+        /// </summary>
+        /// <param name="planId">要放弃的计划 ID；null 表示放弃当前待执行计划。</param>
+        /// <param name="context">触发放弃的当前上下文；面板关闭时可传 null。</param>
+        /// <param name="stopGeneration">是否同时停止正在执行的 Agent。</param>
+        /// <returns>受影响的消息数量。</returns>
+        internal async Task<int> AbandonPendingPlanAsync(
+            string? planId,
+            AgentContext? context,
+            bool stopGeneration)
+        {
+            var abandonedPlanIds = new HashSet<string>(StringComparer.Ordinal);
+            int affectedMessages = 0;
+            bool shouldStop = false;
+            var options = new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+            };
+
+            lock (_lock)
+            {
+                for (int i = 0; i < _messages.Count; i++)
+                {
+                    var msg = _messages[i];
+                    bool planMatches = false;
+                    string? parsedPlanId = null;
+
+                    if (!string.IsNullOrWhiteSpace(msg.PlanJson))
+                    {
+                        try
+                        {
+                            var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, options);
+                            if (plan != null)
+                            {
+                                parsedPlanId = plan.PlanId;
+                                planMatches = !string.IsNullOrWhiteSpace(planId)
+                                    && string.Equals(plan.PlanId, planId, StringComparison.Ordinal);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"[PlanContext] 放弃计划时解析 PlanJson 失败: {ex.Message}");
+                        }
+                    }
+
+                    bool pendingHandoff = false;
+                    if (!string.IsNullOrWhiteSpace(msg.HandoffJson))
+                    {
+                        try
+                        {
+                            var handoff = JsonSerializer.Deserialize<AgentHandoff>(msg.HandoffJson, options);
+                            pendingHandoff = handoff?.ShowContinueOn == true;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"[PlanContext] 放弃计划时解析 HandoffJson 失败: {ex.Message}");
+                        }
+                    }
+
+                    // 用户文本触发放弃时没有 PlanId，只处理仍带待执行 Handoff 的那份计划；
+                    // 不能把历史里已完成/已关闭的计划面板一起清掉。
+                    if (string.IsNullOrWhiteSpace(planId))
+                        planMatches = pendingHandoff;
+
+                    bool matchesRequest = planMatches
+                        || (string.IsNullOrWhiteSpace(planId) && pendingHandoff);
+                    if (!matchesRequest)
+                        continue;
+
+                    if (!string.IsNullOrWhiteSpace(parsedPlanId))
+                        abandonedPlanIds.Add(parsedPlanId!);
+                    msg.PlanJson = null;
+                    if (pendingHandoff || planMatches)
+                        msg.HandoffJson = null;
+                    affectedMessages++;
+                }
+
+                foreach (string abandonedId in abandonedPlanIds)
+                {
+                    _createdPlanIds.Remove(abandonedId);
+                    _renderedPlanRevisions.Remove(abandonedId);
+                }
+
+                shouldStop = stopGeneration && _isGenerating;
+                _pendingHandoff = null;
+                _activePlan = null;
+            }
+
+            if (context != null)
+            {
+                context.PendingPlanOutput = null;
+                context.ExistingPlan = null;
+                context.ExistingPlanMarkdown = null;
+                context.ActivePlan = null;
+                context.IsPlanAdjustment = false;
+                context.PlanAbandoned = false;
+            }
+
+            if (affectedMessages > 0)
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (shouldStop)
+                    StopGeneration();
+
+                SaveCurrentSession();
+                Logger.Info(
+                    $"[PlanContext] 已放弃待执行计划: planId={planId ?? "<current>"}, messages={affectedMessages}");
+
+                if (ChatWebView?.CoreWebView2 != null)
+                {
+                    try
+                    {
+                        await ChatWebView.CoreWebView2.ExecuteScriptAsync(
+                            ChatHtmlService.BuildRemoveHandoffButtonsJs());
+                    }
+                    catch { }
+
+                    foreach (string abandonedId in abandonedPlanIds)
+                    {
+                        try
+                        {
+                            await ChatWebView.CoreWebView2.ExecuteScriptAsync(
+                                ChatHtmlService.BuildRemoveElementJs("agent-task-panel-" + abandonedId));
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            return affectedMessages;
         }
 
         /// <summary>

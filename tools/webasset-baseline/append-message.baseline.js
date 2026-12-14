@@ -35,7 +35,7 @@ window.__syncTaskPanelArrow=function(panel){
     arrow.title=collapsed?titleCollapsed:titleExpanded;
 };
 
-window.__appendMessageHtml=function(html){
+window.__appendMessageHtml=function(html, skipScroll){
     var container=document.getElementById('chat-container');
     if(!container)return;
     // 使用 DocumentFragment 批量追加，减少回流次数
@@ -53,7 +53,9 @@ window.__appendMessageHtml=function(html){
         container.appendChild(fragment);
     }
     // 流式追加期间跳过语法高亮（节省性能），由 streamEnd 分支统一处理
-    if (typeof window.__scrollToBottom === 'function') {
+    // skipScroll 为真时跳过自动滚动：会话切换走的 DOM 重置由调用方瞬间定位到底部，
+    // 否则用户会看到「从顶部平滑滚下来」的动画。
+    if (!skipScroll && typeof window.__scrollToBottom === 'function') {
         window.__scrollToBottom('smooth');
     }
     if (typeof window.__wireSvgDiagramPreviews === 'function') {

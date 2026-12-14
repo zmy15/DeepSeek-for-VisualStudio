@@ -71,6 +71,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         // 步骤提示只承载当前步骤，模型看不到后续步骤标题与 stepId；
         // 首个执行步骤补一条独立 user 消息，之后不再重复，避免历史膨胀与前缀缓存失效。
         private bool _planStepsOverviewInjected;
+        private bool _planPreambleInjected;
 
         // ── Agent 多步编辑 Workspace ──
         private Editing.StagedEditWorkspace? _stagedWorkspace;
@@ -302,6 +303,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             // 新计划开始：允许在首个执行步骤注入一次全量步骤清单
             _planStepsOverviewInjected = false;
+            _planPreambleInjected = false;
 
             // ── 计划开始时由模型批量判定各步骤是否需要构建/测试验证 ──
             // 一次请求覆盖全部步骤，避免逐步骤调用的累积延迟。
@@ -594,6 +596,40 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     // 工具历史插入点随之右移，否则 assistant/tool 记录会插到清单之前
                     if (Context != null && Context.ToolHistoryInsertIndex > insertAt)
                         Context.ToolHistoryInsertIndex += 1;
+                }
+            }
+
+            // ── 首次执行步骤时注入一次 plan.md 的“详细步骤”章节之前内容 ──
+            // 该 user 消息放在“当前任务目标”前一个位置，使模型先看到计划书中的
+            // 用户需求、实现方案、范围与约束，再读取当前步骤目标。
+            if (!_planPreambleInjected)
+            {
+                _planPreambleInjected = true;
+                string? planFilePath = context.PlanFilePath ?? plan.PlanFilePath;
+                if (!string.IsNullOrWhiteSpace(planFilePath) && File.Exists(planFilePath))
+                {
+                    try
+                    {
+                        string planMd = File.ReadAllText(planFilePath);
+                        string preamble = ExtractPlanMdPreamble(planMd, plan);
+                        if (!string.IsNullOrWhiteSpace(preamble))
+                        {
+                            int insertAt = messages.FindLastIndex(m => m.Role == "user");
+                            if (insertAt < 0) insertAt = messages.Count;
+                            messages.Insert(insertAt, new ChatApiMessage
+                            {
+                                Role = "user",
+                                Content = LocalizationService.Instance["agent.step.planPreambleHeader"]
+                                    + "\n\n" + preamble,
+                            });
+                            if (Context != null && Context.ToolHistoryInsertIndex > insertAt)
+                                Context.ToolHistoryInsertIndex += 1;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn($"[EditAgent] 读取 plan.md 前置内容失败: {ex.Message}");
+                    }
                 }
             }
             var thinkingBuilder = new StringBuilder();
@@ -2019,6 +2055,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 判断当前步骤是否允许调用验证工具。
         /// 规则：步骤标题明确要求验证，或当前步骤是计划最后一步。
+        /// <para>
+        /// 这里的结论只是「关键词规则铺底」，最终许可还受模型批量判定修正；
+        /// 但最后一步例外——它在 <see cref="ResolveBuildPermission"/> 中被前置强制开放，
+        /// 模型判定不得否决它。
+        /// </para>
         /// </summary>
         /// <param name="step">当前步骤。</param>
         /// <param name="plan">所属计划。</param>
@@ -2036,16 +2077,38 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 return true;
             }
 
-            int lastIndex = plan.Steps.Count > 0
-                ? plan.Steps[plan.Steps.Count - 1].Index
-                : step.Index;
-            if (step.Index >= lastIndex)
+            if (IsLastPlanStep(step, plan))
             {
                 reason = LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"];
                 return true;
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 判断指定步骤是否为计划中的最后一步。
+        /// <para>
+        /// 按 <see cref="AgentStep.Index"/> 与计划末尾步骤比较，而不是用集合下标：
+        /// 步骤可能被跳过或重排，下标与 Index 并不等价。
+        /// </para>
+        /// <para>
+        /// 计划没有任何步骤时视为最后一步（保持原有 last-step 分支的语义），
+        /// 避免因为空集合而把唯一的执行机会也关掉。
+        /// </para>
+        /// </summary>
+        /// <param name="step">待判定的步骤。</param>
+        /// <param name="plan">所属计划。</param>
+        /// <returns>是最后一步（或计划无步骤）时返回 true。</returns>
+        private static bool IsLastPlanStep(AgentStep step, AgentTaskPlan plan)
+        {
+            if (step == null || plan == null)
+                return false;
+
+            if (plan.Steps.Count == 0)
+                return true;
+
+            return step.Index >= plan.Steps[plan.Steps.Count - 1].Index;
         }
 
         /// <summary>
@@ -2111,11 +2174,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     thinkingEnabled: false,
                     includeTools: false);
 
+                int lastStepIndex = plan.Steps.Count > 0
+                    ? plan.Steps[plan.Steps.Count - 1].Index
+                    : -1;
                 foreach (var (index, allowed) in ParseBuildPermissionJson(reply))
                 {
                     // 只接受计划内真实存在的步骤序号，模型臆造的编号直接丢弃
-                    if (result.ContainsKey(index))
-                        result[index] = allowed;
+                    if (!result.ContainsKey(index))
+                        continue;
+
+                    // 最后一步由 ResolveBuildPermission 强制开放，这里跳过覆盖：
+                    // 让缓存内容与最终行为保持一致，避免日志里的理由与实际许可口径分裂。
+                    if (index == lastStepIndex)
+                        continue;
+
+                    result[index] = allowed;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2202,7 +2275,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 取指定步骤的构建/测试许可。
         /// <para>
-        /// 优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
+        /// 最后一步恒开放：它不受模型判定影响，避免模型把收尾验证判成 false，
+        /// 导致整轮改动没有经过任何编译/测试校验。该判断必须在读取模型缓存之前完成。
+        /// </para>
+        /// <para>
+        /// 其余步骤优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
         /// 或计划未经 <see cref="ExecutePlanAsync"/> 而直接调用步骤执行）时回退到关键词规则。
         /// </para>
         /// </summary>
@@ -2215,6 +2292,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             reason = null;
             if (step == null || plan == null)
                 return false;
+
+            // ── 最后一步前置开放（默认开放）──
+            // 判据复用 IsLastPlanStep，与 IsBuildAllowedForStep 的 last-step 分支同源，
+            // 避免两处规则漂移。必须放在读缓存之前：缓存里的 false 来自模型判定，
+            // 不允许它否决最后一步。
+            if (IsLastPlanStep(step, plan))
+            {
+                reason = LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"];
+                return true;
+            }
 
             if (_buildPermissionByStepIndex != null
                 && _buildPermissionByStepIndex.TryGetValue(step.Index, out bool allowed))
@@ -2283,6 +2370,53 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
 
             return sb.ToString().TrimEnd();
+        }
+
+        /// <summary>
+        /// 提取 plan.md 中“详细步骤”章节之前的非步骤内容。
+        /// 优先按本地化章节标题定位；标题不一致时回退到首个步骤标题。
+        /// </summary>
+        /// <param name="planMd">完整 plan.md 文本。</param>
+        /// <param name="plan">当前任务计划。</param>
+        /// <returns>去除首尾空白后的前置内容；无法定位步骤章节时返回空字符串。</returns>
+        internal static string ExtractPlanMdPreamble(string planMd, AgentTaskPlan plan)
+        {
+            if (string.IsNullOrWhiteSpace(planMd))
+                return string.Empty;
+
+            int endIdx = -1;
+            string sectionHeading = LocalizationService.Instance["plan.md.section3Title"];
+            if (!string.IsNullOrWhiteSpace(sectionHeading))
+            {
+                endIdx = planMd.IndexOf(sectionHeading, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (endIdx < 0)
+            {
+                var headingMatch = System.Text.RegularExpressions.Regex.Match(
+                    planMd,
+                    @"^#{1,6}\s*(?:\d+[\.、\s]*)?(?:详细步骤|实施步骤|Detailed Steps|Implementation Steps)\s*$",
+                    System.Text.RegularExpressions.RegexOptions.Multiline |
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (headingMatch.Success)
+                    endIdx = headingMatch.Index;
+            }
+
+            if (endIdx < 0 && plan?.Steps is { Count: > 0 })
+                endIdx = FindPlanMdStepHeadingIndex(planMd, plan.Steps[0]);
+
+            if (endIdx <= 0)
+                return string.Empty;
+
+            string preamble = planMd.Substring(0, endIdx).Trim();
+            const int maxPreambleChars = 16000;
+            if (preamble.Length > maxPreambleChars)
+            {
+                preamble = preamble.Substring(0, maxPreambleChars).TrimEnd()
+                    + "\n\n... (计划前置内容已截断)";
+            }
+
+            return preamble;
         }
 
         private string BuildStepPrompt(AgentStep step, AgentTaskPlan plan,
@@ -2383,45 +2517,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// </summary>
         private static string ExtractPlanMdStepSection(string planMd, AgentStep step)
         {
-            // 构建匹配模式：支持 "步骤 N"、"Step N"、"#### N."、"#### Step N" 等多种格式
-            var patterns = new[]
-            {
-                $"#### 步骤 {step.Index}:", $"#### 步骤 {step.Index}：",
-                $"#### Step {step.Index}:", $"#### Step {step.Index}.",
-                $"#### {step.Index}.", $"#### {step.Index} ",
-                $"### 步骤 {step.Index}:", $"### 步骤 {step.Index}：",
-                $"### Step {step.Index}:", $"### Step {step.Index}.",
-                $"### {step.Index}.", $"### {step.Index} ",
-            };
-
-            int startIdx = -1;
-
-            // ── 1. 标题优先：运行时增删步骤会让 Index 重排，而 plan.md 里的编号仍是旧顺序，
-            //    按编号匹配会读到别人的章节；标题比编号稳定，命中就直接用。
-            if (!string.IsNullOrWhiteSpace(step.Title))
-            {
-                var titleHeading = System.Text.RegularExpressions.Regex.Match(
-                    planMd,
-                    @"^#{2,4}\s.*" + System.Text.RegularExpressions.Regex.Escape(step.Title.Trim()),
-                    System.Text.RegularExpressions.RegexOptions.Multiline);
-                if (titleHeading.Success)
-                    startIdx = titleHeading.Index;
-            }
-
-            // ── 2. 退回按编号匹配 ──
-            if (startIdx < 0)
-            {
-                foreach (var pattern in patterns)
-                {
-                    int idx = planMd.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
-                    if (idx >= 0)
-                    {
-                        startIdx = idx;
-                        break;
-                    }
-                }
-            }
-
+            int startIdx = FindPlanMdStepHeadingIndex(planMd, step);
             if (startIdx < 0)
                 return string.Empty;
 
@@ -2464,6 +2560,48 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
 
             return section;
+        }
+
+        /// <summary>
+        /// 定位 plan.md 中某个步骤标题的起始位置。
+        /// </summary>
+        /// <param name="planMd">完整 plan.md 文本。</param>
+        /// <param name="step">待定位步骤。</param>
+        /// <returns>标题起始索引；未找到时返回 -1。</returns>
+        private static int FindPlanMdStepHeadingIndex(string planMd, AgentStep step)
+        {
+            if (string.IsNullOrWhiteSpace(planMd) || step == null)
+                return -1;
+
+            // 标题优先：运行时增删步骤会让 Index 重排，而 plan.md 里的编号仍是旧顺序。
+            if (!string.IsNullOrWhiteSpace(step.Title))
+            {
+                var titleHeading = System.Text.RegularExpressions.Regex.Match(
+                    planMd,
+                    @"^#{2,4}\s.*" + System.Text.RegularExpressions.Regex.Escape(step.Title.Trim()),
+                    System.Text.RegularExpressions.RegexOptions.Multiline);
+                if (titleHeading.Success)
+                    return titleHeading.Index;
+            }
+
+            var patterns = new[]
+            {
+                $"#### 步骤 {step.Index}:", $"#### 步骤 {step.Index}：",
+                $"#### Step {step.Index}:", $"#### Step {step.Index}.",
+                $"#### {step.Index}.", $"#### {step.Index} ",
+                $"### 步骤 {step.Index}:", $"### 步骤 {step.Index}：",
+                $"### Step {step.Index}:", $"### Step {step.Index}.",
+                $"### {step.Index}.", $"### {step.Index} ",
+            };
+
+            foreach (string pattern in patterns)
+            {
+                int idx = planMd.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                    return idx;
+            }
+
+            return -1;
         }
 
         #endregion

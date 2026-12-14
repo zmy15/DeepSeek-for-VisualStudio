@@ -19,6 +19,117 @@ namespace DeepSeek_v4_for_VisualStudio.View
     /// </summary>
     public partial class DeepSeekChatControl
     {
+        #region 会话输入草稿（运行期内存缓存）
+
+        /// <summary>
+        /// 按会话 Id 缓存的输入区草稿（输入框文本 + 待发附件路径）。
+        /// <para>
+        /// 仅存在于控件生命周期内的内存中，不写入 sessions.json，也不在
+        /// <see cref="ChatSession"/> 上新增字段：需求只要求「切换会话再切回能保留」，
+        /// 不做跨重启恢复，避免为了 UI 草稿污染会话持久化格式。
+        /// </para>
+        /// <para>
+        /// 键为 <see cref="ChatSession.Id"/>，使用序数比较与会话查找口径保持一致。
+        /// </para>
+        /// </summary>
+        private readonly Dictionary<string, SessionInputDraft> _sessionInputDrafts
+            = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// 单个会话的输入区草稿快照。
+        /// </summary>
+        private sealed class SessionInputDraft
+        {
+            /// <summary>输入框文本。</summary>
+            public string Text { get; init; } = string.Empty;
+
+            /// <summary>待发送的附件路径快照，保留用户添加顺序。</summary>
+            public List<string> FilePaths { get; init; } = new();
+        }
+
+        /// <summary>
+        /// 把当前输入区的文本与附件保存为当前活跃会话的草稿。
+        /// <para>
+        /// 文本与附件同时为空时直接移除条目而不是存空快照，
+        /// 否则长期使用后字典里会堆积大量无意义的空草稿。
+        /// </para>
+        /// </summary>
+        private void SaveActiveSessionInputDraft()
+        {
+            string? sessionId = _activeSession?.Id;
+            if (string.IsNullOrEmpty(sessionId)) return;
+
+            string text = InputTextBox.Text ?? string.Empty;
+            var filePaths = _attachedFilePaths.ToList();
+
+            if (text.Length == 0 && filePaths.Count == 0)
+            {
+                _sessionInputDrafts.Remove(sessionId!);
+                return;
+            }
+
+            _sessionInputDrafts[sessionId!] = new SessionInputDraft
+            {
+                Text = text,
+                FilePaths = filePaths,
+            };
+        }
+
+        /// <summary>
+        /// 从内存缓存恢复指定会话的输入区草稿；该会话没有草稿时清空输入区。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id；为空时按「无草稿」处理。</param>
+        private void RestoreSessionInputDraft(string? sessionId)
+        {
+            SessionInputDraft? draft = null;
+            if (!string.IsNullOrEmpty(sessionId))
+                _sessionInputDrafts.TryGetValue(sessionId!, out draft);
+
+            // 赋值会触发 InputTextBox_TextChanged：占位提示显隐、@ / 补全检测都会随之刷新。
+            // 但若草稿末尾正好是 @ 或 /，补全弹框会被自动打开，切会话时属于误弹，这里主动关闭。
+            InputTextBox.Text = draft?.Text ?? string.Empty;
+            InputTextBox.CaretIndex = InputTextBox.Text.Length;
+            if (SkillSuggestionPopup.IsOpen)
+                SkillSuggestionPopup.IsOpen = false;
+            if (AgentSuggestionPopup.IsOpen)
+                AgentSuggestionPopup.IsOpen = false;
+
+            // _attachedFilePaths 是 readonly 集合，只能原地清空后再回填，不能替换引用。
+            _attachedFilePaths.Clear();
+            if (draft != null && draft.FilePaths.Count > 0)
+                _attachedFilePaths.AddRange(draft.FilePaths);
+
+            RefreshAttachedFilesUI();
+            UpdatePlaceholderVisibility();
+        }
+
+        /// <summary>
+        /// 清除当前会话的草稿缓存，并清空输入框与附件列表。
+        /// <para>
+        /// 发送成功后必须调用：否则切走再切回会把已经发送出去的内容重新填回输入框。
+        /// </para>
+        /// </summary>
+        private void ClearActiveSessionInputDraft()
+        {
+            DiscardSessionInputDraft(_activeSession?.Id);
+
+            InputTextBox.Text = string.Empty;
+            ClearAttachedFiles();
+            UpdatePlaceholderVisibility();
+        }
+
+        /// <summary>
+        /// 删除指定会话的草稿缓存。会话被删除时调用，避免字典随会话数量无限增长。
+        /// </summary>
+        /// <param name="sessionId">要清理的会话 Id；为空时忽略。</param>
+        private void DiscardSessionInputDraft(string? sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return;
+            _sessionInputDrafts.Remove(sessionId!);
+        }
+
+        #endregion
+
         #region Private Methods - Session Management
 
         /// <summary>
@@ -351,11 +462,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
             }
 
-            if (!changed) return;
+            // 即使没有残留标记，也必须落盘最终回复：SyncAgentResponseToTreeAndContextAsync
+            // 已把正文/树/历史写回内存，但不再单独提交保存，由这里统一完成一次收尾持久化。
+            if (ownerSession == null && _activeSession == null)
+                return;
 
             // 落盘回到标记真正所属的会话，后台任务不得写到当前显示会话上。
             SaveSession(ownerSession ?? _activeSession);
-            Logger.Info($"[任务标记] 已清除执行中标记: session={ownerSession?.Id ?? _activeSession?.Id}");
+            Logger.Info(
+                $"[任务标记] 已{(changed ? "清除执行中标记" : "完成收尾")}: " +
+                $"session={ownerSession?.Id ?? _activeSession?.Id}");
         }
 
         /// <summary>
@@ -816,13 +932,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 若直接解绑，切回时回填的文字会比真实输出少一截。
                 run.MergePendingDeltas();
 
-                // 控件级缓冲只代表「当前页面正在流的内容」，不属于任何会话。
-                // 切走后必须清空，否则切到其它会话时会被误当成仍在流的内容重复追加。
-                _streamingContent.Clear();
-                _agentTimelineContent.Clear();
-                _streamingReasoning.Clear();
-                _pendingContentDelta.Clear();
-                _pendingReasoningDelta.Clear();
+                // ── 控件级缓冲可能持有「切回后继续流式产生」的内容 ──
+                // 切回时锚点被重建，chunk 走前台分支只写控件缓冲、不写运行态；
+                // 直接清空会让这段正文永久丢失（再切回时只能回填到上一次切走时的长度）。
+                // 因此先转存进 run，再由转存逻辑统一清空控件缓冲。
+                PreserveStreamingBuffersToRun(run);
                 _reasoningFlushedLength = 0;
 
                 // 仅当锚点确实指向该 run 的消息时才清除，
@@ -901,17 +1015,55 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 run.MergePendingDeltas();
 
                 var msg = run.AssistantMessage;
-                // 缓冲为空时不覆盖消息：收尾后消息可能已持有更长/最终的正文。
-                if (run.StreamingContent.Length > 0)
-                    msg.Content = run.StreamingContent.ToString();
-                if (run.TimelineContent.Length > 0)
-                    msg.TimelineContent = run.TimelineContent.ToString();
-                if (run.StreamingReasoning.Length > 0)
-                    msg.ReasoningContent = run.StreamingReasoning.ToString();
+                // ── 覆盖策略：按长度取更完整者 ──
+                // run 缓冲可能落后于消息（收尾后消息已写入最终正文，或缓冲在某次路径下被截断），
+                // 无条件覆盖会把正文改短，切回后看到的内容反而回退。
+                string bufferContent = run.StreamingContent.ToString();
+                if (bufferContent.Length > (msg.Content ?? string.Empty).Length)
+                    msg.Content = bufferContent;
+
+                string bufferTimeline = run.TimelineContent.ToString();
+                if (bufferTimeline.Length > (msg.TimelineContent ?? string.Empty).Length)
+                    msg.TimelineContent = bufferTimeline;
+
+                string bufferReasoning = run.StreamingReasoning.ToString();
+                if (bufferReasoning.Length > (msg.ReasoningContent ?? string.Empty).Length)
+                    msg.ReasoningContent = bufferReasoning;
+
+                // ── 过程标记必须与时间线一起回填 ──
+                // 控件级「本轮是否产生过程」在切走后会被别的任务重置，只有时间线本身是该 run
+                // 独占的证据：非空即说明这一轮跑过思考或工具调用。
+                // 漏掉这一步会让静态重建与收尾都退化为「时间线 + 正文整体走 Markdown」，
+                // ⟦think⟧ 标记与工具调用行会原样裸露在气泡里。
+                if (!string.IsNullOrEmpty(msg.TimelineContent))
+                {
+                    msg.IsProcessMessage = true;
+                    if (!string.IsNullOrEmpty(run.TurnId))
+                        msg.TurnId = run.TurnId;
+                }
 
                 // 仍在执行的保持流式样式，否则切回后气泡状态与停止按钮会互相矛盾。
                 msg.IsStreaming = run.IsActive;
                 msg.IsRendered = true;
+            }
+        }
+
+        /// <summary>
+        /// 清除当前消息列表中残留的流式标记。
+        /// <para>
+        /// 仅在该会话没有活跃运行态时调用：任务可能已在后台结束并移出注册表，
+        /// 但会话快照仍带着 <c>IsStreaming = true</c>，整页重建后会渲染出常驻的闪烁光标。
+        /// </para>
+        /// </summary>
+        private void ClearStaleStreamingFlags()
+        {
+            lock (_lock)
+            {
+                for (int i = 0; i < _messages.Count; i++)
+                {
+                    if (_messages[i].IsStreaming)
+                        _messages[i].IsStreaming = false;
+                }
             }
         }
 
@@ -934,8 +1086,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ApplyRunBuffersToMessage(run);
 
             RebuildMessagesHtml();
+            // 页面壳未变，只要求重绘消息容器：**不置 _pageReady**。
+            // 保留 pageReady 才能让 UpdateBrowser 走 DOM 重置分支（清空容器 + 复用增量管道），
+            // 避免整页 NavigateToString 丢弃并重解析 CSS/JS；面板由下面的调用立即重放，
+            // 它只在 pageReady 为 false 时才轮询等待，此处会直接命中重放。
             _browserInitialized = false;
-            _pageReady = false;  // 页面将重灌，面板重建必须等新的 pageReady 事件
             UpdateBrowser();
             _ = RebuildPanelsWhenPageReadyAsync();
 
@@ -956,6 +1111,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 if (session == null || session == _activeSession) return;
 
+                // ── 先让出一帧 ──
+                // 从保存旧会话到重建消息 HTML 是一段连续占用 UI 线程的同步代码，期间界面完全不重绘。
+                // 这里让出一次，确保点击产生的视觉反馈（历史浮层已先行关闭）能先画出来，
+                // 而不是整段跑完才一次性刷新，主观上表现为「点了没反应，然后突然换成另一个会话」。
+                // 本地化资源中没有「正在切换会话」这类键，按约定不新增键，故此处不写状态栏文案。
+                await Task.Yield();
+
                 // ── 切换会话不等于放弃任务：只解除页面绑定，任务继续在后台执行 ──
                 // 历史上此处直接 CancelStreaming()，导致「切走即被杀」，用户切回只能看到旧历史。
                 // 取消必须由用户显式点停止按钮触发，否则后台任务会被误杀。
@@ -965,6 +1127,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _pendingAppendMessages.Clear();
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
+
+                // ── 保存当前输入区草稿（文本 + 附件）──
+                // 必须在 _activeSession 仍指向旧会话时调用；放到 _activeSession = session 之后
+                // 会把旧会话的草稿错存到新会话名下。
+                SaveActiveSessionInputDraft();
 
                 // 保存当前会话
                 SaveCurrentSession();
@@ -1006,24 +1173,53 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var sessionSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
 
                 // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                // 反序列化与树重建都是纯内存计算，长会话下是切换的主要 CPU 开销之一：
+                // 整棵树 + 全量 JSON 的解析放到线程池，UI 线程只做字段赋值与 _messages 同步
+                // （SyncMessagesFromTree 依赖 _lock 并对 _messages 操作，必须留在 UI 线程）。
                 if (!string.IsNullOrWhiteSpace(sessionSnapshot?.TreeDataJson))
                 {
-                    try
+                    string treeDataJson = sessionSnapshot!.TreeDataJson;
+                    ConversationTree? restoredTree = null;
+                    int restoredNodeCount = 0;
+                    string? restoreError = null;
+
+                    await Task.Run(() =>
                     {
-                        var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            sessionSnapshot!.TreeDataJson,
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
-                        if (treeData != null)
+                        try
                         {
-                            _tree = ConversationTree.Deserialize(treeData);
-                            SyncMessagesFromTree();
-                            Logger.Info($"[Tree] 从 TreeData 恢复 (节点数: {treeData.Nodes.Count})");
+                            var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
+                                treeDataJson,
+                                new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                            if (treeData != null)
+                            {
+                                restoredTree = ConversationTree.Deserialize(treeData);
+                                restoredNodeCount = treeData.Nodes.Count;
+                            }
                         }
-                    }
-                    catch (Exception ex)
+                        catch (Exception ex)
+                        {
+                            restoreError = ex.Message;
+                        }
+                    });
+
+                    if (restoreError != null)
                     {
-                        Logger.Warn($"[Tree] TreeData 反序列化失败: {ex.Message}");
+                        Logger.Warn($"[Tree] TreeData 反序列化失败: {restoreError}");
                         _tree = null;
+                    }
+                    else if (restoredTree != null)
+                    {
+                        try
+                        {
+                            _tree = restoredTree;
+                            SyncMessagesFromTree();
+                            Logger.Info($"[Tree] 从 TreeData 恢复 (节点数: {restoredNodeCount})");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"[Tree] TreeData 反序列化失败: {ex.Message}");
+                            _tree = null;
+                        }
                     }
                 }
                 else
@@ -1061,10 +1257,44 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ① 重绑定可能把切走期间的消息补回列表，先补才不会误加欢迎语；
                 // ② 随后的整页重建会直接渲染出最新内容（含切走期间的全文）。
                 var resumedRun = GetRunBySessionId(_activeSession?.Id);
+                // 是否需要把本次渲染延后给 SyncRunToUiAsync 统一做：
+                // 用局部变量固定判断，避免中途 NeedsUiSync 被后台回调改动后
+                // 出现「跳过渲染又没补渲染」的空页面。
+                bool deferRenderToRunSync = resumedRun != null && resumedRun.NeedsUiSync;
                 if (resumedRun != null)
                 {
                     RebindRunToActiveTree(resumedRun);
                     ApplyRunBuffersToMessage(resumedRun);
+
+                    // ── 重建页面流式锚点 ──
+                    // 切走时 ClearAgentStreamingTarget 把 _streamingRun / _agentStreamingMessage /
+                    // _agentStreamingMsgIndex 一并清空；切回后不恢复，IsStreamingTargetForeground
+                    // 会因 _streamingRun 为 null 误判为「前台展示」，后续 chunk 只进控件级缓冲、
+                    // 不写运行态缓冲，再切走时这些内容会被清掉且无法回填。
+                    int resumedIndex = -1;
+                    lock (_lock)
+                    {
+                        for (int i = 0; i < _messages.Count; i++)
+                        {
+                            if (ReferenceEquals(_messages[i], resumedRun.AssistantMessage))
+                            {
+                                resumedIndex = i;
+                                break;
+                            }
+                        }
+                    }
+
+                    // 未命中说明消息实例不在当前列表（理论不该发生）：保持锚点为 -1，
+                    // 不凭空绑定一个错误下标，避免把内容写进别的消息。
+                    if (resumedIndex >= 0)
+                        SetAgentStreamingTarget(resumedIndex);
+                }
+                else
+                {
+                    // ── 该会话没有活跃任务：清掉快照里遗留的流式态 ──
+                    // 后台任务可能已结束并移出注册表，而快照仍记着 IsStreaming=true，
+                    // 整页重建后就会渲染出常驻的闪烁光标。
+                    ClearStaleStreamingFlags();
                 }
 
                 // ── 若无对话消息（新会话/空会话），补上欢迎语 ──
@@ -1089,21 +1319,45 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 更新下拉框选中项
                 PopulateSessionComboBox();
 
+                // ── 按新会话重算按钮状态 ──
+                // 切换前那次 UpdateButtonsState（DetachRunFromUi 之后）的判据仍是旧会话 Id，
+                // 切到一个正在后台运行的会话时会把停止按钮判成 Collapsed；
+                // 此处 _activeSession 已指向目标会话，必须重算一次，
+                // 停止按钮与「清空」禁用态才会反映真实运行状态。
+                UpdateButtonsState();
+
+                // ── 恢复目标会话的输入区草稿 ──
+                // 放在此处而非 _activeSession 赋值处：PopulateSessionComboBox 已完成程序化选中，
+                // 不会因 SelectionChanged 再次触发切换，此时恢复不会被后续流程覆盖。
+                RestoreSessionInputDraft(_activeSession?.Id);
+
                 // 完整刷新浏览器
-                RebuildMessagesHtml();
-                _browserInitialized = false;
-                _pageReady = false;  // 重置页面就绪标志，等待新页面加载完成
-                UpdateBrowser();
+                // 页面壳未变，只要求重绘消息容器：**不置 _pageReady**。
+                // 保留 pageReady 才能让 UpdateBrowser 走 DOM 重置分支（清空容器 + 复用增量管道），
+                // 避免整页 NavigateToString 丢弃并重解析 CSS/JS；
+                // 任务面板的重建不依赖新页面的 pageReady 事件。
+                if (!deferRenderToRunSync)
+                {
+                    RebuildMessagesHtml();
+                    _browserInitialized = false;
+                    UpdateBrowser();
+
+                    // 页面刷新后重建持久化任务面板
+                    _ = RebuildPanelsWhenPageReadyAsync();
+                }
+                else
+                {
+                    // 该会话有后台期间未推送的内容：本次渲染会被下方的 SyncRunToUiAsync
+                    // 完整覆盖一遍，跳过可省掉一次全量重绘（消息 HTML 与面板重放都只做一次）。
+                    _browserInitialized = false;
+                }
 
                 // ── 刷新余额/消耗显示，确保 Token 计数反映当前会话 ──
                 RefreshConsumptionDisplay();
 
-                // 页面刷新后重建持久化任务面板
-                _ = RebuildPanelsWhenPageReadyAsync();
-
                 // 切回时若后台期间产生过未推送内容，补一次全量同步
-                // （页面刚重建，逐条追加不可靠，必须走整页重建 + 面板重建）。
-                if (resumedRun != null && resumedRun.NeedsUiSync)
+                // （位于 DOM 重置之后，逐条追加不可靠，必须整体重建 + 面板重放）。
+                if (deferRenderToRunSync && resumedRun != null)
                     await SyncRunToUiAsync(resumedRun);
 
                 // ── 持久化 ActiveSessionId：异常退出后重启仍恢复到刚切换的会话 ──
@@ -1327,9 +1581,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == vm.Id);
                 if (target != null && target != _activeSession)
                 {
+                    // 先关浮层再切换：SwitchToSession 的前半段是连续占用 UI 线程的同步代码，
+                    // 关闭动作若排在它后面，点击瞬间连列表消失这个最轻的反馈都看不到，用户会以为卡死。
+                    HistoryPopup.IsOpen = false;
                     SwitchToSession(target);
+                    return;
                 }
             }
+            // 未命中可切换会话（例如点在当前会话上）时同样要关闭浮层
             HistoryPopup.IsOpen = false;
         }
 
@@ -1382,6 +1641,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _pendingAppendMessages.Clear();
                 RefreshAppendQueuePanel();
                 UpdateButtonsState();
+
+                // 新会话会让输入框清空，故先把旧会话的草稿（文本 + 附件）存进内存缓存
+                SaveActiveSessionInputDraft();
 
                 // 把树/历史/累计统计写回旧会话，但先不落盘：
                 // 下面登记新会话后会统一提交一次，避免整个容器被完整序列化并写盘两遍。
@@ -1438,8 +1700,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _webSearchService?.ResetOfficialToolStats();
             OcrService.ResetOfficialOcrStats();
 
-            // 清空附件列表
-            ClearAttachedFiles();
+            // 新会话没有草稿：输入框与附件一起清空（该方法内部会刷新附件 UI）
+            ClearActiveSessionInputDraft();
 
             // 刷新浏览器
             RebuildMessagesHtml();
@@ -1549,6 +1811,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string deletedSessionId = _activeSession.Id;
                 _sessionsContainer.Sessions.Remove(_activeSession);
                 TryDeleteSessionMemory(deletedSessionId);
+                // 会话已删除，对应内存草稿一并丢弃，避免字典里留下访问不到的孤儿条目
+                DiscardSessionInputDraft(deletedSessionId);
 
                 // 切换到「最近活跃」的会话，而非列表中的第一个。
                 // _sessionsContainer.Sessions 是按创建顺序追加的（最旧在前），
@@ -1640,6 +1904,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // 更新下拉框并持久化
                 PopulateSessionComboBox();
+
+                // ── 按接替会话重算按钮状态 ──
+                // 删除前那次 UpdateButtonsState 的判据还是被删掉的会话；接替会话若正在后台运行，
+                // 停止按钮会被判成 Collapsed。此处 _activeSession 已切换到接替会话，必须重算一次。
+                UpdateButtonsState();
+
+                // 接替会话可能存有未发送的草稿，切换后一并恢复
+                RestoreSessionInputDraft(_activeSession?.Id);
                 ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
 
                 // 刷新浏览器

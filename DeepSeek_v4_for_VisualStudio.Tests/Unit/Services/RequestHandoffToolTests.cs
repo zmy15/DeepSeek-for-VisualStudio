@@ -260,6 +260,24 @@ public class RequestHandoffToolTests
 
     #region Schema
 
+    /// <summary>
+    /// exploredFindings 是可选参数：schema 必须暴露它，但不能放进 required。
+    /// </summary>
+    [Fact]
+    public void GetDefinition_ExploredFindingsIsOptional()
+    {
+        var tool = new RequestHandoffTool(_ => Task.CompletedTask);
+
+        var schema = JsonSerializer.SerializeToElement(tool.GetDefinition().Function.Parameters);
+
+        schema.GetProperty("properties").TryGetProperty("exploredFindings", out _)
+            .Should().BeTrue();
+        schema.GetProperty("required")
+            .EnumerateArray()
+            .Select(item => item.GetString())
+            .Should().Equal("targetAgent", "reason", "taskDescription");
+    }
+
     /// <summary>工具定义 schema 中包含 editSteps 数组参数（不限步数、items.required=[title]）。</summary>
     [Fact]
     public void GetDefinition_IncludesEditStepsSchema()

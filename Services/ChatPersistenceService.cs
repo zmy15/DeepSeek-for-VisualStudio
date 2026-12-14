@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -32,7 +33,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            // 会话文件是本地存储，不是 HTML 输出。保留中文原文，避免每个中文字符
+            // 被展开成 6 个字符的 \uXXXX，显著放大文件并拖慢加载。
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
+
+        /// <summary>JSON 文件统一使用 UTF-8 无 BOM，确保标准 JSON 工具可直接解析。</summary>
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
         #region 后台写盘通道
 
@@ -44,6 +51,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 同一文件只保留最新一份，用覆盖代替排队从而实现连续提交的合并。
         /// </summary>
         private static readonly Dictionary<string, string> _pendingWrites = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>后台写盘合并窗口：等短时间内的连续保存请求稳定后再一次落盘。</summary>
+        private static readonly TimeSpan BackgroundWriteDebounce = TimeSpan.FromMilliseconds(700);
+
+        /// <summary>每当待写内容变化时递增，用于重置后台写盘合并窗口。</summary>
+        private static int _writeGeneration;
 
         /// <summary>后台写盘循环是否在运行，防止并发拉起多个循环。</summary>
         private static bool _writeLoopRunning;
@@ -185,6 +198,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 // 覆盖旧值即为合并：同一文件只有最后一个状态有意义
                 _pendingWrites[filePath] = json;
+                _writeGeneration++;
                 needStartLoop = !_writeLoopRunning;
                 if (needStartLoop)
                     _writeLoopRunning = true;
@@ -211,6 +225,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 KeyValuePair<string, string> next;
                 lock (_pendingWriteLock)
                 {
+                    _writeGeneration++;
                     if (_pendingWrites.Count == 0)
                         return;
 
@@ -230,25 +245,40 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // 先让出一次，确保调用方的 UI 线程能立刻返回，
             // 不被本循环的启动与首次写盘抢占。
             await Task.Yield();
+            int observedGeneration;
+            lock (_pendingWriteLock)
+            {
+                observedGeneration = _writeGeneration;
+            }
 
             while (true)
             {
-                KeyValuePair<string, string> next;
+                await Task.Delay(BackgroundWriteDebounce).ConfigureAwait(false);
+
+                List<KeyValuePair<string, string>> batch;
                 lock (_pendingWriteLock)
                 {
+                    // 合并窗口内又有新提交：从最后一次提交重新计时。
+                    if (_writeGeneration != observedGeneration)
+                    {
+                        observedGeneration = _writeGeneration;
+                        continue;
+                    }
+
                     if (_pendingWrites.Count == 0)
                     {
                         _writeLoopRunning = false;
                         return;
                     }
 
-                    next = _pendingWrites.First();
-                    _pendingWrites.Remove(next.Key);
+                    batch = _pendingWrites.ToList();
+                    _pendingWrites.Clear();
                 }
 
                 // WriteJsonAtomically 自行兜住异常，这里无需再包 try：
                 // 后台循环里逃逸的异常会终结进程。
-                WriteJsonAtomically(next.Key, next.Value);
+                foreach (var pending in batch)
+                    WriteJsonAtomically(pending.Key, pending.Value);
             }
         }
 
@@ -299,7 +329,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             try
             {
                 string tempPath = filePath + ".tmp";
-                File.WriteAllText(tempPath, json, Encoding.UTF8);
+                File.WriteAllText(tempPath, json, Utf8NoBom);
 
                 if (File.Exists(filePath))
                 {
