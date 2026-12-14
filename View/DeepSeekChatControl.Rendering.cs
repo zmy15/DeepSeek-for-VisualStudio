@@ -1547,7 +1547,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         if (containerState != null && containerState.Contains("ok", StringComparison.Ordinal))
                         {
                             string resetLiteral = System.Text.Json.JsonSerializer.Serialize(allMessages);
-                            await resetCore.ExecuteScriptAsync($"window.__appendMessageHtml({resetLiteral});");
+                            // 第二个参数 skipScroll=true：切换会话只需要最终停在最新一条，不需要可视的平滑滚动。
+                            // 追加完立即用 behavior:'auto' 瞬间定位到底部；这样即使 auto-scroll 的
+                            // MutationObserver 120ms 后再补一次滚动，位移也为零，不会出现可见动画。
+                            await resetCore.ExecuteScriptAsync(
+                                $"window.__appendMessageHtml({resetLiteral}, true);"
+                                + "window.scrollTo({top:document.body.scrollHeight,behavior:'auto'});");
 
                             _browserInitialized = true;
                             _pendingInitialHtml = null;
