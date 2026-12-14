@@ -272,6 +272,74 @@ public class EditAgentTests
         reason.Should().Be(LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"]);
     }
 
+    /// <summary>
+    /// 回归：模型把最后一步判定为「无需验证」时，最后一步仍必须开放。
+    /// 判据在取用出口（ResolveBuildPermission）前置生效，模型缓存不得否决。
+    /// </summary>
+    [Fact]
+    public void ResolveBuildPermission_LastStepModelRejected_StillAllowed()
+    {
+        var agent = new EditAgent(_apiService);
+        var plan = BuildPlan(
+            (1, "修改 Settings 页", "调整属性定义"),
+            (2, "收尾清理", "整理注释"));
+
+        // 模拟模型批量判定：两步都被判成「不需要验证」
+        SetBuildPermissionCache(agent, new Dictionary<int, bool> { [1] = false, [2] = false });
+
+        var (allowed, reason) = InvokeResolveBuildPermission(agent, plan.Steps[1], plan);
+
+        allowed.Should().BeTrue("最后一步默认开放，模型判定不得否决");
+        reason.Should().Be(LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"]);
+    }
+
+    /// <summary>
+    /// 回归：同一份「全部拒绝」的缓存下，中间步骤仍按模型结论拒绝，
+    /// 证明前置放开只作用于最后一步，没有把其它步骤一起放行。
+    /// </summary>
+    [Fact]
+    public void ResolveBuildPermission_MiddleStepModelRejected_Blocked()
+    {
+        var agent = new EditAgent(_apiService);
+        var plan = BuildPlan(
+            (1, "修改 Settings 页", "调整属性定义"),
+            (2, "收尾清理", "整理注释"));
+
+        SetBuildPermissionCache(agent, new Dictionary<int, bool> { [1] = false, [2] = false });
+
+        var (allowed, reason) = InvokeResolveBuildPermission(agent, plan.Steps[0], plan);
+
+        allowed.Should().BeFalse();
+        reason.Should().BeNull();
+    }
+
+    /// <summary>通过反射写入模型批量判定结果（ResolveBuildPermission 读取的许可缓存）。</summary>
+    private static void SetBuildPermissionCache(EditAgent agent, Dictionary<int, bool> permissions)
+    {
+        var field = typeof(EditAgent).GetField(
+            "_buildPermissionByStepIndex",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        field.Should().NotBeNull();
+        field!.SetValue(agent, permissions);
+    }
+
+    /// <summary>
+    /// 通过反射调用 ResolveBuildPermission。
+    /// out 参数由反射写回实参数组，因此从 <c>args[2]</c> 取允许原因。
+    /// </summary>
+    private static (bool Allowed, string? Reason) InvokeResolveBuildPermission(
+        EditAgent agent, AgentStep step, AgentTaskPlan plan)
+    {
+        var method = typeof(EditAgent).GetMethod(
+            "ResolveBuildPermission",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        method.Should().NotBeNull();
+
+        object?[] args = { step, plan, null };
+        bool allowed = (bool)method!.Invoke(agent, args)!;
+        return (allowed, args[2] as string);
+    }
+
     [Theory]
     [InlineData("latest changes applied", false)]
     [InlineData("the builder pattern", false)]

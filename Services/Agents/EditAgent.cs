@@ -2019,6 +2019,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 判断当前步骤是否允许调用验证工具。
         /// 规则：步骤标题明确要求验证，或当前步骤是计划最后一步。
+        /// <para>
+        /// 这里的结论只是「关键词规则铺底」，最终许可还受模型批量判定修正；
+        /// 但最后一步例外——它在 <see cref="ResolveBuildPermission"/> 中被前置强制开放，
+        /// 模型判定不得否决它。
+        /// </para>
         /// </summary>
         /// <param name="step">当前步骤。</param>
         /// <param name="plan">所属计划。</param>
@@ -2036,16 +2041,38 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 return true;
             }
 
-            int lastIndex = plan.Steps.Count > 0
-                ? plan.Steps[plan.Steps.Count - 1].Index
-                : step.Index;
-            if (step.Index >= lastIndex)
+            if (IsLastPlanStep(step, plan))
             {
                 reason = LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"];
                 return true;
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 判断指定步骤是否为计划中的最后一步。
+        /// <para>
+        /// 按 <see cref="AgentStep.Index"/> 与计划末尾步骤比较，而不是用集合下标：
+        /// 步骤可能被跳过或重排，下标与 Index 并不等价。
+        /// </para>
+        /// <para>
+        /// 计划没有任何步骤时视为最后一步（保持原有 last-step 分支的语义），
+        /// 避免因为空集合而把唯一的执行机会也关掉。
+        /// </para>
+        /// </summary>
+        /// <param name="step">待判定的步骤。</param>
+        /// <param name="plan">所属计划。</param>
+        /// <returns>是最后一步（或计划无步骤）时返回 true。</returns>
+        private static bool IsLastPlanStep(AgentStep step, AgentTaskPlan plan)
+        {
+            if (step == null || plan == null)
+                return false;
+
+            if (plan.Steps.Count == 0)
+                return true;
+
+            return step.Index >= plan.Steps[plan.Steps.Count - 1].Index;
         }
 
         /// <summary>
@@ -2111,11 +2138,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     thinkingEnabled: false,
                     includeTools: false);
 
+                int lastStepIndex = plan.Steps.Count > 0
+                    ? plan.Steps[plan.Steps.Count - 1].Index
+                    : -1;
                 foreach (var (index, allowed) in ParseBuildPermissionJson(reply))
                 {
                     // 只接受计划内真实存在的步骤序号，模型臆造的编号直接丢弃
-                    if (result.ContainsKey(index))
-                        result[index] = allowed;
+                    if (!result.ContainsKey(index))
+                        continue;
+
+                    // 最后一步由 ResolveBuildPermission 强制开放，这里跳过覆盖：
+                    // 让缓存内容与最终行为保持一致，避免日志里的理由与实际许可口径分裂。
+                    if (index == lastStepIndex)
+                        continue;
+
+                    result[index] = allowed;
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2202,7 +2239,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 取指定步骤的构建/测试许可。
         /// <para>
-        /// 优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
+        /// 最后一步恒开放：它不受模型判定影响，避免模型把收尾验证判成 false，
+        /// 导致整轮改动没有经过任何编译/测试校验。该判断必须在读取模型缓存之前完成。
+        /// </para>
+        /// <para>
+        /// 其余步骤优先使用计划开始时由模型批量判定的结果；缓存缺失（模型判定失败，
         /// 或计划未经 <see cref="ExecutePlanAsync"/> 而直接调用步骤执行）时回退到关键词规则。
         /// </para>
         /// </summary>
@@ -2215,6 +2256,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             reason = null;
             if (step == null || plan == null)
                 return false;
+
+            // ── 最后一步前置开放（默认开放）──
+            // 判据复用 IsLastPlanStep，与 IsBuildAllowedForStep 的 last-step 分支同源，
+            // 避免两处规则漂移。必须放在读缓存之前：缓存里的 false 来自模型判定，
+            // 不允许它否决最后一步。
+            if (IsLastPlanStep(step, plan))
+            {
+                reason = LocalizationService.Instance["agent.step.buildAllowedReasonLastStep"];
+                return true;
+            }
 
             if (_buildPermissionByStepIndex != null
                 && _buildPermissionByStepIndex.TryGetValue(step.Index, out bool allowed))
