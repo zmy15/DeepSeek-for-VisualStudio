@@ -801,6 +801,41 @@ public class EditAgentTests
         prompt.Should().Contain("不要仅因为当前是最后一步");
     }
 
+    [Fact]
+    public void ExtractPlanMdPreamble_StopsBeforeLocalizedDetailedStepsSection()
+    {
+        var plan = BuildPlan((1, "修改设置页", "调整属性"));
+        string detailedStepsTitle = LocalizationService.Instance["plan.md.section3Title"];
+        string planMd =
+            "# 实现计划\n\n"
+            + "## 用户原始需求\n补充设置页。\n\n"
+            + "## 实现方案\n复用现有页面结构。\n\n"
+            + detailedStepsTitle + "\n\n"
+            + "#### 步骤 1：修改设置页\n这里是步骤正文。";
+
+        string preamble = EditAgent.ExtractPlanMdPreamble(planMd, plan);
+
+        preamble.Should().Contain("## 用户原始需求");
+        preamble.Should().Contain("## 实现方案");
+        preamble.Should().NotContain("这里是步骤正文");
+        preamble.Should().NotContain(detailedStepsTitle);
+    }
+
+    [Fact]
+    public void ExtractPlanMdPreamble_FallsBackToFirstStepHeading()
+    {
+        var plan = BuildPlan((1, "修改设置页", "调整属性"));
+        string planMd =
+            "# 实现计划\n\n## 背景\n只改设置页。\n\n"
+            + "#### 步骤 1：修改设置页\n步骤正文。";
+
+        string preamble = EditAgent.ExtractPlanMdPreamble(planMd, plan);
+
+        preamble.Should().Contain("## 背景");
+        preamble.Should().NotContain("#### 步骤 1");
+        preamble.Should().NotContain("步骤正文");
+    }
+
     private static string InvokeBuildStepPrompt(EditAgent agent, AgentStep step, AgentTaskPlan plan)
     {
         var method = typeof(EditAgent).GetMethod(
