@@ -1556,11 +1556,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                             return;
                         }
 
+                        // 回退整页导航会丢弃旧文档：新页面就绪前不能视为已就绪
+                        _pageReady = false;
                         Logger.Warn($"[Render] 消息容器不存在，回退整页导航: {containerState}");
                     }
                     catch (Exception ex)
                     {
                         // 容器可能已被清空：必须回退整页导航重新灌入内容，否则聊天区会永久空白
+                        // 回退会丢弃旧文档：新页面就绪前不能视为已就绪
+                        _pageReady = false;
                         Logger.Warn($"[Render] DOM 重置失败，回退整页导航: {ex.Message}");
                     }
                 }

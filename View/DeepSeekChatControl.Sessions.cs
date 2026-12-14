@@ -970,8 +970,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ApplyRunBuffersToMessage(run);
 
             RebuildMessagesHtml();
+            // 页面壳未变，只要求重绘消息容器：**不置 _pageReady**。
+            // 保留 pageReady 才能让 UpdateBrowser 走 DOM 重置分支（清空容器 + 复用增量管道），
+            // 避免整页 NavigateToString 丢弃并重解析 CSS/JS；面板由下面的调用立即重放，
+            // 它只在 pageReady 为 false 时才轮询等待，此处会直接命中重放。
             _browserInitialized = false;
-            _pageReady = false;  // 页面将重灌，面板重建必须等新的 pageReady 事件
             UpdateBrowser();
             _ = RebuildPanelsWhenPageReadyAsync();
 
@@ -991,6 +994,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
             try
             {
                 if (session == null || session == _activeSession) return;
+
+                // ── 先让出一帧 ──
+                // 从保存旧会话到重建消息 HTML 是一段连续占用 UI 线程的同步代码，期间界面完全不重绘。
+                // 这里让出一次，确保点击产生的视觉反馈（历史浮层已先行关闭）能先画出来，
+                // 而不是整段跑完才一次性刷新，主观上表现为「点了没反应，然后突然换成另一个会话」。
+                // 本地化资源中没有「正在切换会话」这类键，按约定不新增键，故此处不写状态栏文案。
+                await Task.Yield();
 
                 // ── 切换会话不等于放弃任务：只解除页面绑定，任务继续在后台执行 ──
                 // 历史上此处直接 CancelStreaming()，导致「切走即被杀」，用户切回只能看到旧历史。
@@ -1042,24 +1052,53 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var sessionSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
 
                 // ── 从快照中的树数据恢复树状结构（UI 展示用）──
+                // 反序列化与树重建都是纯内存计算，长会话下是切换的主要 CPU 开销之一：
+                // 整棵树 + 全量 JSON 的解析放到线程池，UI 线程只做字段赋值与 _messages 同步
+                // （SyncMessagesFromTree 依赖 _lock 并对 _messages 操作，必须留在 UI 线程）。
                 if (!string.IsNullOrWhiteSpace(sessionSnapshot?.TreeDataJson))
                 {
-                    try
+                    string treeDataJson = sessionSnapshot!.TreeDataJson;
+                    ConversationTree? restoredTree = null;
+                    int restoredNodeCount = 0;
+                    string? restoreError = null;
+
+                    await Task.Run(() =>
                     {
-                        var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            sessionSnapshot!.TreeDataJson,
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
-                        if (treeData != null)
+                        try
                         {
-                            _tree = ConversationTree.Deserialize(treeData);
-                            SyncMessagesFromTree();
-                            Logger.Info($"[Tree] 从 TreeData 恢复 (节点数: {treeData.Nodes.Count})");
+                            var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
+                                treeDataJson,
+                                new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                            if (treeData != null)
+                            {
+                                restoredTree = ConversationTree.Deserialize(treeData);
+                                restoredNodeCount = treeData.Nodes.Count;
+                            }
                         }
-                    }
-                    catch (Exception ex)
+                        catch (Exception ex)
+                        {
+                            restoreError = ex.Message;
+                        }
+                    });
+
+                    if (restoreError != null)
                     {
-                        Logger.Warn($"[Tree] TreeData 反序列化失败: {ex.Message}");
+                        Logger.Warn($"[Tree] TreeData 反序列化失败: {restoreError}");
                         _tree = null;
+                    }
+                    else if (restoredTree != null)
+                    {
+                        try
+                        {
+                            _tree = restoredTree;
+                            SyncMessagesFromTree();
+                            Logger.Info($"[Tree] 从 TreeData 恢复 (节点数: {restoredNodeCount})");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"[Tree] TreeData 反序列化失败: {ex.Message}");
+                            _tree = null;
+                        }
                     }
                 }
                 else
@@ -1097,6 +1136,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ① 重绑定可能把切走期间的消息补回列表，先补才不会误加欢迎语；
                 // ② 随后的整页重建会直接渲染出最新内容（含切走期间的全文）。
                 var resumedRun = GetRunBySessionId(_activeSession?.Id);
+                // 是否需要把本次渲染延后给 SyncRunToUiAsync 统一做：
+                // 用局部变量固定判断，避免中途 NeedsUiSync 被后台回调改动后
+                // 出现「跳过渲染又没补渲染」的空页面。
+                bool deferRenderToRunSync = resumedRun != null && resumedRun.NeedsUiSync;
                 if (resumedRun != null)
                 {
                     RebindRunToActiveTree(resumedRun);
@@ -1156,20 +1199,32 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 PopulateSessionComboBox();
 
                 // 完整刷新浏览器
-                RebuildMessagesHtml();
-                _browserInitialized = false;
-                _pageReady = false;  // 重置页面就绪标志，等待新页面加载完成
-                UpdateBrowser();
+                // 页面壳未变，只要求重绘消息容器：**不置 _pageReady**。
+                // 保留 pageReady 才能让 UpdateBrowser 走 DOM 重置分支（清空容器 + 复用增量管道），
+                // 避免整页 NavigateToString 丢弃并重解析 CSS/JS；
+                // 任务面板的重建不依赖新页面的 pageReady 事件。
+                if (!deferRenderToRunSync)
+                {
+                    RebuildMessagesHtml();
+                    _browserInitialized = false;
+                    UpdateBrowser();
+
+                    // 页面刷新后重建持久化任务面板
+                    _ = RebuildPanelsWhenPageReadyAsync();
+                }
+                else
+                {
+                    // 该会话有后台期间未推送的内容：本次渲染会被下方的 SyncRunToUiAsync
+                    // 完整覆盖一遍，跳过可省掉一次全量重绘（消息 HTML 与面板重放都只做一次）。
+                    _browserInitialized = false;
+                }
 
                 // ── 刷新余额/消耗显示，确保 Token 计数反映当前会话 ──
                 RefreshConsumptionDisplay();
 
-                // 页面刷新后重建持久化任务面板
-                _ = RebuildPanelsWhenPageReadyAsync();
-
                 // 切回时若后台期间产生过未推送内容，补一次全量同步
-                // （页面刚重建，逐条追加不可靠，必须走整页重建 + 面板重建）。
-                if (resumedRun != null && resumedRun.NeedsUiSync)
+                // （位于 DOM 重置之后，逐条追加不可靠，必须整体重建 + 面板重放）。
+                if (deferRenderToRunSync && resumedRun != null)
                     await SyncRunToUiAsync(resumedRun);
 
                 // ── 持久化 ActiveSessionId：异常退出后重启仍恢复到刚切换的会话 ──
@@ -1393,9 +1448,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == vm.Id);
                 if (target != null && target != _activeSession)
                 {
+                    // 先关浮层再切换：SwitchToSession 的前半段是连续占用 UI 线程的同步代码，
+                    // 关闭动作若排在它后面，点击瞬间连列表消失这个最轻的反馈都看不到，用户会以为卡死。
+                    HistoryPopup.IsOpen = false;
                     SwitchToSession(target);
+                    return;
                 }
             }
+            // 未命中可切换会话（例如点在当前会话上）时同样要关闭浮层
             HistoryPopup.IsOpen = false;
         }
 
