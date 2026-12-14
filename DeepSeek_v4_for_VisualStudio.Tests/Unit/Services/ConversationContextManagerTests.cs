@@ -280,4 +280,66 @@ public class ConversationContextManagerTests
         history.Should().NotBeEmpty();
         history[0].Role.Should().Be("user");
     }
+
+    /// <summary>
+    /// <c>GetEntryCount</c> 必须是内部条目列表的真实条数：Plan 的历史窗口锚点依赖它，
+    /// 不能用 <c>GetFullContext()</c> 的投影长度代替，否则窗口起点会越界。
+    /// </summary>
+    [Fact]
+    public void GetEntryCount_ReflectsInternalEntryCount()
+    {
+        _manager.GetEntryCount().Should().Be(0);
+
+        _manager.AddUserMessage("Q1");
+        _manager.AddAssistantMessage("A1");
+
+        _manager.GetEntryCount().Should().Be(2);
+        // 与对外消息计数保持一致，避免两个视角漂移
+        _manager.MessageCount.Should().Be(2);
+    }
+
+    /// <summary>
+    /// 硬钳制：锚点位于历史中部时窗口起点不得早于锚点，
+    /// 否则请求里会出现进入 Plan 之前的多条独立 user/assistant 消息对。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessagesPlanWindow_StartNeverBeforeFloor()
+    {
+        _manager.AddUserMessage("进入 Plan 之前的问题 Q1");
+        _manager.AddAssistantMessage("进入 Plan 之前的结论 A1");
+        int minEntryIndex = _manager.GetEntryCount();
+
+        _manager.AddInternalStageMessage("## 发现阶段提示");
+        _manager.AddAssistantMessage("发现结论 A2");
+
+        var messages = _manager.BuildApiMessagesPlanWindow(int.MaxValue, minEntryIndex);
+        var history = messages.Where(m => m.Role != "system").ToList();
+
+        history.Should().NotBeEmpty();
+        history[0].Role.Should().Be("user");
+        // 锚点之前的轮次一律不得进入窗口
+        history.Should().NotContain(m => m.Content != null && m.Content.Contains("进入 Plan 之前的问题 Q1"));
+        history.Should().NotContain(m => m.Content != null && m.Content.Contains("进入 Plan 之前的结论 A1"));
+    }
+
+    /// <summary>
+    /// 锚点落在 assistant 条目上时，起点必须前推到锚点之后最近的 user，
+    /// 且不得回退到锚点之前——退回去就会把进入 Plan 前的轮次重新带进来。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessagesPlanWindow_FloorOnNonUserEntry_AdvancesToNextUser()
+    {
+        _manager.AddUserMessage("前序问题 Q1");
+        _manager.AddAssistantMessage("前序结论 A1");
+        _manager.AddInternalStageMessage("## 阶段提示 Q2");
+
+        // 锚点故意落在 assistant（索引 1）上，模拟调用方传入非 user 边界
+        var messages = _manager.BuildApiMessagesPlanWindow(int.MaxValue, 1);
+        var history = messages.Where(m => m.Role != "system").ToList();
+
+        history.Should().NotBeEmpty();
+        history[0].Role.Should().Be("user");
+        history[0].Content.Should().Contain("阶段提示 Q2");
+        history.Should().NotContain(m => m.Content != null && m.Content.Contains("前序结论 A1"));
+    }
 }

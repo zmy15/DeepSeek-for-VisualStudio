@@ -1325,6 +1325,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 获取当前上下文条目的真实数量。
+        /// </summary>
+        /// <remarks>
+        /// 该值专用于需要「<c>_entries</c> 索引」的场景（如 Plan 的历史窗口锚点）。
+        /// 不要用 <see cref="GetFullContext"/> 返回列表的长度代替：后者可能是压缩或投影后的视图，
+        /// 与 <c>_entries</c> 不是同一坐标系，用它做索引下限会导致窗口起点越界。
+        /// </remarks>
+        /// <returns>内部条目列表的当前条数；上下文为空时返回 0。</returns>
+        public int GetEntryCount()
+        {
+            // 直接返回内部条目数，绕过任何压缩/投影视图，保证索引语义唯一
+            return _entries?.Count ?? 0;
+        }
+
+        /// <summary>
         /// 统一的消息列表构建核心。BuildApiMessages() 和 BuildApiMessagesRecentTurns()
         /// 共享相同的前缀构建、预算压缩和条目转换逻辑，仅起始索引不同。
         /// </summary>
@@ -2009,7 +2024,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         /// <param name="maxTurns">窗口内最多保留的 user 轮次数；&lt;= 0 表示不限制。</param>
         /// <param name="minEntryIndex">本次执行开始时的条目数，作为窗口下限。</param>
-        /// <returns>窗口起始索引；返回 -1 表示调用方应改用 <paramref name="minEntryIndex"/> 对应的 user 边界。</returns>
+        /// <returns>起点索引（必定 &gt;= <paramref name="minEntryIndex"/> 且为 user 条目）；无法满足时返回 -1。</returns>
         public int ResolveRecentTurnsStartIndexFromUser(int maxTurns, int minEntryIndex)
         {
             if (maxTurns <= 0) return -1;
@@ -2028,6 +2043,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     return i;
             }
 
+            // 未找到合格起点时返回 -1，由调用方改用 floor 对应的 user 边界；
+            // 绝不返回小于 floor 的索引，否则窗口会越过本次执行起点
             return -1;
         }
 
@@ -2063,13 +2080,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         /// <param name="maxTurns">窗口内最多保留的 user 轮次数。</param>
         /// <param name="minEntryIndex">本次执行开始时的条目数。</param>
-        /// <returns>历史消息列表；含 system 前缀，不含当前 user 提示词。</returns>
+        /// <returns>含 system 前缀的历史消息列表；不含当前 user 提示词，且历史起点不早于 <paramref name="minEntryIndex"/>。</returns>
         public List<ChatApiMessage> BuildApiMessagesPlanWindow(int maxTurns, int minEntryIndex)
         {
+            // floor 必须夹在 [0, _entries.Count]，防止调用方传入越界锚点导致后续索引访问异常
             int floor = minEntryIndex < 0 ? 0 : Math.Min(minEntryIndex, _entries.Count);
 
+            // floor 对应的 user 边界只解析一次：下方两条兜底路径用的是同一个结果
+            int floorUser = FindNextUserIndex(floor);
+
             int start = ResolveRecentTurnsStartIndexFromUser(maxTurns, minEntryIndex);
-            if (start < 0) start = FindNextUserIndex(floor);
+            if (start < 0) start = floorUser;
+
+            // ── 兜底：当前契约下理论不可达 ──
+            //   ResolveRecentTurnsStartIndexFromUser 的非负返回值必定 >= floor（其兜底循环以 floor 为界，
+            //   起点表达式在 baseIdx 更小时取 floorUser），而 floorUser 由 FindNextUserIndex(floor) 得到、
+            //   同样 >= floor。因此本分支只会在上述契约被改坏时生效，用于防止越界把进入 Plan 前的
+            //   主会话轮次带回来；不要据此推断上游真的会返回越界值。
+            if (start < floor) start = floorUser;
 
             // ── 最后一道防线：起点必须是「会被真正重放的 user」──
             //   BuildApiMessagesSnapshot 会跳过 Replay==false 与空壳条目；

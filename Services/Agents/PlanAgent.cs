@@ -58,6 +58,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// </summary>
         internal const int StagePromptHistoryMaxChars = 8000;
 
+        /// <summary>
+        /// 上一轮对话结论在阶段提示词中的小节标题。
+        /// </summary>
+        internal const string LastTurnConclusionHeading = "## 上一轮对话结论";
+
+        /// <summary>
+        /// 上一轮对话结论的长度上限（字符）。
+        /// </summary>
+        /// <remarks>
+        /// 取 2000 的原因：Plan 需要的是「结论」而非全文；过长会把阶段提示词顶大并挤占工具结果预算，
+        /// 也会让后续阶段的缓存前缀频繁变化。截断只发生在尾部，不影响结论开头的关键判断。
+        /// </remarks>
+        internal const int LastTurnConclusionMaxChars = 2000;
+
         /// <summary>可跨 Handoff 复用的只读探索工具。</summary>
         private static readonly HashSet<string> ReusableExplorationTools = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -195,10 +209,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             context.AllowForwardedMessageReuse = false;
 
             // ── 历史窗口锚点在整个 Plan 执行期间只写一次 ──
-            //   四个阶段（含设计重试与 plan.md 重试）共用同一个起点：起点之后追加的消息只增不减，
-            //   因此后续阶段看到的是前面阶段的完整产物，而不是按阶段推进重算得到的一段前缀；
-            //   同时保证不会把用户进入 Plan 之前的主会话轮次带进 Plan 上下文。
-            context.HistoryWindowStartIndex = context.ContextManager?.GetFullContext()?.Count ?? 0;
+            //   四点约束（缺一不可）：
+            //   1) 锚点必须是 _entries 的索引下限，因此只能取真实条目数（GetEntryCount），
+            //      不能用 GetFullContext().Count —— 后者是压缩/投影视图，长度会小于真实索引；
+            //   2) 四个阶段（含设计重试与 plan.md 重试）共用同一个起点，起点之后只增不减；
+            //   3) 因此后续阶段看到的是前面阶段的完整产物，而不是按阶段重算的一段前缀；
+            //   4) 同时保证不会把用户进入 Plan 之前的主会话轮次带进 Plan 上下文。
+            context.HistoryWindowStartIndex = context.ContextManager?.GetEntryCount() ?? 0;
 
             // ── 调整模式早退：在写完历史窗口锚点之后、任何阶段提示构建之前分流 ──
             //   IsPlanAdjustment 由 View 层在确认「调整意图命中 且 原计划可得」后置位；
@@ -375,9 +392,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             //   窗口起点由 HistoryWindowStartIndex 约束，不会带入用户进入 Plan 之前的会话。
             string discoveryPrompt = BuildUnifiedDiscoveryPrompt(userMessage, context);
             PersistStagePrompt(context, discoveryPrompt);
+
+            // ── 上一轮对话结论只附加到本次请求的当前 user，不随阶段提示词落库 ──
+            //   落库会让后续阶段把它当历史重放：既与本次 user 重复，也会让阶段间的缓存前缀
+            //   多出一段可变文本。因此这里只做消息级拼接，不调用任何 Add*Message。
+            string? lastTurnConclusion = ExtractLastTurnConclusion(context);
+            string currentUserPrompt = string.IsNullOrEmpty(lastTurnConclusion)
+                ? discoveryPrompt
+                : discoveryPrompt + "\n\n" + lastTurnConclusion;
+
             var messages = BuildContextAwareMessages(
                 L["agent.plan.discoverySystemPrompt"],
-                discoveryPrompt,
+                currentUserPrompt,
                 maxRecentTurns: PlanStageRecentTurns);
 
             AddLog("INFO", L["agent.log.explorePhase1"]);
@@ -402,6 +428,47 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             AddLog("INFO", string.Format(L["agent.log.planExploreDone"], toolResultCount, toolResultCount));
 
             return (discoveryContext, messages);
+        }
+
+        /// <summary>
+        /// 提取进入 Plan 之前最后一轮对话的最终结论，用于在不携带整段历史的前提下保留必要上下文。
+        /// </summary>
+        /// <param name="context">本次 Plan 执行的上下文，用于访问主会话条目；可为 null。</param>
+        /// <returns>
+        /// 形如「## 上一轮对话结论 + 内容」的文本；以下情况返回 null：
+        /// 上下文为空、已由 View 层带入 <see cref="AgentContext.PreviousTurnSummary"/>（避免重复）、
+        /// 历史为空、或窗口内不存在内容非空的 assistant 回复。
+        /// </returns>
+        private static string? ExtractLastTurnConclusion(AgentContext? context)
+        {
+            // View 层在「用户直接 @plan」时已把上一轮总结写入 PreviousTurnSummary，
+            // 此时发现阶段提示词里已有对应段落，再抽一次会造成重复
+            if (context == null || !string.IsNullOrWhiteSpace(context.PreviousTurnSummary)) return null;
+
+            var entries = context.ContextManager?.GetFullContext();
+            if (entries == null || entries.Count == 0) return null;
+
+            // 以 Plan 执行起点为右边界：只看向进入 Plan 之前的条目，
+            // 避免把上一次 Plan 自身的阶段产物当成「上一轮对话结论」
+            int planStart = context.HistoryWindowStartIndex >= 0
+                ? Math.Min(context.HistoryWindowStartIndex, entries.Count)
+                : entries.Count;
+
+            for (int i = planStart - 1; i >= 0; i--)
+            {
+                var entry = entries[i];
+                // 只看 assistant：tool 结果是代码事实而非对话结论，user 消息是需求而非结论
+                if (!string.Equals(entry.Role, "assistant", StringComparison.Ordinal)) continue;
+                if (string.IsNullOrWhiteSpace(entry.Content)) continue;
+
+                string content = entry.Content!;
+                if (content.Length > LastTurnConclusionMaxChars)
+                    content = content.Substring(0, LastTurnConclusionMaxChars) + "\n…（已截断）";
+
+                return LastTurnConclusionHeading + "\n" + content;
+            }
+
+            return null;
         }
 
         /// <summary>

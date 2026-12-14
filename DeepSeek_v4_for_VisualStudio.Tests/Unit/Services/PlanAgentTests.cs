@@ -705,6 +705,82 @@ public class PlanAgentTests
 
     #endregion
 
+    #region LastTurnConclusion
+
+    /// <summary>
+    /// 进入 Plan 前存在 assistant 回复时，应提取为「上一轮对话结论」；
+    /// 且只看锚点之前的历史，避免把上一次 Plan 的阶段产物当成上一轮结论。
+    /// </summary>
+    [Fact]
+    public void ExtractLastTurnConclusion_ReturnsLastAssistantBeforePlanStart()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("用户：给 Explore 补前缀");
+        manager.AddAssistantMessage("结论：前缀已对齐，缓存命中率提升。");
+        int planStart = manager.GetEntryCount();
+        manager.AddInternalStageMessage("## 上一次 Plan 的阶段提示");
+        manager.AddAssistantMessage("上一次 Plan 的阶段结论文本");
+
+        var context = new AgentContext
+        {
+            ContextManager = manager,
+            HistoryWindowStartIndex = planStart,
+        };
+
+        string? result = ExtractLastTurnConclusionPublic(context);
+
+        result.Should().NotBeNull();
+        result!.Should().StartWith(PlanAgent.LastTurnConclusionHeading);
+        result.Should().Contain("缓存命中率提升");
+        // 锚点之后的条目属于本次 Plan，不得当作「上一轮结论」
+        result.Should().NotContain("上一次 Plan 的阶段结论文本");
+    }
+
+    /// <summary>
+    /// View 层已在 PreviousTurnSummary 中带入上一轮总结时不得重复注入，
+    /// 否则发现阶段提示词里会出现两段语义相同的结论。
+    /// </summary>
+    [Fact]
+    public void ExtractLastTurnConclusion_WithPreviousTurnSummary_ReturnsNull()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("Q");
+        manager.AddAssistantMessage("A");
+
+        var context = new AgentContext
+        {
+            ContextManager = manager,
+            PreviousTurnSummary = "View 层已带入的上一轮总结",
+        };
+
+        ExtractLastTurnConclusionPublic(context).Should().BeNull();
+    }
+
+    /// <summary>
+    /// 无上下文、无历史或无 assistant 回复时必须返回 null 且不抛异常，
+    /// 因为 Plan 派发路径不能因缺少上一轮结论而中断。
+    /// </summary>
+    [Fact]
+    public void ExtractLastTurnConclusion_MissingHistory_ReturnsNullWithoutThrowing()
+    {
+        ExtractLastTurnConclusionPublic(null).Should().BeNull();
+
+        var emptyContext = new AgentContext { ContextManager = new ConversationContextManager() };
+        ExtractLastTurnConclusionPublic(emptyContext).Should().BeNull();
+
+        // 只有 user、无 assistant 时也应返回 null
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("只有提问，没有结论");
+        var userOnlyContext = new AgentContext
+        {
+            ContextManager = manager,
+            HistoryWindowStartIndex = manager.GetEntryCount(),
+        };
+        ExtractLastTurnConclusionPublic(userOnlyContext).Should().BeNull();
+    }
+
+    #endregion
+
     private static string BuildUnifiedDiscoveryPromptPublic(string userMessage, AgentContext context)
     {
         var method = typeof(PlanAgent).GetMethod("BuildUnifiedDiscoveryPrompt",
@@ -745,5 +821,18 @@ public class PlanAgentTests
         var method = typeof(BaseAgent).GetMethod("RaiseLogEntryAdded",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
         method!.Invoke(agent, new object[] { entry });
+    }
+
+    /// <summary>
+    /// 反射调用私有的 <c>ExtractLastTurnConclusion</c>，验证上一轮结论的提取与边界判定。
+    /// </summary>
+    /// <param name="context">本次 Plan 执行上下文；允许为 null 以验证空安全。</param>
+    /// <returns>提取到的结论文本；不满足条件时返回 null。</returns>
+    private static string? ExtractLastTurnConclusionPublic(AgentContext? context)
+    {
+        var method = typeof(PlanAgent).GetMethod("ExtractLastTurnConclusion",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        method.Should().NotBeNull();
+        return (string?)method!.Invoke(null, new object?[] { context });
     }
 }
