@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -32,7 +33,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            // 会话文件是本地存储，不是 HTML 输出。保留中文原文，避免每个中文字符
+            // 被展开成 6 个字符的 \uXXXX，显著放大文件并拖慢加载。
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
+
+        /// <summary>JSON 文件统一使用 UTF-8 无 BOM，确保标准 JSON 工具可直接解析。</summary>
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
         #region 后台写盘通道
 
@@ -299,7 +306,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             try
             {
                 string tempPath = filePath + ".tmp";
-                File.WriteAllText(tempPath, json, Encoding.UTF8);
+                File.WriteAllText(tempPath, json, Utf8NoBom);
 
                 if (File.Exists(filePath))
                 {

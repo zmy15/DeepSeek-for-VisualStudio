@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 
 namespace DeepSeek_v4_for_VisualStudio.Services
@@ -50,6 +51,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static readonly object _initLock = new();
         private static int _sequence;
         private static DateTime _lastCleanupDate = DateTime.MinValue;
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
         private static readonly string DefaultDumpRoot =
             Path.Combine(
@@ -138,8 +140,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 消费 SSE 的线程），因此不需要跨调用共享锁，也不会在长会话里累积锁对象。
                 File.WriteAllText(
                     scope.RequestPath!,
-                    UnescapeUnicodeForReadability(requestJson),
-                    Encoding.UTF8);
+                    PrepareRequestJsonForDump(requestJson),
+                    Utf8NoBom);
             }
             catch (Exception ex)
             {
@@ -170,11 +172,34 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 File.AppendAllText(
                     scope.ResponsePath!,
                     UnescapeUnicodeForReadability(text) + Environment.NewLine,
-                    Encoding.UTF8);
+                    Utf8NoBom);
             }
             catch (Exception ex)
             {
                 Logger.Warn($"[ApiDump] 写入响应流失败: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 生成可读但仍合法的请求 JSON。
+        /// 若 Unicode 还原后的内容无法解析，则回退到调用方传入的原始合法 JSON，
+        /// 保证调试文件不会因展示优化而损坏。
+        /// </summary>
+        internal static string PrepareRequestJsonForDump(string requestJson)
+        {
+            if (string.IsNullOrEmpty(requestJson))
+                return string.Empty;
+
+            string readable = UnescapeUnicodeForReadability(requestJson);
+            try
+            {
+                using var _ = JsonDocument.Parse(readable);
+                return readable;
+            }
+            catch (JsonException ex)
+            {
+                Logger.Warn($"[ApiDump] 可读化后的请求 JSON 非法，回退原始转义版本: {ex.Message}");
+                return requestJson;
             }
         }
 

@@ -1,3 +1,6 @@
+using System.Text;
+using System.Text.Json;
+
 namespace DeepSeek_v4_for_VisualStudio.Tests.Integration;
 
 public class ChatPersistenceServiceTests
@@ -119,6 +122,71 @@ public class ChatPersistenceServiceTests
 
         // Cleanup
         ChatPersistenceService.DeleteAllSessions(testPath);
+    }
+
+    /// <summary>
+    /// 会话 JSON 必须是 UTF-8 无 BOM，并保留中文原文。
+    /// 这样标准 JSON 工具可直接解析，也不会因 \uXXXX 展开显著放大文件。
+    /// </summary>
+    [Fact]
+    public void SaveSessions_WritesUtf8WithoutBomAndKeepsChineseLiterals()
+    {
+        var testPath = string.Format(@"F:\TestData\JsonEncoding{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
+        var container = new SessionsContainer
+        {
+            SolutionPath = testPath,
+            ActiveSessionId = "json-session",
+            Sessions = new List<ChatSession>
+            {
+                new()
+                {
+                    Id = "json-session",
+                    Title = "中文会话",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto>
+                        {
+                            new()
+                            {
+                                Role = "assistant",
+                                Content = "中文内容：保留 \"引号\" 与 \\ 路径。",
+                            },
+                        },
+                    },
+                },
+            },
+        };
+
+        try
+        {
+            ChatPersistenceService.SaveSessions(testPath, container);
+
+            byte[] bytes = File.ReadAllBytes(storagePath);
+            bool hasUtf8Bom = bytes.Length >= 3
+                && bytes[0] == 0xEF
+                && bytes[1] == 0xBB
+                && bytes[2] == 0xBF;
+            hasUtf8Bom.Should().BeFalse("JSON 文件不能带 BOM");
+
+            string json = Encoding.UTF8.GetString(bytes);
+            json.Should().Contain("中文会话");
+            json.Should().Contain("中文内容");
+            json.Should().NotContain("\\u4E2D", "会话存储不应把中文展开成 Unicode 转义");
+
+            using var document = JsonDocument.Parse(json);
+            document.RootElement
+                .GetProperty("sessions")[0]
+                .GetProperty("history")
+                .GetProperty("entries")[0]
+                .GetProperty("content")
+                .GetString()
+                .Should().Be("中文内容：保留 \"引号\" 与 \\ 路径。");
+        }
+        finally
+        {
+            ChatPersistenceService.DeleteAllSessions(testPath);
+        }
     }
 
     [Fact]
