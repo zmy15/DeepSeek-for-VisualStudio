@@ -798,10 +798,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         if (!string.IsNullOrWhiteSpace(exploredFindings))
                             context.ExploredFindings = exploredFindings;
 
-                        // 上一轮最终总结：取最后一条非空 assistant 消息，按原文完整传入。
-                        // 不做长度截断：结论、后续建议与遗留问题可能出现在任意位置，截断会直接丢失信息。
+                        // 上一轮最终结论：只取最后一条不带 tool_calls 的非空 assistant 答复，
+                        // 排除工具循环的中间输出。不做长度截断，避免丢失结论、后续建议与遗留问题。
                         var lastAssistant = historyForPlan.LastOrDefault(
-                            m => m.Role == "assistant" && !string.IsNullOrWhiteSpace(m.Content));
+                            m => m.Role == "assistant"
+                                && m.ToolCalls is not { Count: > 0 }
+                                && !string.IsNullOrWhiteSpace(m.Content));
                         string? previousTurnSummary = lastAssistant?.Content?.Trim();
                         if (!string.IsNullOrEmpty(previousTurnSummary))
                             context.PreviousTurnSummary = previousTurnSummary;

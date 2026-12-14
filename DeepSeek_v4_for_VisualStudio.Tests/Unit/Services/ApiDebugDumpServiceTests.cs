@@ -128,6 +128,10 @@ public class ApiDebugDumpServiceTests : IDisposable
         // 转义的反斜杠后跟 u 序列是字面量，不得误判为转义符。
         ApiDebugDumpService.UnescapeUnicodeForReadability("\\\\u4e2d")
             .Should().Be("\\\\u4e2d");
+
+        // Unicode 形式的结构字符必须继续保持转义，否则正文里的引号/反斜杠会破坏 JSON。
+        ApiDebugDumpService.UnescapeUnicodeForReadability("\\u0022\\u005C")
+            .Should().Be("\\u0022\\u005C");
     }
 
     [Fact]
@@ -139,7 +143,7 @@ public class ApiDebugDumpServiceTests : IDisposable
             var scope = ApiDebugDumpService.BeginCall("DeepSeek");
             ApiDebugDumpService.WriteRequest(
                 scope,
-                "{\"messages\":[{\"role\":\"user\",\"content\":\"\\u4f60\\u597d\\n\\u4e16\\u754c\"}]}");
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"\\u4f60\\u597d\\u0022\\u4e16\\u754c\\n\\u6d4b\\u8bd5\\u005C\\u8def\\u5f84\"}]}");
 
             // 还原中文后仍须能被 JSON 解析器接受（换行仍是 \n 转义，未被还原成真实控制字符）。
             using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(scope.RequestPath!));
@@ -147,7 +151,7 @@ public class ApiDebugDumpServiceTests : IDisposable
                 .GetProperty("messages")[0]
                 .GetProperty("content")
                 .GetString()
-                .Should().Be("你好\n世界");
+                .Should().Be("你好\"世界\n测试\\路径");
         }
         finally
         {

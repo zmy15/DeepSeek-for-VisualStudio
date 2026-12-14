@@ -56,6 +56,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private string? _fixedSystemPrompt;
 
+        /// <summary>
+        /// 隔离上下文的只读系统前缀快照。
+        /// <para>
+        /// 非 null 时，请求始终从这份快照生成 system 前缀，不再从当前实例的
+        /// 固定提示词、记忆与压缩摘要重新拼装；对话历史仍只来自本实例的 <c>_entries</c>。
+        /// Plan 用它实现「只共享父会话 system 前缀，完整隔离主会话历史」。
+        /// </para>
+        /// </summary>
+        private List<ChatApiMessage>? _isolatedPrefixMessages;
+
         /// <summary>IDE 实时态上下文（P1-A：活动文件/光标/选区/符号/诊断摘要，注入 volatile 块最前）</summary>
         private string? _ideContext;
 
@@ -1325,6 +1335,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 创建只共享当前 system 前缀、完全隔离对话历史的上下文管理器。
+        /// <para>
+        /// 克隆的是 <see cref="BuildContextPrefix"/> 生成的完整 system 前缀
+        /// （稳定 system、用户记忆与压缩摘要块），不包含任何 user/assistant/tool 历史。
+        /// 新实例之后追加的阶段提示与工具循环消息只存在于自身，不会回写当前会话。
+        /// </para>
+        /// </summary>
+        /// <returns>带独立历史与只读前缀快照的新上下文管理器。</returns>
+        public ConversationContextManager CreatePrefixIsolatedContext()
+        {
+            return new ConversationContextManager
+            {
+                TokenBudget = TokenBudget,
+                AutoTrimTurns = AutoTrimTurns,
+                CurrentModel = CurrentModel,
+                _isolatedPrefixMessages = ChatMessageCloner.CloneAll(BuildContextPrefix()),
+            };
+        }
+
+        /// <summary>
         /// 获取当前上下文条目的真实数量。
         /// </summary>
         /// <remarks>
@@ -1539,18 +1569,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             var messages = new List<ChatApiMessage>();
 
-            // ── [0] 稳定系统提示词（共享前缀 + 固定提示词）──
-            string stableSystemPrompt = BuildStableSystemPrompt();
-            if (!string.IsNullOrWhiteSpace(stableSystemPrompt))
-                messages.Add(new ChatApiMessage { Role = "system", Content = stableSystemPrompt });
+            if (_isolatedPrefixMessages != null)
+            {
+                // ── 隔离上下文：只复用父会话的 system 前缀，不读取父会话历史或实时字段 ──
+                messages.AddRange(ChatMessageCloner.CloneAll(_isolatedPrefixMessages));
+            }
+            else
+            {
+                // ── [0] 稳定系统提示词（共享前缀 + 固定提示词）──
+                string stableSystemPrompt = BuildStableSystemPrompt();
+                if (!string.IsNullOrWhiteSpace(stableSystemPrompt))
+                    messages.Add(new ChatApiMessage { Role = "system", Content = stableSystemPrompt });
 
-            // ── [1] 用户记忆：会话级固定前缀，单次会话内逐字节不变 ──
-            if (!string.IsNullOrWhiteSpace(_memoryContext))
-                messages.Add(new ChatApiMessage { Role = "system", Content = _memoryContext });
+                // ── [1] 用户记忆：会话级固定前缀，单次会话内逐字节不变 ──
+                if (!string.IsNullOrWhiteSpace(_memoryContext))
+                    messages.Add(new ChatApiMessage { Role = "system", Content = _memoryContext });
 
-            // ── [2] 动态上下文块（仅在非空时注入）──
-            if (!string.IsNullOrWhiteSpace(dynamicBlock))
-                messages.Add(new ChatApiMessage { Role = "system", Content = dynamicBlock });
+                // ── [2] 动态上下文块（仅在非空时注入）──
+                if (!string.IsNullOrWhiteSpace(dynamicBlock))
+                    messages.Add(new ChatApiMessage { Role = "system", Content = dynamicBlock });
+            }
 
             // ── [3..] 对话历史 ──
             int entryLimit = entryLimitOverride ?? _cacheSnapshotEntryIndex ?? _entries.Count;

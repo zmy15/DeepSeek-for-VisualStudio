@@ -247,23 +247,20 @@ public class PlanAgentTests
     }
 
     /// <summary>
-    /// 用户直接 @plan 且带上一轮最终总结时：注入结论小节与承接引导，
-    /// 让 Plan 承接已有结论，而不是重新询问用户或重做探索。
+    /// 上一轮最终结论由 Plan 私有上下文统一承载，阶段提示词中不得再重复注入。
     /// </summary>
     [Fact]
-    public void BuildUnifiedDiscoveryPrompt_WithPreviousTurnSummary_InjectsSummarySection()
+    public void BuildUnifiedDiscoveryPrompt_WithPreviousTurnSummary_DoesNotDuplicateSummaryInStagePrompt()
     {
-        var localization = global::DeepSeek_v4_for_VisualStudio.Services.LocalizationService.Instance;
+        const string previousConclusion = "已确认登录走 AuthService.LoginAsync，重试应由调用方控制";
         var context = new AgentContext
         {
-            PreviousTurnSummary = "已确认登录走 AuthService.LoginAsync，重试应由调用方控制",
+            PreviousTurnSummary = previousConclusion,
         };
 
         var result = BuildUnifiedDiscoveryPromptPublic("按上面结论实现重试", context);
 
-        result.Should().Contain(localization["agent.plan.previousTurnSummaryHeader"]);
-        result.Should().Contain("AuthService.LoginAsync");
-        result.Should().Contain(localization["agent.plan.previousTurnSummaryHint"]);
+        result.Should().NotContain(previousConclusion);
     }
 
     /// <summary>没有上一轮总结时：不输出该小节，也不出现承接引导文案。</summary>
@@ -708,6 +705,88 @@ public class PlanAgentTests
     #region LastTurnConclusion
 
     /// <summary>
+    /// Plan 私有上下文只克隆父会话的 system 前缀，不复制任何父会话对话消息；
+    /// 上一轮最终结论作为私有上下文的 system 种子存在。
+    /// </summary>
+    [Fact]
+    public void CreateIsolatedPlanContext_SharesPrefixOnly_AndSeedsPreviousConclusion()
+    {
+        var parent = new ConversationContextManager();
+        parent.SetSystemPrompt("parent fixed prompt");
+        parent.SetMemoryContext("parent memory");
+        parent.FreezeSystemPrompt();
+        parent.AddUserMessage("父会话用户历史");
+        parent.AddAssistantMessage("父会话助手历史");
+
+        var context = new AgentContext
+        {
+            ContextManager = parent,
+            PreviousTurnSummary = "上一轮最终结论：保留 A，删除 B。",
+        };
+
+        var isolated = PlanAgent.CreateIsolatedPlanContext(context);
+
+        isolated.BuildContextPrefix()
+            .Select(message => message.Content)
+            .Should().Equal(parent.BuildContextPrefix().Select(message => message.Content));
+
+        var isolatedEntries = isolated.GetFullContext();
+        isolatedEntries.Should().ContainSingle(message =>
+            message.Role == "system"
+            && message.Content!.Contains(PlanAgent.LastTurnConclusionHeading, StringComparison.Ordinal)
+            && message.Content.Contains("保留 A，删除 B", StringComparison.Ordinal));
+        isolatedEntries.Should().NotContain(message => message.Content == "父会话用户历史");
+        isolatedEntries.Should().NotContain(message => message.Content == "父会话助手历史");
+    }
+
+    /// <summary>
+    /// 同一 Plan 内后续阶段读取私有上下文时，必须能看到前面阶段的 user 提示、
+    /// assistant 工具调用与 tool 结果。
+    /// </summary>
+    [Fact]
+    public void CreateIsolatedPlanContext_SharedHistory_ContainsPreviousStageToolLoop()
+    {
+        var parent = new ConversationContextManager();
+        parent.FreezeSystemPrompt();
+        parent.AddUserMessage("父会话历史不得进入 Plan");
+        int parentEntryCount = parent.GetFullContext().Count;
+        var isolated = PlanAgent.CreateIsolatedPlanContext(new AgentContext
+        {
+            ContextManager = parent,
+            PreviousTurnSummary = "上一轮结论",
+        });
+
+        isolated.AddInternalStageMessage("发现阶段：检查窗口显示入口");
+        var toolCall = new ToolCall
+        {
+            Id = "call_plan_1",
+            Type = "function",
+            Function = new ToolCallFunction
+            {
+                Name = "grep_search",
+                Arguments = "{\"query\":\"ShowToolWindowAsync\"}",
+            },
+        };
+        isolated.AddAssistantMessage(null, "需要确认实际调用点", new List<ToolCall> { toolCall });
+        isolated.AddToolResult("call_plan_1", "grep_search", "找到 3 处调用");
+        isolated.AddAssistantMessage("DONE");
+        isolated.AddInternalStageMessage("对齐阶段：继续基于上述探索");
+
+        var messages = isolated.BuildApiMessagesRecentTurns(PlanAgent.PlanStageRecentTurns);
+
+        messages.Should().Contain(message => message.Content == "发现阶段：检查窗口显示入口");
+        messages.Should().Contain(message => message.ReasoningContent == "需要确认实际调用点");
+        messages.Should().Contain(message =>
+            message.Role == "tool"
+            && message.Name == "grep_search"
+            && message.Content == "找到 3 处调用");
+        messages.Should().Contain(message => message.Content == "DONE");
+        messages.Should().Contain(message => message.Content == "对齐阶段：继续基于上述探索");
+        messages.Should().NotContain(message => message.Content == "父会话历史不得进入 Plan");
+        parent.GetFullContext().Should().HaveCount(parentEntryCount);
+    }
+
+    /// <summary>
     /// 进入 Plan 前存在 assistant 回复时，应提取为「上一轮对话结论」；
     /// 且只看锚点之前的历史，避免把上一次 Plan 的阶段产物当成上一轮结论。
     /// </summary>
@@ -734,6 +813,44 @@ public class PlanAgentTests
         result.Should().Contain("缓存命中率提升");
         // 锚点之后的条目属于本次 Plan，不得当作「上一轮结论」
         result.Should().NotContain("上一次 Plan 的阶段结论文本");
+    }
+
+    /// <summary>
+    /// 带 tool_calls 的 assistant 只是工具循环中间输出，不能覆盖上一轮真正的最终结论。
+    /// </summary>
+    [Fact]
+    public void ExtractLastTurnConclusion_SkipsAssistantToolCallOutput()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("用户：检查调用点");
+        manager.AddAssistantMessage("上一轮最终结论：存在三处重复入口。");
+        manager.AddAssistantMessage(
+            "中间输出：正在搜索调用点",
+            toolCalls: new List<ToolCall>
+            {
+                new()
+                {
+                    Id = "call_mid",
+                    Type = "function",
+                    Function = new ToolCallFunction
+                    {
+                        Name = "grep_search",
+                        Arguments = "{\"query\":\"ShowToolWindowAsync\"}",
+                    },
+                },
+            });
+        int planStart = manager.GetEntryCount();
+
+        var context = new AgentContext
+        {
+            ContextManager = manager,
+            HistoryWindowStartIndex = planStart,
+        };
+
+        string? result = ExtractLastTurnConclusionPublic(context);
+
+        result.Should().Contain("存在三处重复入口");
+        result.Should().NotContain("正在搜索调用点");
     }
 
     /// <summary>

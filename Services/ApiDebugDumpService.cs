@@ -227,7 +227,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         continue;
                     }
 
-                    if (codePoint >= 0x20)
+                    // 双引号与反斜杠在 JSON 字符串中有结构语义，不能还原成裸字符：
+                    // 默认编码器可能输出 \u0022 / \u005C，直接还原会让整份请求体变成非法 JSON。
+                    if (codePoint >= 0x20 && codePoint != '"' && codePoint != '\\')
                     {
                         sb.Append((char)codePoint);
                         i += 6;

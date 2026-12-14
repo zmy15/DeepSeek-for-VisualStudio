@@ -43,9 +43,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <param name="userPrompt">当前的用户消息/步骤描述</param>
         /// <param name="maxRecentTurns">
         /// 注入对话历史的最近轮次数（0 = 不注入，默认不限制）。
-        /// Plan 已改为传 <c>PlanStageRecentTurns</c>（当前为 <c>int.MaxValue</c>，即不设轮数上限，
-        /// 实际范围由 <see cref="AgentContext.HistoryWindowStartIndex"/> 从 Plan 执行起点起算）；
-        /// 「0 = 不注入」的约定仅对未启用阶段共享的 Agent 生效。
+        /// Plan 已改用私有上下文并直接构建阶段消息，不再通过本参数读取父会话历史；
+        /// 「0 = 不注入」的约定对 Explore 等独立子代理仍然有效。
         /// </param>
         /// <returns>按缓存优化顺序排列的消息列表</returns>
         protected List<ChatApiMessage> BuildContextAwareMessages(
@@ -305,7 +304,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// 将显式 @Agent 的路由边界追加为最后一条 system 消息。
         /// 该消息优先级高于角色默认的自动移交策略，但仍允许必要的权限边界移交。
         /// </summary>
-        private void AppendExplicitRouteInstruction(List<ChatApiMessage> messages)
+        protected void AppendExplicitRouteInstruction(List<ChatApiMessage> messages)
         {
             if (Context?.IsExplicitRoute != true)
                 return;

@@ -37,29 +37,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         internal const int DiscoveryMaxToolRounds = 20;
 
         /// <summary>
-        /// Plan 四个阶段共用的历史窗口轮数上限；取 <c>int.MaxValue</c> 表示<b>不设轮数上限</b>。
-        /// <para>
-        /// 实际窗口范围完全由 <see cref="AgentContext.HistoryWindowStartIndex"/> 决定：
-        /// 从本次 Plan 执行起点一直取到当前末尾，因此不会带入用户进入 Plan 之前的主会话轮次，
-        /// 也不会因阶段重试次数多而截断前面阶段的内容。
-        /// </para>
-        /// <para>
-        /// 不能用 0：<c>maxRecentTurns &gt; 0</c> 是「注入历史」的前置条件，
-        /// 传 0 会直接走只取 system 前缀的分支，等于关闭历史注入，
-        /// 与「取执行起点之后的全部历史」正好相反。
-        /// </para>
-        /// <para>仅 Plan 使用，其他 Agent 不受影响。</para>
+        /// Plan 私有上下文的历史窗口轮数上限；取 <c>int.MaxValue</c> 表示不截断。
+        /// 私有上下文只包含本次 Plan 的阶段提示与工具循环，因此后续阶段可以看到全部前序内容。
         /// </summary>
         internal const int PlanStageRecentTurns = int.MaxValue;
 
         /// <summary>
-        /// 阶段提示词落库时的字符上限。当前轮仍发送完整 prompt，
-        /// 历史中只保留足够让后续阶段理解「前一阶段要求了什么」的部分。
-        /// </summary>
-        internal const int StagePromptHistoryMaxChars = 8000;
-
-        /// <summary>
-        /// 上一轮对话结论在阶段提示词中的小节标题。
+        /// 上一轮对话结论在 Plan 私有 system 上下文中的小节标题。
         /// </summary>
         internal const string LastTurnConclusionHeading = "## 上一轮对话结论";
 
@@ -166,22 +150,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         /// <summary>
         /// Plan Agent 执行入口。
-        /// 执行发现 → 对齐 → 设计循环，产出 AgentTaskPlan。
+        /// 执行发现 → 对齐 → 设计 → 计划文档，产出 AgentTaskPlan。
         /// <para>
-        /// 上下文边界：四个阶段共用统一的历史窗口，窗口范围从本次 Plan 执行开始处
-        /// （<see cref="AgentContext.HistoryWindowStartIndex"/>）一直到当前末尾、<b>不设轮数上限</b>，
-        /// 因此后一阶段能看到前面阶段的提示词、assistant 结论与工具结果。
-        /// </para>
-        /// <para>
-        /// 与其他 Agent 不共享历史窗口与阶段尾部指令：<see cref="AgentContext.ForwardedMessages"/>
-        /// 在入口处被阻断；用户进入 Plan 之前的主会话轮次也不在窗口内，
-        /// 需要的外部信息一律以字段显式携带
-        /// （<see cref="AgentContext.ExploredFindings"/>、
-        /// <see cref="AgentContext.PreviousTurnSummary"/>、
-        /// <see cref="AgentContext.FileContext"/>）。
-        /// 注意：系统前缀并非独占。Plan 复用主会话的 <c>ConversationContextManager</c> 实例，
-        /// messages[0]（fixedPrompt + SharedImmutablePrefix）、用户记忆块与动态块与主会话请求逐字节一致，
-        /// 因此前缀缓存自 messages[0] 起可命中；分叉点从历史窗口起点开始，而非从 messages[0]。
+        /// 上下文边界：本次 Plan 使用私有 <see cref="ConversationContextManager"/>，
+        /// 仅克隆主会话当前的 system 前缀，不携带任何主会话 user/assistant/tool 历史。
+        /// 私有上下文先写入上一轮对话的最终结论，再由四个阶段顺序追加阶段提示与工具循环结果；
+        /// 因此后一阶段可以看到前面所有阶段做了什么，而主会话不会收到这些中间内容。
         /// </para>
         /// </summary>
         public override async Task<AgentResult> ExecuteAsync(string userMessage, AgentContext context)
@@ -199,8 +173,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             //   BaseAgent.Messages 的 Handoff 分支在 ForwardedMessages 非空且允许复用时，
             //   会直接拿源 Agent 的完整消息前缀并提前 return，全程不读取 maxRecentTurns，
             //   使「Plan 只共享自身阶段间上下文」的约束在移交路径失效。
-            //   注意：这里阻断的是 ForwardedMessages 前缀复用，不是 _entries 历史窗口；
-            //   两者互不影响——历史窗口由下方 HistoryWindowStartIndex 单独约束。
+            //   本 Agent 的上下文完全由私有上下文重建，不消费任何源 Agent 历史快照。
             if (context.ForwardedMessages != null)
             {
                 context.ForwardedMessages = null;
@@ -208,48 +181,46 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
             context.AllowForwardedMessageReuse = false;
 
-            // ── 历史窗口锚点在整个 Plan 执行期间只写一次 ──
-            //   四点约束（缺一不可）：
-            //   1) 锚点必须是 _entries 的索引下限，因此只能取真实条目数（GetEntryCount），
-            //      不能用 GetFullContext().Count —— 后者是压缩/投影视图，长度会小于真实索引；
-            //   2) 四个阶段（含设计重试与 plan.md 重试）共用同一个起点，起点之后只增不减；
-            //   3) 因此后续阶段看到的是前面阶段的完整产物，而不是按阶段重算的一段前缀；
-            //   4) 同时保证不会把用户进入 Plan 之前的主会话轮次带进 Plan 上下文。
-            context.HistoryWindowStartIndex = context.ContextManager?.GetEntryCount() ?? 0;
-
-            // ── 调整模式早退：在写完历史窗口锚点之后、任何阶段提示构建之前分流 ──
-            //   IsPlanAdjustment 由 View 层在确认「调整意图命中 且 原计划可得」后置位；
-            //   这里再校验一次原计划确实非空，任一条件不满足都会落到下方四阶段全量重跑，
-            //   因此调整分支永远不可能在缺少基线的情况下启动。
-            if (context.IsPlanAdjustment
-                && (context.ExistingPlan != null || !string.IsNullOrWhiteSpace(context.ExistingPlanMarkdown)))
-            {
-                return await ExecuteAdjustmentAsync(context, context.CancellationToken);
-            }
-
             var result = new AgentResult
             {
                 Success = true,
             };
+            var originalContextManager = context.ContextManager;
+            context.HistoryWindowStartIndex = -1;
 
             try
             {
+                // ── 为本次 Plan 建立完全隔离的上下文 ──
+                //   私有管理器只克隆父会话 system 前缀；随后写入上一轮最终结论。
+                //   四个阶段及所有工具循环共用该实例，结束后恢复父会话管理器。
+                var isolatedContext = CreateIsolatedPlanContext(context);
+                context.ContextManager = isolatedContext;
+                Logger.Info(
+                    $"[PlanAgent] 已建立隔离上下文: prefix={isolatedContext.BuildContextPrefix().Count} msgs, " +
+                    $"seed={isolatedContext.GetFullContext().Count} msgs");
+
+                // ── 调整模式早退：同样运行在隔离上下文内 ──
+                //   IsPlanAdjustment 由 View 层在确认「调整意图命中 且 原计划可得」后置位；
+                //   这里再校验一次原计划确实非空，任一条件不满足都会落到下方四阶段全量重跑。
+                if (context.IsPlanAdjustment
+                    && (context.ExistingPlan != null || !string.IsNullOrWhiteSpace(context.ExistingPlanMarkdown)))
+                {
+                    return await ExecuteAdjustmentAsync(context, context.CancellationToken);
+                }
+
                 var ct = context.CancellationToken;
 
                 // ── 阶段 1: 发现 — 通过 runSubagent 工具在 PlanAgent 对话内探索代码库 ──
                 AddLog("INFO", L["agent.log.planPhaseDiscover"]);
-                var (discoveryContext, messages) = await RunDiscoveryAsync(userMessage, context);
+                var (discoveryContext, _) = await RunDiscoveryAsync(userMessage, context);
 
-                // ── 阶段 2: 对齐 — 基于阶段 1 的发现结论独立构建上下文，与用户澄清需求
-                //     不延续阶段 1 的消息列表：发现阶段的引导语与 DONE-only 约束随其 messages 一起丢弃，
-                //     本阶段行为边界由 alignmentSystemPrompt 自行声明。
+                // ── 阶段 2: 对齐 — 在私有上下文中接续发现阶段的全部工具循环 ──
                 AddLog("INFO", L["agent.log.planPhaseAlign"]);
                 var (alignmentSummary, _) = await RunAlignmentAsync(userMessage, context);
 
-                // ── 阶段 3: 设计 — 复用同一历史窗口，产出实现计划 ──
+                // ── 阶段 3: 设计 — 继续使用同一私有上下文，产出实现计划 ──
                 AddLog("INFO", L["agent.log.planPhaseDesign"]);
-                var (plan, _) = await CreatePlanAsync(
-                    userMessage, discoveryContext, alignmentSummary, context);
+                var (plan, _) = await CreatePlanAsync(userMessage, context);
                 result.Plan = plan;
 
                 if (plan != null && plan.Steps.Count > 0)
@@ -331,23 +302,45 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 result.ErrorMessage = ex.Message;
                 AddLog("ERROR", string.Format(L["agent.log.planFailed"], ex.Message));
             }
+            finally
+            {
+                // Plan 的阶段提示、工具结果与中间结论只属于本次规划，
+                // 绝不写回主会话；最终计划文本由 View 层按普通 Agent 响应统一同步。
+                context.ContextManager = originalContextManager;
+                context.HistoryWindowStartIndex = -1;
+            }
 
             return result;
         }
 
         /// <summary>
-        /// 把本阶段的 user 提示词写入上下文历史，供后续阶段通过历史窗口看到。
-        /// <para>
-        /// 不写库的后果：Plan 只落 assistant/tool 消息而缺 user 一侧，
-        /// 「最近 N 轮」按 user 条目切分时就会把窗口起点落到 assistant/tool 上，
-        /// 导致上游返回 HTTP 400。
-        /// </para>
-        /// <para>
-        /// 落库版本按 <see cref="StagePromptHistoryMaxChars"/> 截断：当前轮仍用完整 prompt 发射，
-        /// 历史中只需保留「前一阶段要求了什么」，截断只控制历史 token 增长，不影响本轮语义。
-        /// </para>
+        /// 构建进入 Plan 的私有上下文：只共享 system 前缀，并加入上一轮最终结论。
         /// </summary>
-        /// <param name="context">持有上下文管理器的执行上下文。</param>
+        /// <param name="context">调用前仍指向父会话管理器的执行上下文。</param>
+        /// <returns>仅含 Plan 自身历史的隔离上下文。</returns>
+        internal static ConversationContextManager CreateIsolatedPlanContext(AgentContext context)
+        {
+            var isolated = context.ContextManager?.CreatePrefixIsolatedContext()
+                ?? new ConversationContextManager();
+
+            string? conclusion = !string.IsNullOrWhiteSpace(context.PreviousTurnSummary)
+                ? LastTurnConclusionHeading + "\n" + context.PreviousTurnSummary!.Trim()
+                : ExtractLastTurnConclusion(context);
+
+            if (!string.IsNullOrWhiteSpace(conclusion))
+            {
+                isolated.AddCustomMessage(
+                    "system",
+                    conclusion + "\n\n" + LocalizationService.Instance["agent.plan.previousTurnSummaryHint"]);
+            }
+
+            return isolated;
+        }
+
+        /// <summary>
+        /// 把本阶段提示词完整写入 Plan 私有历史，供后续阶段查看。
+        /// </summary>
+        /// <param name="context">当前持有 Plan 私有管理器的执行上下文。</param>
         /// <param name="prompt">即将发射的阶段提示词全文。</param>
         private void PersistStagePrompt(AgentContext context, string prompt)
         {
@@ -355,16 +348,58 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             try
             {
-                string persisted = prompt.Length > StagePromptHistoryMaxChars
-                    ? prompt.Substring(0, StagePromptHistoryMaxChars)
-                    : prompt;
-                context.ContextManager.AddInternalStageMessage(persisted);
+                context.ContextManager.AddInternalStageMessage(prompt);
             }
             catch (Exception ex)
             {
                 // 落库失败不影响当前请求：最坏情况是后续阶段看不到本阶段要求，而不是中断规划。
                 AddLog("WARN", string.Format(LocalizationService.Instance["agent.plan.stagePromptPersistFailed"], ex.Message));
             }
+        }
+
+        /// <summary>
+        /// 构建某一 Plan 阶段的消息列表：私有前缀 + 全部前序阶段/工具历史 + 当前阶段提示 + 阶段指令。
+        /// <para>
+        /// 当前阶段提示先完整写入私有历史，再直接使用历史构建请求，不再额外追加一份 user 消息。
+        /// 工具循环产生的 assistant/tool 消息由 <c>CallAiWithToolLoopAsync</c> 写回同一个私有管理器，
+        /// 因而后续阶段无需依赖额外摘要字段即可看到前面阶段做过什么。
+        /// </para>
+        /// </summary>
+        /// <param name="context">当前持有 Plan 私有管理器的执行上下文。</param>
+        /// <param name="stageSystemPrompt">当前阶段的行为指令。</param>
+        /// <param name="stageUserPrompt">当前阶段的完整 user 提示。</param>
+        /// <returns>可直接发送给模型的完整消息列表。</returns>
+        private List<ChatApiMessage> BuildPlanStageMessages(
+            AgentContext context,
+            string stageSystemPrompt,
+            string stageUserPrompt)
+        {
+            if (context.ContextManager == null)
+            {
+                return BuildContextAwareMessages(
+                    stageSystemPrompt,
+                    stageUserPrompt,
+                    maxRecentTurns: 0);
+            }
+
+            PersistStagePrompt(context, stageUserPrompt);
+            var messages = context.ContextManager.BuildApiMessagesRecentTurns(PlanStageRecentTurns);
+
+            // 落库异常时兜底补一条当前 user，保证请求尾部仍为 [user][system]。
+            var lastUser = messages.LastOrDefault(message =>
+                string.Equals(message.Role, "user", StringComparison.Ordinal));
+            if (lastUser == null
+                || !string.Equals(lastUser.Content, stageUserPrompt, StringComparison.Ordinal))
+            {
+                messages.Add(new ChatApiMessage { Role = "user", Content = stageUserPrompt });
+            }
+
+            // 工具历史插入到当前 user 之后、阶段 system 指令之前。
+            context.ToolHistoryInsertIndex = messages.Count;
+            if (!string.IsNullOrWhiteSpace(stageSystemPrompt))
+                messages.Add(new ChatApiMessage { Role = "system", Content = stageSystemPrompt });
+            AppendExplicitRouteInstruction(messages);
+            return messages;
         }
 
         #endregion
@@ -374,37 +409,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 运行发现阶段：通过 runSubagent 工具在 PlanAgent 对话内探索代码库。
         /// <para>
-        /// 上下文边界：本阶段以独立上下文构建请求（<c>maxRecentTurns: 0</c>），不加载会话历史。
-        /// 与后续阶段共享的只有稳定的 system 前缀（利于 DeepSeek Prefix Cache 命中）；
-        /// 探索结果不靠「复用阶段 1 的整段对话」传递，而是由
-        /// <see cref="ExtractDiscoveryContextFromMessages"/> 抽取成文本交给下一阶段。
+        /// 上下文边界：请求只包含父会话 system 前缀、上一轮最终结论与本阶段提示。
+        /// 本阶段产生的 assistant/tool 消息留在 Plan 私有上下文中，后续对齐、设计与文档阶段
+        /// 可以看到完整探索过程；这些消息不会写回主会话。
         /// </para>
         /// AI 自主决定调用几次 runSubagent —— 先扫结构，再深入探索关键区域。
         /// </summary>
-        /// <returns>(发现上下文文本, 含本次发现阶段工具消息的列表；仅供调用方诊断，不参与跨阶段传递)</returns>
+        /// <returns>(发现上下文文本, 本次发现阶段请求消息；仅供诊断，跨阶段传递由私有上下文完成)</returns>
         private async Task<(string DiscoveryContext, List<ChatApiMessage> Messages)> RunDiscoveryAsync(
             string userMessage, AgentContext context)
         {
             var L = LocalizationService.Instance;
 
-            // ── 构建消息列表：共享 system 前缀 + 历史窗口 + Plan 阶段提示词 ──
-            //   先落库再构建：Plan 只落 assistant/tool 时缺 user 一侧，会导致窗口切分落到非 user 边界；
-            //   窗口起点由 HistoryWindowStartIndex 约束，不会带入用户进入 Plan 之前的会话。
+            // ── 构建消息列表：共享 system 前缀 + 上一轮结论 + 本阶段提示 + Plan 私有历史 ──
             string discoveryPrompt = BuildUnifiedDiscoveryPrompt(userMessage, context);
-            PersistStagePrompt(context, discoveryPrompt);
-
-            // ── 上一轮对话结论只附加到本次请求的当前 user，不随阶段提示词落库 ──
-            //   落库会让后续阶段把它当历史重放：既与本次 user 重复，也会让阶段间的缓存前缀
-            //   多出一段可变文本。因此这里只做消息级拼接，不调用任何 Add*Message。
-            string? lastTurnConclusion = ExtractLastTurnConclusion(context);
-            string currentUserPrompt = string.IsNullOrEmpty(lastTurnConclusion)
-                ? discoveryPrompt
-                : discoveryPrompt + "\n\n" + lastTurnConclusion;
-
-            var messages = BuildContextAwareMessages(
+            var messages = BuildPlanStageMessages(
+                context,
                 L["agent.plan.discoverySystemPrompt"],
-                currentUserPrompt,
-                maxRecentTurns: PlanStageRecentTurns);
+                discoveryPrompt);
 
             AddLog("INFO", L["agent.log.explorePhase1"]);
 
@@ -448,17 +470,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             var entries = context.ContextManager?.GetFullContext();
             if (entries == null || entries.Count == 0) return null;
 
-            // 以 Plan 执行起点为右边界：只看向进入 Plan 之前的条目，
-            // 避免把上一次 Plan 自身的阶段产物当成「上一轮对话结论」
-            int planStart = context.HistoryWindowStartIndex >= 0
+            // 右边界优先取调用前已写入的当前 user；没有当前 user 时取整段历史末尾。
+            // 这样只回看真正的上一轮 assistant 最终答复，不会把本轮已产生的中间消息当成结论。
+            int boundary = context.HistoryWindowStartIndex >= 0
                 ? Math.Min(context.HistoryWindowStartIndex, entries.Count)
                 : entries.Count;
+            int scanStart = boundary - 1;
+            if (scanStart >= 0 && string.Equals(entries[scanStart].Role, "user", StringComparison.Ordinal))
+                scanStart--;
 
-            for (int i = planStart - 1; i >= 0; i--)
+            for (int i = scanStart; i >= 0; i--)
             {
                 var entry = entries[i];
-                // 只看 assistant：tool 结果是代码事实而非对话结论，user 消息是需求而非结论
+                // 只看最终 assistant 答复：tool 结果是代码事实，user 消息是需求；
+                // 带 tool_calls 的 assistant 只是中间执行输出，也不是上一轮结论。
                 if (!string.Equals(entry.Role, "assistant", StringComparison.Ordinal)) continue;
+                if (entry.ToolCalls is { Count: > 0 }) continue;
                 if (string.IsNullOrWhiteSpace(entry.Content)) continue;
 
                 string content = entry.Content!;
@@ -489,19 +516,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             sb.AppendLine(userMessage);
             sb.AppendLine();
 
-            // ── 上一轮对话已得出的结论（用户直接 @plan 时由 View 层从会话历史带入）──
-            //   单独成段而不并入下方「已探索事实」：两者可信来源不同（对话结论 vs 代码事实），
-            //   混在一起会让模型把结论当成代码证据引用，也容易把结论当成已核实过的实现细节。
+            // 上一轮结论已由 CreateIsolatedPlanContext 写入私有 system 上下文，
+            // 这里只把「存在结论」纳入充分性判断，避免在提示词中重复同一段文本。
             bool hasPreviousTurnSummary = !string.IsNullOrWhiteSpace(context.PreviousTurnSummary);
-            if (hasPreviousTurnSummary)
-            {
-                sb.AppendLine(L["agent.plan.previousTurnSummaryHeader"]);
-                sb.AppendLine();
-                sb.AppendLine(context.PreviousTurnSummary);
-                sb.AppendLine();
-                sb.AppendLine(L["agent.plan.previousTurnSummaryHint"]);
-                sb.AppendLine();
-            }
 
             // ── 用户提供的文件上下文（如果存在，AI 可能无需探索）──
             if (!string.IsNullOrEmpty(context.FileContext))
@@ -634,13 +651,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
         /// <summary>
         /// 运行对齐阶段：使用工具调用循环让 AI 通过 VisualStudio_askQuestions 向用户提问。
         /// <para>
-        /// 上下文边界：本阶段独立重建上下文（<c>maxRecentTurns: 0</c>），不追加在阶段 1 的对话之后。
-        /// 与阶段 1 一致的只有稳定 system 前缀，因此 Prefix Cache 仍可命中该前缀；
-        /// 阶段 1 的引导语与 DONE-only 约束不会进入本阶段，行为边界由
-        /// <c>agent.plan.alignmentSystemPrompt</c> 自行声明。
+        /// 上下文边界：继续使用 Plan 私有上下文，完整携带发现阶段提示、assistant 结论与
+        /// 所有工具结果；主会话历史仍不在上下文中。
         /// </para>
         /// </summary>
-        /// <returns>(规划概要, 对齐阶段的消息列表；仅供调用方诊断，不参与跨阶段传递)</returns>
+        /// <returns>(规划概要, 对齐阶段的消息列表；仅供调用方诊断，跨阶段传递由私有上下文完成)</returns>
         private async Task<(string Summary, List<ChatApiMessage> Messages)> RunAlignmentAsync(
             string userMessage, AgentContext context)
         {
@@ -649,14 +664,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             try
             {
-                // Plan 各阶段共享同一历史窗口：先落库本阶段提示词，后续阶段才能通过窗口看到它。
-                // 窗口起点由 HistoryWindowStartIndex 限定，发现阶段之前的会话轮次不会进入。
+                // Plan 各阶段共享同一个私有管理器；阶段提示先完整落库，后续阶段再读取全部历史。
                 string alignmentPrompt = string.Format(AiPrompts.PlanAlignmentUserPrompt, userMessage);
-                PersistStagePrompt(context, alignmentPrompt);
-                var alignmentMessages = BuildContextAwareMessages(
+                var alignmentMessages = BuildPlanStageMessages(
+                    context,
                     L["agent.plan.alignmentSystemPrompt"],
-                    alignmentPrompt,
-                    maxRecentTurns: PlanStageRecentTurns);
+                    alignmentPrompt);
 
                 // ── 使用 onContent 回调实时捕获 AI 生成的规划概要 ──
                 var alignmentContent = new StringBuilder();
@@ -718,58 +731,23 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         /// <summary>
         /// 使用 AI 创建实现计划（JSON 格式）。
-        /// 设计阶段使用干净的上下文，只注入代码库研究发现与对齐结论，
-        /// 避免复制发现/对齐阶段的 system/user 控制消息造成上下文堆叠。
+        /// 设计阶段继续使用 Plan 私有上下文，直接查看发现与对齐阶段完整工具循环，
+        /// 不再通过额外 system 消息重复注入摘要。
         /// </summary>
         /// <returns>(计划, 含 AI JSON 回复的完整消息列表供 Phase 3.5 复用)</returns>
         private async Task<(AgentTaskPlan? Plan, List<ChatApiMessage> Messages)> CreatePlanAsync(
-            string userMessage, string discoveryContext,
-            string alignmentSummary, AgentContext context)
+            string userMessage, AgentContext context)
         {
             var L = LocalizationService.Instance;
             var ct = context.CancellationToken;
 
-            // ── 构建额外的 system 消息（发现上下文），放在历史之后、用户消息之前 ──
-            // 这样 messages[0]（Agent System Prompt）保持稳定，可被 DeepSeek Prefix Cache 命中
-            //
-            //  缓存关键：discoveryContext 的包装头必须与 GenerateDetailedPlanMarkdownAsync
-            // 使用完全相同的 i18n key（plan.md.codebaseFindings），确保两个 API 调用之间的
-            // 发现上下文系统消息前缀完全一致，从而命中 DeepSeek Prefix Cache。
-            var extraSystemMessages = new List<ChatApiMessage>();
-            if (!string.IsNullOrEmpty(discoveryContext))
-            {
-                extraSystemMessages.Add(new ChatApiMessage
-                {
-                    Role = "system",
-                    Content = L["plan.md.codebaseFindings"] + "\n\n" + discoveryContext
-                });
-            }
-            if (!string.IsNullOrWhiteSpace(alignmentSummary))
-            {
-                extraSystemMessages.Add(new ChatApiMessage
-                {
-                    Role = "system",
-                    Content = L["plan.md.alignmentDecisions"] + "\n\n" + alignmentSummary
-                });
-            }
-            if (!string.IsNullOrEmpty(context.FileContext))
-            {
-                extraSystemMessages.Add(new ChatApiMessage
-                {
-                    Role = "system",
-                    Content = LocalizationService.Instance["agent.plan.fileContextHeader"] + "\n\n" + context.FileContext
-                });
-            }
-
-            // ── 用户消息保持简洁（只有任务描述 + 指令），不含动态内容 ──
+            // ── 用户消息保持简洁（只有任务描述 + 指令），前序事实由私有历史直接承接 ──
             string planPrompt = BuildPlanCreationPrompt(userMessage, context);
-            PersistStagePrompt(context, planPrompt);
 
-            var messages = BuildContextAwareMessages(
+            var messages = BuildPlanStageMessages(
+                context,
                 L["agent.plan.designSystemPrompt"],
-                planPrompt,
-                extraSystemMessages,
-                maxRecentTurns: PlanStageRecentTurns);
+                planPrompt);
 
             AddLog("INFO", L["agent.log.planGeneratingJson"]);
             string json = await CallAiWithToolLoopAsync(
@@ -807,15 +785,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
                 try
                 {
-                    // 空响应/格式失败时改用干净上下文重试；当前阶段 system prompt 仍固定在最后。
-                    var retryMessages = BuildContextAwareMessages(
+                    // 空响应/格式失败时在同一私有上下文中追加严格重试提示，
+                    // 前序阶段与工具结果仍然可见。
+                    var retryMessages = BuildPlanStageMessages(
+                        context,
                         L["agent.plan.designSystemPrompt"] + "\n\n" +
                         " CRITICAL: You are in tool_choice=none mode. You have ZERO tools available. " +
                         "Do NOT output DSML, function_calls, tool_calls, XML invoke tags, or any " +
                         "tool invocation syntax. Your ONLY valid output is a raw JSON object.",
-                        L["agent.plan.jsonRetryStrict"],
-                        extraSystemMessages,
-                        maxRecentTurns: PlanStageRecentTurns);
+                        L["agent.plan.jsonRetryStrict"]);
 
                     string retryResponse = await CallAiWithMessagesAsync(
                         retryMessages,
@@ -831,6 +809,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                     {
                         json = retryResponse;
                         messages = retryMessages;
+                        // 单次重试不经过工具循环的自动落库，手动写入私有历史，
+                        // 让后续 plan.md 阶段仍能看到最终 JSON 计划。
+                        context.ContextManager?.AddAssistantMessage(json);
                         AddLog("INFO", L["agent.plan.jsonRetrySucceeded"]);
                     }
                     else
@@ -986,7 +967,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
         /// <summary>
         /// 构建计划创建的 user prompt（仅包含任务描述和指令，不含动态发现内容）。
-        /// 发现上下文通过 extraSystemMessages 注入，保持 user message 简洁稳定以利于缓存。
+        /// 发现与对齐阶段的完整工具循环已在 Plan 私有历史中，无需再次注入摘要。
         /// </summary>
         private static string BuildPlanCreationPrompt(
             string userMessage, AgentContext context)
@@ -1269,37 +1250,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             var ct = context.CancellationToken;
             var L = LocalizationService.Instance;
 
-            // 先将现有计划步骤序列化为 JSON 供 AI 参考
-            string planJson = JsonSerializer.Serialize(plan, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                WriteIndented = true,
-            });
-
-            var extraSystemMessages = new List<ChatApiMessage>();
-            if (!string.IsNullOrWhiteSpace(discoveryContext))
-            {
-                extraSystemMessages.Add(new ChatApiMessage
-                {
-                    Role = "system",
-                    Content = L["plan.md.codebaseFindings"] + "\n\n" + discoveryContext
-                });
-            }
-            if (!string.IsNullOrWhiteSpace(alignmentSummary))
-            {
-                extraSystemMessages.Add(new ChatApiMessage
-                {
-                    Role = "system",
-                    Content = L["plan.md.alignmentDecisions"] + "\n\n" + alignmentSummary
-                });
-            }
-            extraSystemMessages.Add(new ChatApiMessage
-            {
-                Role = "system",
-                Content = L["plan.md.jsonPlan"] + "\n```json\n" + planJson + "\n```"
-            });
-
-            // ── 用户消息保持简洁 ──
+            // ── 用户消息保持简洁；设计阶段的 JSON 计划与全部前序工具结果已在私有历史中 ──
             var prompt = new StringBuilder();
             prompt.AppendLine(L["plan.md.userTask"]);
             prompt.AppendLine(userMessage);
@@ -1339,13 +1290,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             prompt.AppendLine(L["plan.md.note4"]);
 
             string markdownPrompt = prompt.ToString();
-            PersistStagePrompt(context, markdownPrompt);
 
-            var mdMessages = BuildContextAwareMessages(
+            var mdMessages = BuildPlanStageMessages(
+                context,
                 L["agent.plan.markdownSystemPrompt"],
-                markdownPrompt,
-                extraSystemMessages,
-                maxRecentTurns: PlanStageRecentTurns);
+                markdownPrompt);
 
             AddLog("INFO", L["agent.log.planGeneratingMd"]);
             string markdown = await CallAiWithToolLoopAsync(
@@ -1376,8 +1325,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    // 空响应/格式失败时改用干净上下文重试；当前阶段 system prompt 仍固定在最后。
-                    var retryMdMessages = BuildContextAwareMessages(
+                    // 空响应/格式失败时在同一私有上下文中追加严格重试提示，
+                    // 前序发现、对齐、设计与工具结果仍全部可见。
+                    var retryMdMessages = BuildPlanStageMessages(
+                        context,
                         L["agent.plan.markdownSystemPrompt"] + "\n\n" +
                         " CRITICAL: You are in tool_choice=none mode. You have NO tools available. " +
                         "Do NOT output any function calls, DSML tags, XML tags, tool invocations, " +
@@ -1385,9 +1336,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                         "in clean Markdown format as instructed below.",
                         " RETRY: Your previous response contained tool call syntax instead of a plan document. " +
                         "Re-read the instructions and output ONLY a clean Markdown implementation plan. " +
-                        "No DSML, no XML, no tool calls, no function invocations — just the plan document.",
-                        extraSystemMessages,
-                        maxRecentTurns: PlanStageRecentTurns);
+                        "No DSML, no XML, no tool calls, no function invocations — just the plan document.");
 
                     string retryMd = await CallAiWithMessagesAsync(
                         retryMdMessages,
@@ -1495,10 +1444,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
 
             string adjustmentPrompt = BuildPlanAdjustmentPrompt(context);
 
-            var messages = BuildContextAwareMessages(
+            var messages = BuildPlanStageMessages(
+                context,
                 L["agent.plan.adjustmentSystemPrompt"],
-                adjustmentPrompt,
-                maxRecentTurns: 0);
+                adjustmentPrompt);
 
             AddLog("INFO", L["agent.log.planAdjustStarted"]);
 

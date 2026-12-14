@@ -362,18 +362,17 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public string? ExistingPlanMarkdown { get; set; }
 
         /// <summary>
-        /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终总结原文」。
+        /// 用户直接 @plan 时从会话历史取到的「上一轮 assistant 最终结论」。
         /// PlanAgent 的探索阶段据此承接已有结论：不重新询问用户已确认过的内容，
-        /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮总结。
+        /// 也不为这些结论再做一次探索；为空表示没有可承接的上一轮结论。
         /// <para>
         /// 与 <see cref="ExploredFindings"/> 语义不同，不可混用：本字段是对话结论，
         /// 后者是代码库探索事实；且后者在 request_handoff 移交时会被无条件重置，
         /// 本字段只服务用户直接 @plan 路径，不参与任何移交重置。
         /// </para>
         /// <para>
-        /// 定位：它是历史窗口可用时的补充信息，不再是跨阶段上下文的唯一来源——
-        /// Plan 四个阶段已通过 <see cref="HistoryWindowStartIndex"/> 共享历史窗口，
-        /// 能看到上一轮对话与工具结果；本字段只用于弥补「进入 Plan 之前那一轮不在窗口内」的缺口。
+        /// 定位：PlanAgent 只把它作为隔离上下文的 system 种子写入一次；
+        /// 四个阶段共享该私有上下文，因此都能看到这份结论，主会话历史不会随之进入 Plan。
         /// </para>
         /// </summary>
         [JsonIgnore]
@@ -385,9 +384,8 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         /// Plan 专用窗口（起点不早于该索引，且落在 user 边界上）；取值 -1（默认）表示不启用，
         /// 走原有 <c>BuildApiMessagesRecentTurns</c> 行为。
         /// <para>
-        /// PlanAgent 在 <c>ExecuteAsync</c> 开始时写入本次执行的条目数，四个阶段共用同一值，
-        /// 从而保证「阶段间共享历史」不会把用户进入 Plan 之前的主会话轮次也带进来。
-        /// 窗口从该索引起算一直到当前末尾，<b>不设轮数上限</b>。
+        /// 该能力保留给仍需要按会话历史局部窗口构建请求的调用方；
+        /// PlanAgent 现已改用完全隔离的私有上下文，不再依赖此字段。
         /// </para>
         /// </summary>
         [JsonIgnore]
