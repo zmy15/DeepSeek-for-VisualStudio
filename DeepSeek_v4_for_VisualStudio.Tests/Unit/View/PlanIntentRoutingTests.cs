@@ -25,4 +25,19 @@ public class PlanIntentRoutingTests
             isExplicit: false,
             hasPendingPlan: false).Should().BeFalse();
     }
+
+    [Fact]
+    public void ShouldAbandonPlanOnPanelClose_OnlyReturnsTrueForIncompletePlan()
+    {
+        DeepSeekChatControl.ShouldAbandonPlanOnPanelClose(
+            new AgentTaskPlan()).Should().BeTrue();
+
+        DeepSeekChatControl.ShouldAbandonPlanOnPanelClose(
+            new AgentTaskPlan { IsCompleted = true }).Should().BeFalse();
+
+        DeepSeekChatControl.ShouldAbandonPlanOnPanelClose(
+            new AgentTaskPlan { IsCancelled = true }).Should().BeFalse();
+
+        DeepSeekChatControl.ShouldAbandonPlanOnPanelClose(null).Should().BeFalse();
+    }
 }

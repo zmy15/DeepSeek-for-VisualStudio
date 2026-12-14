@@ -765,15 +765,102 @@ namespace DeepSeek_v4_for_VisualStudio.View
             => result?.Success == true && !string.IsNullOrWhiteSpace(result.Content);
 
         /// <summary>
-        /// 关闭任务面板视为放弃计划：统一清除 PlanJson / HandoffJson、活动计划与后续判断上下文。
+        /// 关闭任务面板：未完成计划视为放弃；已完成或已取消计划只关闭展示并清理持久化数据。
         /// </summary>
         /// <param name="planId">被关闭面板的 PlanId。</param>
         private void DismissTaskPanel(string planId)
         {
+            AgentTaskPlan? taskPlan = null;
+            var options = new JsonSerializerOptions
+            {
+                PropertyNameCaseInsensitive = true,
+            };
+
+            lock (_lock)
+            {
+                foreach (var msg in _messages)
+                {
+                    if (string.IsNullOrWhiteSpace(msg.PlanJson))
+                        continue;
+
+                    try
+                    {
+                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(msg.PlanJson, options);
+                        if (plan != null && string.Equals(plan.PlanId, planId, StringComparison.Ordinal))
+                        {
+                            taskPlan = plan;
+                            break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Warn($"[Panel] 关闭面板时解析 PlanJson 失败: {ex.Message}");
+                    }
+                }
+            }
+
+            if (taskPlan != null
+                && !ShouldAbandonPlanOnPanelClose(taskPlan))
+            {
+                DismissFinishedTaskPanel(planId);
+                return;
+            }
+
             _ = AbandonPendingPlanAsync(
                 planId,
                 context: null,
                 stopGeneration: true);
+        }
+
+        /// <summary>
+        /// 判断面板关闭是否应解释为放弃计划。已完成或已取消的计划只关闭面板。
+        /// </summary>
+        /// <param name="plan">当前面板对应的计划。</param>
+        /// <returns>计划仍未完成时返回 true。</returns>
+        internal static bool ShouldAbandonPlanOnPanelClose(AgentTaskPlan? plan)
+            => plan != null && !plan.IsCompleted && !plan.IsCancelled;
+
+        /// <summary>
+        /// 关闭已完成/已取消计划面板：只清理展示持久化数据，不记录为放弃。
+        /// </summary>
+        /// <param name="planId">对应 PlanId。</param>
+        private void DismissFinishedTaskPanel(string planId)
+        {
+            int clearedCount = 0;
+            lock (_lock)
+            {
+                foreach (var msg in _messages)
+                {
+                    if (string.IsNullOrWhiteSpace(msg.PlanJson))
+                        continue;
+
+                    try
+                    {
+                        var plan = JsonSerializer.Deserialize<AgentTaskPlan>(
+                            msg.PlanJson,
+                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                        if (plan != null && string.Equals(plan.PlanId, planId, StringComparison.Ordinal))
+                        {
+                            msg.PlanJson = null;
+                            msg.HandoffJson = null;
+                            clearedCount++;
+                        }
+                    }
+                    catch { }
+                }
+
+                _createdPlanIds.Remove(planId);
+                _renderedPlanRevisions.Remove(planId);
+                _pendingHandoff = null;
+                if (string.Equals(_activePlan?.PlanId, planId, StringComparison.Ordinal))
+                    _activePlan = null;
+            }
+
+            if (clearedCount > 0)
+            {
+                SaveCurrentSession();
+                Logger.Info($"[Panel] 已关闭完成任务面板: PlanId={planId}, 清除 {clearedCount} 条展示数据");
+            }
         }
 
         /// <summary>
