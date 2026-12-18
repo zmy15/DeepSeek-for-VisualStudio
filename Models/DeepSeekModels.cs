@@ -883,6 +883,18 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public bool HasEmptyTitle => string.IsNullOrWhiteSpace(Title);
 
         /// <summary>
+        /// 标题是否由用户手动命名（issue #151）。
+        /// <para>
+        /// 为什么需要这个标记：旧数据迁移（把历史上写入的本地化「新对话」文案还原为空标题）
+        /// 只按文本判等，若用户恰好把会话命名为「新对话」「New Conversation」，
+        /// 会被误判成历史默认标题而抹掉；清空对话时的标题重置同理。
+        /// 缺该字段的旧会话反序列化为 false，即「非用户命名」，迁移与自动标题行为不变。
+        /// </para>
+        /// </summary>
+        [DataMember]
+        public bool IsUserRenamed { get; set; }
+
+        /// <summary>
         /// 会话历史的唯一持久化载体：条目、压缩摘要、游标、会话级上下文配置、树与用量汇总于一处。
         /// 保存与恢复都只经由这一个字段完成，不再需要在多个字段之间保持一致。
         /// </summary>

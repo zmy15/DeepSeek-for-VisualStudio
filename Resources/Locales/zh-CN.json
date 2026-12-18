@@ -651,6 +651,7 @@
 	"input.contextStatsLabel": "Token:",
 	"input.deleteConversationTip": "删除当前对话",
 	"input.deleteSessionItemTip": "删除此对话",
+	"input.renameSessionItemTip": "重命名此对话",
 	"input.fileChangesDetected": "检测到文件变更",
 	"input.historyToggleTip": "历史对话",
 	"input.mcpConfig": "配置 MCP 服务器",

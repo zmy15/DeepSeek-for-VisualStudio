@@ -404,6 +404,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 if (session == null || string.IsNullOrWhiteSpace(session.Title)) continue;
 
+                // 用户手动命名过的会话跳过：改名后的文本可能就是「新对话」/「New Conversation」，
+                // 只按文本判等会把用户的自定义名称误判成旧版默认标题并抹掉（issue #151）。
+                if (session.IsUserRenamed) continue;
+
                 // 仅当标题恰为某语言的「新对话」时才还原，用户自定义标题不受影响
                 if (!legacyDefaults.Contains(session.Title.Trim())) continue;
 

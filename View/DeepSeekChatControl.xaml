@@ -479,9 +479,24 @@
                                                    VerticalAlignment="Center"
                                                    ToolTip="{Binding RunningBadgeText}"
                                                    Visibility="{Binding RunningBadgeVisibility}" />
+                                        <!-- 就地重命名：双击标题进入编辑态。Background=Transparent 是必需的，
+                                             否则 TextBlock 无命中区域，收不到 MouseLeftButtonDown。 -->
                                         <TextBlock Text="{Binding Title}"
                                                    FontSize="12"
-                                                   TextTrimming="CharacterEllipsis" />
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Background="Transparent"
+                                                   Visibility="{Binding TitleVisibility}"
+                                                   MouseLeftButtonDown="HistoryTitle_MouseLeftButtonDown" />
+                                        <TextBox Text="{Binding EditingTitle, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding EditorVisibility}"
+                                                 FontSize="12"
+                                                 MinWidth="140"
+                                                 MaxWidth="220"
+                                                 MaxLength="80"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 KeyDown="HistoryRenameEditor_KeyDown"
+                                                 LostFocus="HistoryRenameEditor_LostFocus" />
                                     </StackPanel>
                                     <TextBlock Text="{Binding LastActiveText}"
                                                Foreground="#888888"
@@ -490,6 +505,18 @@
                                 <StackPanel Grid.Column="1"
                                             Orientation="Horizontal"
                                             VerticalAlignment="Center">
+                                    <Button Content="&#xE70F;"
+                                            FontFamily="{StaticResource IconFontFamily}"
+                                            FontSize="11"
+                                            Foreground="#888888"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Cursor="Hand"
+                                            Padding="4,2"
+                                            ToolTip="重命名此对话"
+                                            Loaded="HistoryRenameButton_Loaded"
+                                            Tag="{Binding Id}"
+                                            Click="RenameHistoryItem_Click" />
                                     <Button Content="&#xE74E;"
                                             FontFamily="{StaticResource IconFontFamily}"
                                             FontSize="11"

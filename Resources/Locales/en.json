@@ -762,6 +762,7 @@
 	"input.contextStatsLabel": "Tokens:",
 	"input.deleteConversationTip": "Delete current conversation",
 	"input.deleteSessionItemTip": "Delete this conversation",
+	"input.renameSessionItemTip": "Rename this conversation",
 	"input.fileChangesDetected": "File Changes Detected",
 	"input.historyToggleTip": "Conversation history",
 	"input.mcpConfig": "Configure MCP Server",

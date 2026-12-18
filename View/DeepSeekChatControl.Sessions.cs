@@ -5,12 +5,15 @@ using DeepSeek_v4_for_VisualStudio.Utils;
 using Microsoft.VisualStudio.Shell;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Controls;
 using System.Windows;
+using System.Windows.Input;
 
 namespace DeepSeek_v4_for_VisualStudio.View
 {
@@ -1415,8 +1418,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>历史浮层条目视图模型。</summary>
-        internal sealed class HistoryItemViewModel
+        internal sealed class HistoryItemViewModel : INotifyPropertyChanged
         {
+            /// <summary>属性变更通知。就地重命名需要它切换标题与输入框的显隐。</summary>
+            public event PropertyChangedEventHandler? PropertyChanged;
+
+            /// <summary>触发 <see cref="PropertyChanged"/>。</summary>
+            /// <param name="name">发生变更的属性名，默认取调用方成员名。</param>
+            private void OnPropertyChanged([CallerMemberName] string? name = null)
+                => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
             public string Id { get; set; } = string.Empty;
             public string Title { get; set; } = string.Empty;
             public string LastActiveText { get; set; } = string.Empty;
@@ -1436,6 +1447,40 @@ namespace DeepSeek_v4_for_VisualStudio.View
             /// 角标提示文案。复用现有「生成中」文案，不新增本地化资源。
             /// </summary>
             public string RunningBadgeText => LocalizationService.Instance["chat.generating"];
+
+            private bool _isEditing;
+
+            /// <summary>
+            /// 是否处于就地重命名状态。
+            /// <para>
+            /// 变更时额外通知两个显隐属性：模板绑定的是预生成的 <c>Visibility</c> 字符串
+            /// （与 <see cref="RunningBadgeVisibility"/> 同一做法，避免引入 XAML 转换器）。
+            /// </para>
+            /// </summary>
+            public bool IsEditing
+            {
+                get => _isEditing;
+                set
+                {
+                    if (_isEditing == value) return;
+                    _isEditing = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(TitleVisibility));
+                    OnPropertyChanged(nameof(EditorVisibility));
+                }
+            }
+
+            /// <summary>标题只读展示元素的显示状态。</summary>
+            public string TitleVisibility => IsEditing ? "Collapsed" : "Visible";
+
+            /// <summary>就地编辑输入框的显示状态。</summary>
+            public string EditorVisibility => IsEditing ? "Visible" : "Collapsed";
+
+            /// <summary>
+            /// 就地编辑期间文本框绑定的草稿值。
+            /// 不直接改写 <see cref="Title"/>，这样 Esc 取消时无需回滚即可丢弃输入。
+            /// </summary>
+            public string EditingTitle { get; set; } = string.Empty;
         }
 
         /// <summary>
@@ -1565,6 +1610,223 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (sender is System.Windows.Controls.Button btn)
                 btn.ToolTip = LocalizationService.Instance["input.exportSessionItemTip"];
         }
+
+        #region 会话重命名（issue #151：自定义对话名称）
+
+        /// <summary>
+        /// 用户自定义会话名称的最大长度。
+        /// 历史浮层的列表项与下拉框都是单行省略显示，超长名称没有额外信息量，
+        /// 反而会在持久化文件里留下一大段无意义文本，因此写入前统一截断。
+        /// </summary>
+        private const int MaxUserSessionTitleLength = 80;
+
+        /// <summary>历史浮层重命名按钮的 Loaded 钩子：套用本地化 ToolTip。</summary>
+        /// <param name="sender">触发事件的重命名按钮。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryRenameButton_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is System.Windows.Controls.Button btn)
+                btn.ToolTip = LocalizationService.Instance["input.renameSessionItemTip"];
+        }
+
+        /// <summary>
+        /// 历史浮层列表项双击标题 → 进入就地重命名。
+        /// </summary>
+        /// <param name="sender">被双击的标题文本元素。</param>
+        /// <param name="e">鼠标事件参数，<see cref="MouseButtonEventArgs.ClickCount"/> 为 2 才响应。</param>
+        private void HistoryTitle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ClickCount < 2) return;
+            if (sender is not FrameworkElement fe || fe.DataContext is not HistoryItemViewModel vm) return;
+
+            // 必须吃掉双击：否则 ListBoxItem 会把它当成「选中/切换会话」，
+            // 而切换路径会关闭历史浮层，输入框刚出现就随浮层一起消失。
+            e.Handled = true;
+            BeginRenameHistoryItem(vm);
+        }
+
+        /// <summary>历史浮层列表项「重命名」按钮点击。</summary>
+        /// <param name="sender">重命名按钮，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void RenameHistoryItem_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender is System.Windows.Controls.Button btn ? btn.Tag as string : null) is not string id)
+                return;
+
+            var vm = (HistoryListBox?.ItemsSource as IEnumerable<HistoryItemViewModel>)?
+                .FirstOrDefault(i => i.Id == id);
+            if (vm == null) return;
+
+            BeginRenameHistoryItem(vm);
+        }
+
+        /// <summary>
+        /// 让指定列表项进入就地重命名状态，并在布局完成后聚焦输入框、全选原文。
+        /// </summary>
+        /// <param name="vm">要重命名的历史列表项。</param>
+        private void BeginRenameHistoryItem(HistoryItemViewModel vm)
+        {
+            if (vm == null || vm.IsEditing) return;
+
+            vm.EditingTitle = vm.Title;
+            vm.IsEditing = true;
+
+            // 输入框刚从 Collapsed 变为 Visible，此刻模板尚未完成布局、元素还取不到，
+            // 因此放到 Input 优先级的下一轮消息循环里再定位并聚焦。
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!vm.IsEditing) return;
+
+                var container = HistoryListBox?.ItemContainerGenerator.ContainerFromItem(vm) as DependencyObject;
+                var editor = FindVisualDescendant<TextBox>(container);
+                if (editor == null) return;
+
+                editor.Focus();
+                editor.SelectAll();
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>就地重命名输入框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">重命名输入框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void HistoryRenameEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel vm) return;
+
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitHistoryRename(vm, editor.Text);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelHistoryRename(vm);
+            }
+        }
+
+        /// <summary>就地重命名输入框失焦（如点击别处）视为提交。</summary>
+        /// <param name="sender">重命名输入框。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryRenameEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel vm) return;
+
+            // Enter/Esc 提交后已退出编辑态，此处不再重复提交，避免二次写盘。
+            if (!vm.IsEditing) return;
+
+            CommitHistoryRename(vm, editor.Text);
+        }
+
+        /// <summary>
+        /// 提交就地重命名：把输入框文本规范后写回目标会话并持久化。
+        /// </summary>
+        /// <param name="vm">被编辑的列表项视图模型。</param>
+        /// <param name="rawTitle">输入框中的原始文本。</param>
+        private void CommitHistoryRename(HistoryItemViewModel vm, string? rawTitle)
+        {
+            if (vm == null) return;
+
+            vm.IsEditing = false;
+
+            string title = NormalizeUserSessionTitle(rawTitle);
+
+            // 空白输入视为取消：标题一旦被清空，会话会退回「未命名」，
+            // 下一轮会被自动标题重新覆盖，反而丢失用户原本的名称。
+            if (string.IsNullOrWhiteSpace(title)) return;
+
+            TryRenameSession(vm.Id, title);
+        }
+
+        /// <summary>
+        /// 把用户手动输入的名称规范成可写入会话的标题。
+        /// <para>
+        /// 复用生成标题的规范化规则（去首尾空白、去引号、只取第一行），
+        /// 并截断到 <see cref="MaxUserSessionTitleLength"/>。
+        /// </para>
+        /// </summary>
+        /// <param name="rawTitle">输入框中的原始文本。</param>
+        /// <returns>规范化后的标题；输入为空或仅空白时返回空串，调用方据此视为取消改名。</returns>
+        internal static string NormalizeUserSessionTitle(string? rawTitle)
+        {
+            string title = NormalizeGeneratedSessionTitle(rawTitle);
+            if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+
+            // 截断后再 TrimEnd，避免截断点正好落在空白上留下尾随空格。
+            if (title.Length > MaxUserSessionTitleLength)
+                title = title.Substring(0, MaxUserSessionTitleLength).TrimEnd();
+
+            return title;
+        }
+
+        /// <summary>取消就地重命名：只退出编辑态，不改动会话数据。</summary>
+        /// <param name="vm">被编辑的列表项视图模型。</param>
+        private void CancelHistoryRename(HistoryItemViewModel vm)
+        {
+            if (vm == null) return;
+            vm.IsEditing = false;
+        }
+
+        /// <summary>
+        /// 把用户输入的名称写入目标会话并持久化。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id。</param>
+        /// <param name="title">已规范化的新标题（非空白）。</param>
+        /// <returns>确实写入了新标题返回 true；会话不存在或名称未变化返回 false。</returns>
+        private bool TryRenameSession(string sessionId, string title)
+        {
+            if (_sessionsContainer == null || string.IsNullOrWhiteSpace(sessionId)) return false;
+
+            // 空标题在这里再拦一次：调用方（含后续可能新增的入口）若忘了校验，
+            // 一旦写入空标题，会话会退回「未命名」并被下一轮自动标题接管。
+            if (string.IsNullOrWhiteSpace(title)) return false;
+
+            var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (target == null) return false;
+            if (string.Equals(target.Title, title, StringComparison.Ordinal)) return false;
+
+            target.Title = title;
+
+            // 打上用户命名标记：迁移与清空流程据此跳过会抹掉自定义名称的处理（issue #151）。
+            target.IsUserRenamed = true;
+
+            // 用户显式命名后不应再有自动标题介入：清掉等待状态，
+            // 避免首轮请求完成后仍走一遍自动标题回调（虽然 HasEmptyTitle 已能拦住写入）。
+            if (ReferenceEquals(_activeSession, target))
+            {
+                _pendingAiTitle = false;
+                _firstUserMessageForTitle = null;
+            }
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            PopulateSessionComboBox();
+            RefreshHistoryUI();
+            return true;
+        }
+
+        /// <summary>
+        /// 在可视化树中递归查找指定类型的后代元素。
+        /// </summary>
+        /// <param name="root">查找起点；为 null 时直接返回 null。</param>
+        /// <typeparam name="T">要查找的元素类型。</typeparam>
+        /// <returns>第一个命中的后代元素；未找到返回 null。</returns>
+        private static T? FindVisualDescendant<T>(DependencyObject? root) where T : DependencyObject
+        {
+            if (root == null) return null;
+
+            int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+                if (child is T match) return match;
+
+                var found = FindVisualDescendant<T>(child);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        #endregion
 
         private void ExportHistoryItem_Click(object sender, RoutedEventArgs e)
         {
@@ -1970,8 +2232,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     _activeSession.ApiHistory.Clear();
                     _activeSession.TreeDataJson = null;
-                    // 重置为空标题，展示层回退为本地化文案
-                    _activeSession.Title = string.Empty;
+                    // 用户显式命名过的会话保留名称：清空对话只清内容，
+                    // 抹掉名称与 issue #151「用自定义名称区分会话」的诉求相冲突；
+                    // 未命名的会话仍重置为空标题，展示层回退为本地化「新对话」。
+                    if (!_activeSession.IsUserRenamed)
+                        _activeSession.Title = string.Empty;
                 }
 
                 // 文件改动列表随会话清空：丢弃上一会话残留的待处理追踪
