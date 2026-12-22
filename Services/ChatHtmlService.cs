@@ -969,7 +969,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     ? filePaths![i]
                     : string.Empty;
                 string escapedPath = System.Net.WebUtility.HtmlEncode(path);
-                sb.Append($"<img class='attached-image-thumb' src=\"{escapedSrc}\" alt=\"{escapedName}\" title=\"{escapedName}\" data-path=\"{escapedPath}\" style=\"width:52px;height:52px;object-fit:cover;border-radius:4px;border:1px solid {p.Accent};cursor:pointer\" onclick=\"window.__openAttachment(this.getAttribute('data-path'))\" />");
+                // 按原始宽高比缩放（不裁剪、不变形）：固定高度、宽度自适应，超宽图用 max-width 限幅，
+                // object-fit:contain 保证即使被 max-width 截住也只留白不拉伸。
+                sb.Append($"<img class='attached-image-thumb' src=\"{escapedSrc}\" alt=\"{escapedName}\" title=\"{escapedName}\" data-path=\"{escapedPath}\" style=\"height:96px;width:auto;max-width:200px;object-fit:contain;border-radius:4px;border:1px solid {p.Accent};cursor:pointer\" onclick=\"window.__openAttachment(this.getAttribute('data-path'))\" />");
             }
             sb.Append("</div>");
             return sb.ToString();
