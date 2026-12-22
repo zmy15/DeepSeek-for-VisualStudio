@@ -101,11 +101,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
 
             string commonLineRange = GetStringArg(args, "lineRange");
 
-            // 预校验全部替换项指向同一文件；校验通过前不做任何写入，
-            // 避免多文件调用在应用中途被拒绝后留下“改了一半”的状态。
+            // 收集全部替换项并按解析后的文件路径分组（可跨多个文件）；
+            // 校验通过前不做任何写入，避免中途失败后留下“改了一半”的状态。
             var pending = new List<(string FilePath, Dictionary<string, JsonElement> Args, string LineRange)>();
+            var targetFiles = new List<string>(); // 保持首次出现顺序，供回滚与状态快照输出
+            var targetFileSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int invalidCount = 0;
-            string? targetFile = null;
             foreach (var item in element.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
@@ -128,15 +129,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                 }
 
                 string resolvedPath = ResolvePath(filePath, workspaceRoot);
-                if (targetFile == null)
-                {
-                    targetFile = resolvedPath;
-                }
-                else if (!string.Equals(
-                    targetFile, resolvedPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    return LocalizationService.Instance["tool.editVerify.verificationSingleTarget"];
-                }
+                if (targetFileSet.Add(resolvedPath))
+                    targetFiles.Add(resolvedPath);
 
                 string itemLineRange = GetStringArg(singleArgs, "lineRange");
                 pending.Add((
@@ -151,21 +145,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
             int successCount = 0;
             int failCount = invalidCount;
 
-            // 捕获批量前快照，任一条替换失败时整体回滚，让 AI 面对的是确定状态而非部分生效。
-            string? before = targetFile == null
-                ? null
-                : await _singleReplacer.ReadCurrentContentAsync(targetFile);
+            // 捕获批量前每个目标文件的快照，任一条替换失败时逐文件整体回滚，
+            // 让 AI 面对的是确定状态而非部分生效。
+            var snapshots = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in targetFiles)
+                snapshots[path] = await _singleReplacer.ReadCurrentContentAsync(path);
 
-            if (before != null)
+            // 用各自文件的替换前内容统一预检 lineRange，越界时不写入任何文件直接失败。
+            foreach (var (filePath, _, lineRange) in pending)
             {
-                for (int i = 0; i < pending.Count; i++)
-                {
-                    var rangeResult = ReplaceStringInFileTool.ResolveSearchRange(
-                        before.Replace("\r\n", "\n").Replace("\r", "\n"),
-                        pending[i].LineRange);
-                    if (!rangeResult.Success)
-                        return rangeResult.Error!;
-                }
+                string? before = snapshots[filePath];
+                if (before == null)
+                    continue;
+
+                var rangeResult = ReplaceStringInFileTool.ResolveSearchRange(
+                    before.Replace("\r\n", "\n").Replace("\r", "\n"),
+                    lineRange);
+                if (!rangeResult.Success)
+                    return rangeResult.Error!;
             }
 
             foreach (var (filePath, singleArgs, lineRange) in pending)
@@ -180,22 +177,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
             string summary = $"multi_replace_string_in_file: success {successCount}, fail {failCount}";
             string detail = summary + "\n" + string.Join("\n", results);
 
-            if (failCount > 0 || targetFile == null)
+            if (failCount > 0 || targetFiles.Count == 0)
             {
-                if (targetFile != null && before != null)
+                // 逐文件回滚到批量前的快照；单个文件回滚异常不阻断其它文件。
+                foreach (string path in targetFiles)
                 {
+                    string? before = snapshots[path];
+                    if (before == null)
+                        continue;
+
                     try
                     {
-                        await _singleReplacer.RestoreFileContentAsync(targetFile, before);
+                        await _singleReplacer.RestoreFileContentAsync(path, before);
                     }
                     catch (Exception ex)
                     {
-                        detail += "\n" + $"Rollback failed: {ex.Message}";
+                        detail += "\n" + $"Rollback failed: {Path.GetFileName(path)} — {ex.Message}";
                     }
                 }
 
-                if (targetFile != null)
-                    detail += "\n" + await _singleReplacer.BuildCurrentStateSnapshotAsync(targetFile);
+                foreach (string path in targetFiles)
+                    detail += "\n" + await _singleReplacer.BuildCurrentStateSnapshotAsync(path);
                 return detail;
             }
 

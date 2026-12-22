@@ -434,7 +434,7 @@ public class ReplaceStringInFileToolTests
     }
 
     [Fact]
-    public async Task MultiReplaceStringInFile_RejectsMultipleFilesBeforeApplyingAnyChange()
+    public async Task MultiReplaceStringInFile_ReplacesAcrossMultipleFiles()
     {
         string temp1 = Path.Combine(
             Path.GetTempPath(), $"multi-replace-a-{Guid.NewGuid():N}.cs");
@@ -456,9 +456,43 @@ public class ReplaceStringInFileToolTests
 
             string result = await new MultiReplaceStringInFileTool().ExecuteAsync(args, workspaceRoot: null);
 
-            result.Should().StartWith("Error: ");
-            File.ReadAllText(temp1).Should().Contain("one").And.NotContain("new one");
-            File.ReadAllText(temp2).Should().Contain("two").And.NotContain("new two");
+            result.Should().Contain("success 2, fail 0");
+            File.ReadAllText(temp1).Should().Be("new one\n");
+            File.ReadAllText(temp2).Should().Be("new two\n");
+        }
+        finally
+        {
+            if (File.Exists(temp1)) File.Delete(temp1);
+            if (File.Exists(temp2)) File.Delete(temp2);
+        }
+    }
+
+    [Fact]
+    public async Task MultiReplaceStringInFile_RollsBackAllFilesWhenAnyReplacementFails()
+    {
+        string temp1 = Path.Combine(
+            Path.GetTempPath(), $"multi-replace-rb-a-{Guid.NewGuid():N}.cs");
+        string temp2 = Path.Combine(
+            Path.GetTempPath(), $"multi-replace-rb-b-{Guid.NewGuid():N}.cs");
+        File.WriteAllText(temp1, "alpha\n", Encoding.UTF8);
+        File.WriteAllText(temp2, "beta\n", Encoding.UTF8);
+
+        try
+        {
+            var args = ParseArgs(JsonSerializer.Serialize(new
+            {
+                replacements = new[]
+                {
+                    new { filePath = temp1, oldString = "alpha", newString = "new alpha" },
+                    new { filePath = temp2, oldString = "missing", newString = "x" },
+                },
+            }));
+
+            string result = await new MultiReplaceStringInFileTool().ExecuteAsync(args, workspaceRoot: null);
+
+            result.Should().Contain("success 1, fail 1");
+            File.ReadAllText(temp1).Should().Be("alpha\n");
+            File.ReadAllText(temp2).Should().Be("beta\n");
         }
         finally
         {
