@@ -1635,6 +1635,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (HistoryListBox == null || _sessionsContainer == null) return;
 
+                // 存量数据兑底：旧版本可能在 KnownGroups 里遗留已无会话使用的空分组，
+                // 每次刷新清一次；确有改动才重新写盘，避免频繁保存。
+                if (PruneUnusedKnownGroups())
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+
                 // 容错：筛选标签已不存在于任何会话时（标签被删除、会话被删光），
                 // 必须自动退回「全部」，否则列表会一直空着且没有入口退出该状态。
                 if (_activeTagFilter != null)
@@ -2415,7 +2420,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             var L = LocalizationService.Instance;
             string confirm = L.Format("history.deleteGroupConfirm", normalized);
+            // 必须显式传 owner：本方法由右键菜单（ContextMenu）触发，不传 owner 时 WPF 取当前活动
+            // 窗口（即菜单的 Popup 窗口）作 owner，菜单关闭销毁窗口时确认框会被一并带走（一闪而过）。
             var result = System.Windows.MessageBox.Show(
+                Window.GetWindow(this),
                 confirm,
                 L["history.groupContextDelete"],
                 System.Windows.MessageBoxButton.YesNo,
@@ -2484,8 +2492,45 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     known.Add(normalized);
             }
 
+            // 最后一个会话移走后，原分组变成空分组：自动从 KnownGroups 移除。
+            PruneUnusedKnownGroups();
+
             ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             RefreshHistoryUI();
+        }
+
+        /// <summary>
+        /// 清理 KnownGroups 中已没有任何会话使用的空分组，并同步移除它们的折叠状态。
+        /// </summary>
+        /// <returns>确实移除了空分组返回 true。</returns>
+        private bool PruneUnusedKnownGroups()
+        {
+            if (_sessionsContainer?.KnownGroups == null || _sessionsContainer.KnownGroups.Count == 0)
+                return false;
+
+            // 以会话实际引用的分组为准（规范化后忽略大小写比较），名字未命中的即空分组。
+            var usedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                string? normalized = SessionLabelRules.NormalizeGroup(session.Group);
+                if (normalized != null) usedGroups.Add(normalized);
+            }
+
+            int removed = _sessionsContainer.KnownGroups.RemoveAll(
+                g => SessionLabelRules.NormalizeGroup(g) is not string normalized || !usedGroups.Contains(normalized));
+            if (removed == 0) return false;
+
+            // 空分组对应的折叠状态一并清掉（保留「未分组」的折叠键）：
+            // 同名分组以后重建时不会莫名其妙处于折叠状态。
+            foreach (string key in _collapsedGroups
+                .Where(k => !string.Equals(k, SessionLabelRules.UngroupedKey, StringComparison.OrdinalIgnoreCase)
+                            && !usedGroups.Contains(k))
+                .ToList())
+            {
+                _collapsedGroups.Remove(key);
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -2505,7 +2550,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 names.Add(normalized);
             }
 
-            // KnownGroups 里可能包含已无会话使用的空分组，也要列出来供选择。
+            // 先取 KnownGroups（历史上显式创建过的分组），再补上现存会话里出现过的分组；
+            // 空分组已由 PruneUnusedKnownGroups 清理，两者合并去重后即「编辑分组」子菜单的可选项。
             if (_sessionsContainer.KnownGroups != null)
             {
                 foreach (string known in _sessionsContainer.KnownGroups)
@@ -2854,6 +2900,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (!known.Any(g => string.Equals(g, newGroup, StringComparison.OrdinalIgnoreCase)))
                     known.Add(newGroup);
             }
+
+            // 原分组可能因这次编辑变空（最后一个会话被改走）：自动清掉空分组。
+            PruneUnusedKnownGroups();
 
             ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             RefreshHistoryUI();
@@ -3274,7 +3323,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 return;
             }
 
+            // 显式传 owner：确认框在历史浮层（Popup）内弹出，无 owner 时会被 Popup 窗口的关闭带走。
             var result = System.Windows.MessageBox.Show(
+                Window.GetWindow(this),
                 LocalizationService.Instance["chat.confirmDeleteConversation"] ?? "删除此对话？",
                 LocalizationService.Instance["chat.deleteConversation"] ?? "删除对话",
                 System.Windows.MessageBoxButton.YesNo,
@@ -3289,6 +3340,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _sessionsContainer.Sessions.Remove(target);
                     TryDeleteSessionMemory(target.Id);   // 新增：清理会话记忆
                 }
+                // 被删会话可能是某分组最后一个成员：自动清掉因此变空的分组。
+                PruneUnusedKnownGroups();
                 ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             }
             RefreshHistoryUI();
@@ -3480,6 +3533,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string deletedTitle = _activeSession.Title;
                 string deletedSessionId = _activeSession.Id;
                 _sessionsContainer.Sessions.Remove(_activeSession);
+                // 被删会话可能是某分组最后一个成员：自动清掉因此变空的分组。
+                PruneUnusedKnownGroups();
                 TryDeleteSessionMemory(deletedSessionId);
                 // 会话已删除，对应内存草稿一并丢弃，避免字典里留下访问不到的孤儿条目
                 DiscardSessionInputDraft(deletedSessionId);
