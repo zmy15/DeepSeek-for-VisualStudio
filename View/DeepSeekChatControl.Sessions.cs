@@ -1837,6 +1837,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>最近一次生成的顶部标签 chips（右键删除等场景直接复用，避免重算）。</summary>
         private List<TagChipItem> _lastTagChips = new();
 
+        /// <summary>
+        /// 是否已经排了一次「低优先级保存」的调度。
+        /// <para>
+        /// 用于合并连续操作（例如连续拖拽多个会话改分组）：前一次回调未执行前，
+        /// 后续请求直接合并进去，只序列化一次。
+        /// </para>
+        /// </summary>
+        private bool _sessionSaveScheduled;
+
         #endregion
 
         #region 会话拖拽改分组（把会话行拖到分组标题行上）
@@ -2493,10 +2502,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             // 最后一个会话移走后，原分组变成空分组：自动从 KnownGroups 移除。
+            // 必须在 RefreshHistoryUI 之前调用：否则它内部的存量兵底 prune 会再触发一次同步序列化。
             PruneUnusedKnownGroups();
 
-            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            // 先刷新界面，让用户立刻看到分组变化；保存排到这一帧渲染之后的低优先级回调，
+            // 避免同步序列化整个会话容器堵住重绘（拖拽松手后卡顿）。
             RefreshHistoryUI();
+            ScheduleSessionSave();
         }
 
         /// <summary>
@@ -2531,6 +2543,32 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// 把「保存会话容器」排到当前这一帧渲染之后的低优先级回调里执行。
+        /// <para>
+        /// 为什么不直接调 <see cref="ChatPersistenceService.SaveSessionsInBackground"/>：
+        /// 它只把写盘放到后台，JSON 序列化仍在调用线程（SessionsContainer 无锁，刻意留在 UI 线程）；
+        /// 一次松手改分组就同步序列化整个容器，会让 WPF 来不及重绘，表现为「松手后卡一下才看到新分组」。
+        /// 改用 DispatcherPriority.Background（低于 Render）能保证先把新的分组列表画出来再序列化。
+        /// </para>
+        /// <para>
+        /// 同一时刻只排一次：连续拖拽多个会话时后续请求直接合并进已排的那次，只序列化一次。
+        /// 也不要把序列化丢到后台线程：SessionsContainer 无锁，会和 UI 线程的写入竞态。
+        /// </para>
+        /// </summary>
+        private void ScheduleSessionSave()
+        {
+            if (_sessionSaveScheduled) return;
+            _sessionSaveScheduled = true;
+
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _sessionSaveScheduled = false;
+                if (_sessionsContainer != null)
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            }), System.Windows.Threading.DispatcherPriority.Background);
         }
 
         /// <summary>
@@ -2902,10 +2940,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             // 原分组可能因这次编辑变空（最后一个会话被改走）：自动清掉空分组。
+            // 必须在 RefreshHistoryUI 之前调用：否则它内部的存量兵底 prune 会再触发一次同步序列化。
             PruneUnusedKnownGroups();
 
-            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            // 先刷新界面再低优先级保存，避免回车/失焦提交时同步序列化整个容器造成卡顿。
             RefreshHistoryUI();
+            ScheduleSessionSave();
         }
 
         /// <summary>提交会话行标签编辑（逗号分隔）并持久化。</summary>
