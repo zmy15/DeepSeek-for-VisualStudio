@@ -61,6 +61,7 @@
 	"═══ Settings Labels ═══": "═══ Settings Labels ═══",
 	"agent.edit.autoBuildDisabledByUser": "根据您的要求，已跳过自动验证。可手动 @build 触发。",
 	"agent.edit.autoBuildDisabledSkip": "已跳过自动验证（设置中已关闭\u0027代码修改后自动验证\u0027），可手动 @build 触发。",
+	"chat.append.attachments": "附件: {0}",
 	"chat.append.cancelTip": "取消编辑",
 	"chat.append.editTip": "编辑此条追加消息",
 	"chat.append.meta": "{0} · 模型: {1}",

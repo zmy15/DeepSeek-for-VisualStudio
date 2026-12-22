@@ -61,6 +61,7 @@
 	"═══ Settings Labels ═══": "═══ Settings Labels ═══",
 	"agent.edit.autoBuildDisabledByUser": "Automatic verification was skipped as you requested. Use @build to trigger it manually.",
 	"agent.edit.autoBuildDisabledSkip": "Automatic verification is skipped because 'Auto-verify after code changes' is disabled. Use @build to trigger it manually.",
+	"chat.append.attachments": "Attachments: {0}",
 	"chat.append.cancelTip": "Cancel editing",
 	"chat.append.editTip": "Edit this appended message",
 	"chat.append.meta": "{0} · Model: {1}",
