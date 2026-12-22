@@ -766,40 +766,34 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
-        /// 使用当前 Agent 的补全通道发起一次不带工具的 LLM 总结调用（结果不落库）。
+        /// 使用当前 Agent 的补全通道发起一次子任务总结调用（结果不落库）。
+        /// <para>
+        /// 消息由调用方通过 <see cref="ConversationContextManager.BuildApiMessagesWithSubTaskPrompt"/> 构建：
+        /// 复用主对话前缀（稳定 system + 动态块 + 完整历史）后追加 [user 提示][system 指令]，
+        /// 与记忆提取同构，从而命中 DeepSeek Prefix Cache；走只读工具循环保持 tool_choice 与工具集
+        /// 与主请求一致，且不传 maxTokens（不限制输出 token）。
+        /// </para>
         /// </summary>
-        /// <param name="agent">提供 LLM 通道的 Agent 实例（调用其 CallAiWithMessagesAsync）。</param>
-        /// <param name="transcript">本轮工具循环的文本化记录。</param>
+        /// <param name="agent">提供 LLM 通道的 Agent 实例（调用其 CallAiWithReadOnlyToolLoopAsync）。</param>
+        /// <param name="messages">已构建好的子任务消息（原上下文 + 尾部提示词）。</param>
         /// <param name="cancellationToken">超时用取消令牌（调用方配 15 秒）。</param>
         /// <returns>总结文本；模型返回空或调用失败时返回 null。</returns>
         private async Task<string?> CallTurnToolLoopSummaryAsync(
             BaseAgent agent,
-            string transcript,
+            List<ChatApiMessage> messages,
             CancellationToken cancellationToken)
         {
-            if (agent == null || string.IsNullOrWhiteSpace(transcript)) return null;
-
-            string prompt = AiPrompts.BuildTurnToolLoopSummaryPrompt(transcript);
-            if (string.IsNullOrWhiteSpace(prompt)) return null;
-
-            string model = GetEffectiveModel();
-            if (string.IsNullOrWhiteSpace(model)) return null;
-
-            var messages = new List<ChatApiMessage>
-            {
-                new ChatApiMessage { Role = "user", Content = prompt }
-            };
+            if (agent == null || messages == null || messages.Count == 0) return null;
 
             try
             {
-                string reply = await agent.CallAiWithMessagesAsync(
+                // 与记忆提取一致：保持 tool_choice="auto" 与完整工具集以命中前缀缓存；
+                // 不传 maxTokens 即不限制输出；子任务提示与返回不写入历史
+                string reply = await agent.CallAiWithReadOnlyToolLoopAsync(
                     messages,
                     cancellationToken,
-                    maxTokens: 512,
                     temperature: 0.3,
-                    model: model,
-                    thinkingEnabled: false,
-                    includeTools: false);
+                    persistToHistory: false);
                 return string.IsNullOrWhiteSpace(reply) ? null : reply.Trim();
             }
             catch (OperationCanceledException)
@@ -835,13 +829,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string transcript = BuildTurnToolLoopTranscript(manager, turnIndex);
                 if (string.IsNullOrWhiteSpace(transcript)) return;
 
+                // 在调用线程（主线程）构建子任务消息：复用完整上下文前缀以命中 Prefix Cache，
+                // 同时避免后台线程读取 _entries 与主流程写入产生竞态
+                var messages = manager.BuildApiMessagesWithSubTaskPrompt(
+                    AiPrompts.TurnToolLoopSummaryUserPrompt,
+                    AiPrompts.TurnToolLoopSummarySystemPrompt);
+                if (messages == null || messages.Count == 0) return;
+
                 // fire-and-forget：不阻塞轮次收尾，也不把总结提示词落库
                 _ = Task.Run(async () =>
                 {
                     try
                     {
                         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                        string? summary = await CallTurnToolLoopSummaryAsync(agent, transcript, cts.Token).ConfigureAwait(false);
+                        string? summary = await CallTurnToolLoopSummaryAsync(agent, messages, cts.Token).ConfigureAwait(false);
                         if (string.IsNullOrWhiteSpace(summary)) return; // 失败降级：不折叠
 
                         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
