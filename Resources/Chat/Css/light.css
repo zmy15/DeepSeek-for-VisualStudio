@@ -149,3 +149,9 @@ ul,ol{padding-left:22px;margin:6px 0}li{margin:2px 0}blockquote{border-left:3px 
 .user-msg-preview-body{font-size:11px;color:#666666;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .user-msg-flash{border-radius:8px;animation:user-msg-flash-anim 1.2s ease-out}
 @keyframes user-msg-flash-anim{0%{background-color:rgba(0,120,212,.18)}100%{background-color:transparent}}
+/* ── “加载更早的消息”按钮（ChatHtmlService.BuildLoadEarlierButtonHtml 生成）──
+   .msg-action-btn 默认 opacity:0，只靠 .msg-wrapper:hover 才显形；该按钮不在 .msg-wrapper 内，
+   必须单独覆盖为常显，否则用户滚到窗口顶部也看不到入口。 */
+#load-earlier-wrap{text-align:center;padding:8px 0;margin-top:4px}
+#load-earlier-btn.msg-action-btn{opacity:1;border:1px solid #ccc;border-radius:6px;background:transparent;color:#666;cursor:pointer;padding:4px 14px;font-size:11px;min-height:26px;line-height:1.4;box-sizing:border-box}
+#load-earlier-btn.msg-action-btn:hover{background:#e8e8e8;color:#333;border-color:#bbb}
