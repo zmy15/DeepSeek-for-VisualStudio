@@ -481,6 +481,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
         // ── 树状对话结构 ──
         private ConversationTree? _tree;
 
+        /// <summary>上次同步给 BuiltInToolService 的对话分支键，用于避免重复归零轮次。</summary>
+        private string? _lastSyncedBranchKey;
+
         private ContextCompressorService? _compressorService;
         private MemoryService? _memoryService;
         private bool _isGenerating;

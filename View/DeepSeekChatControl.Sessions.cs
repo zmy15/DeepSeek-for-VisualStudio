@@ -143,6 +143,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ResetConversationElapsedTimer();
             ResetActiveAgentToAsk();
             _builtInToolService?.ResetConversationState();
+            ResetSyncedBranchKey();
 
             // ── 初始化新树 ──
             _tree = new ConversationTree();
@@ -173,6 +174,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _builtInToolService.CurrentSessionId = _activeSession?.Id;
             _builtInToolService.CurrentSolutionPath = _solutionPath;
             _builtInToolService.ResetConversationState();
+            // 服务侧分支键已随 ResetConversationState 清空，控件侧同步清空避免下次误判「未变化」
+            ResetSyncedBranchKey();
         }
 
         /// <summary>
@@ -4062,6 +4065,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 ResetActiveAgentToAsk();
                 ResetFileChangeTrackingForConversationSwitch();
                 _builtInToolService?.ResetConversationState();
+                ResetSyncedBranchKey();
 
                 // ── 重置树 ──
                 _tree = new ConversationTree();

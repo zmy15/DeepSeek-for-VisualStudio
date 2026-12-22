@@ -212,6 +212,7 @@ public class BuiltInToolServiceTests
         var service = new BuiltInToolService();
         var path = Path.Combine(Path.GetTempPath(), "agent-round-reset-test.cs");
         service.CurrentRound = 987;
+        service.CurrentBranchKey = "branch-1";
         service.UpdateFileReadCache(new[]
         {
             new KeyValuePair<string, string>(path, "cached content"),
@@ -220,6 +221,7 @@ public class BuiltInToolServiceTests
         service.ResetConversationState();
 
         service.CurrentRound.Should().Be(0);
+        service.CurrentBranchKey.Should().BeNull();
         service.GetFileReadCacheSnapshot().Should().BeEmpty();
     }
 

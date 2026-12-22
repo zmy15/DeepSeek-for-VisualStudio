@@ -10,6 +10,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
     /// - FullContent 始终存储完整文件内容（无行号前缀），用于磁盘变更检测。
     /// - ReadRanges 追踪 AI 已被服务的行范围，避免同一范围重复读取，但允许不同范围的合法读取。
     /// - 轮数过期后清空 ReadRanges，允许全部重读。
+    /// - BranchKey 记录条目所属的对话分支，跨分支时无需等满轮数即判过期。
     /// </summary>
     public struct FileReadCacheEntry
     {
@@ -19,8 +20,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
         /// <summary>已读行范围列表（1-based，闭区间）。新请求范围若完全被已有范围覆盖则拦截，否则放行并追加。</summary>
         public List<(int Start, int End)> ReadRanges;
 
-        /// <summary>上次读取时的 API 请求轮次号（0 表示未在工具循环中读取）</summary>
+        /// <summary>上次读取时的分支内 API 请求轮次号（0 表示未在工具循环中读取）；分支切换后重新从 0 起算</summary>
         public int LastReadRound;
+
+        /// <summary>上次读取时所在的对话分支键（ConversationTree.ActiveLeaf.Id）；为空表示旧快照/未同步场景，按纯轮数回退判定</summary>
+        public string? BranchKey;
 
         /// <summary>分页文档缓存对应的源文件最后写入时间（UTC ticks）。</summary>
         public long SourceLastWriteUtcTicks;

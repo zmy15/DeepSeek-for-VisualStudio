@@ -128,6 +128,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             // MaxToolCallRounds is a per-Agent-invocation limit. The global
             // CurrentRound is only a cache-age offset and must not consume the
             // next request's safety budget.
+            // 注：CurrentRound 语义为「当前对话分支内轮次」，分支切换时由
+            // BuiltInToolService.EnterBranch 归零，因此本行 cacheRoundOffset 自然取 0，
+            // 新分支内轮次从 1 起重新递增。
             int round = 0;
             // 本轮工具循环中直传图片的临时文件批次令牌；每次请求发送成功后清理。
             var visionBatchTokens = new List<string>();
@@ -221,6 +224,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 CurrentActivity = LocalizationService.Instance.Format("agent.currentActivity.waitingModel", round);
 
                 // ── 同步当前轮次到文件读取缓存，用于轮数过期策略 ──
+                //     CurrentRound 为分支内轮次：分支切换时服务侧已归零，此处按
+                //     cacheRoundOffset + round 单调推进（含 int.MaxValue 溢出保护）
                 if (BuiltInTools != null)
                 {
                     int cacheRound = cacheRoundOffset > int.MaxValue - round
