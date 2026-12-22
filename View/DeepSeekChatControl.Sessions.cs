@@ -826,8 +826,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
             try
             {
                 if (agent == null || manager == null || turnIndex <= 0) return;
-                // 纯文本轮不触发总结调用；已折叠轮次（幂等）直接跳过
-                if (!manager.TurnHasToolLoop(turnIndex) || manager.IsTurnFolded(turnIndex)) return;
+
+                // ── 整轮尚未结束（仍有待用户确认/待继续的 Handoff）时不折叠 ──
+                //     Handoff 链不新开 ContextManager 轮次（BeginAgentTurn 只换 UI turn id，
+                //     不调用 AddUserMessage），Ask→Plan→Edit→Ask 共用同一个 TurnIndex。
+                //     若在 Plan 阶段以 ShowContinueOn 中断收尾时就折叠，该轮后续追加的
+                //     Edit 工具循环与注入条目会落在折叠之后，又因 IsTurnFolded 幂等返回而
+                //     永远无法隐藏（表现为总结之后仍残留整段工具循环与注入内容）。
+                //     因此存在待继续的 Handoff 时推迟折叠，等链尾那次收尾再做总结与隐藏。
+                if (_pendingHandoff != null) return;
+
+                // 纯文本轮不触发总结调用；已折叠且无新增可回放工具循环时（幂等）直接跳过。
+                // TurnHasToolLoop 只统计仍在回放的条目，因此 Handoff 后续阶段追加的
+                // 新工具循环会让它重新返回 true，从而触发增量折叠。
+                if (!manager.TurnHasToolLoop(turnIndex)) return;
 
                 string transcript = BuildTurnToolLoopTranscript(manager, turnIndex);
                 if (string.IsNullOrWhiteSpace(transcript)) return;

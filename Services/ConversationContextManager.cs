@@ -1295,10 +1295,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         #region Core API — 轮次工具循环折叠
 
         /// <summary>
-        /// 判断指定轮次是否包含可折叠的工具循环记录（即存在 assistant 携带 ToolCalls 的条目）。
+        /// 判断指定轮次是否包含可折叠的工具循环记录（存在于回放中的 assistant 携带 ToolCalls 的条目）。
         /// </summary>
         /// <param name="turnIndex">轮次序号（1-based，对应 <see cref="ContextEntry.TurnIndex"/>）。</param>
-        /// <returns>true 表示该轮存在工具循环，需要触发总结与折叠；纯文本轮返回 false。</returns>
+        /// <returns>true 表示该轮仍有参与回放的工具循环，需要触发总结与折叠；纯文本轮或已折叠且无新增时返回 false。</returns>
+        /// <remarks>
+        /// 只统计 <c>Replay == true</c> 的条目：折叠后被隐藏的记录不再算数，
+        /// 但 Handoff 后续阶段在同一 TurnIndex 追加的新工具循环仍会返回 true，
+        /// 从而能触发「增量折叠」。
+        /// </remarks>
         public bool TurnHasToolLoop(int turnIndex)
         {
             if (turnIndex <= 0) return false;
@@ -1306,7 +1311,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             for (int i = 0; i < _entries.Count; i++)
             {
                 var entry = _entries[i];
-                if (entry == null || entry.TurnIndex != turnIndex)
+                if (entry == null || entry.TurnIndex != turnIndex || !entry.Replay)
                     continue;
 
                 if (entry.HasToolCalls || entry.ToolCalls is { Count: > 0 })
@@ -1463,6 +1468,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (string.IsNullOrWhiteSpace(text))
                     return false;
 
+                // 折叠总结条目本身不是注入：增量折叠时它已存在且参与回放，必须保留
+                if (text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+                    return false;
+
                 string prefix = LocalizationService.Instance["system.agent.currentUserQuestionPrefix"];
                 if (string.IsNullOrWhiteSpace(prefix))
                     return false;
@@ -1488,7 +1497,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         /// <param name="turnIndex">轮次序号（1-based）。</param>
         /// <param name="summaryText">由外部 LLM 生成的本轮工具循环总结文本，必须非空白。</param>
-        /// <returns>true 表示已完成折叠；false 表示无需折叠（该轮无工具循环、已折叠、或当前正在压缩）。</returns>
+        /// <returns>
+        /// true 表示已完成折叠；false 表示无需折叠（该轮无可折叠条目、或当前正在压缩）。
+        /// </returns>
         /// <exception cref="ArgumentException"><paramref name="summaryText"/> 为 null 或空白时抛出。</exception>
         /// <remarks>
         /// 折叠不物理删除内存条目：把该轮的工具循环条目与轮内注入提示（步骤清单、步骤提示、
@@ -1509,9 +1520,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (_isCompressing)
                 return false;
 
-            // 幂等：该轮已存在折叠总结条目时直接跳过，避免重复插入总结。
-            if (IsTurnFolded(turnIndex))
-                return false;
+            // ── 增量折叠：已折叠轮次仍可再次折叠 ──
+            //     Handoff 链的后续阶段（如 Edit 步骤）会在同一 TurnIndex 继续追加工具循环与
+            //     注入条目（BeginAgentTurn 只换 UI turn id，不调用 AddUserMessage）。
+            //     这些条目同样必须被隐藏，否则折叠后的回放会残留整段工具循环。
+            //     增量折叠不插入第二条总结，而是把新总结并入既有总结条目，
+            //     保证回放恒为「user 原文 → 总结 → 最终输出」。
+            int existingSummaryIndex = FindFoldedTurnSummaryIndex(turnIndex);
 
             var targetIndexes = GetTurnToolLoopEntryIndexes(turnIndex);
             if (targetIndexes.Count == 0)
@@ -1520,6 +1535,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 1. 隐藏工具循环记录（退出回放，保留原文）──
             foreach (int idx in targetIndexes)
                 _entries[idx].Replay = false;
+
+            if (existingSummaryIndex >= 0)
+            {
+                var existingSummary = _entries[existingSummaryIndex];
+                string incrementSection = FoldedTurnSummaryPrefix + "\n" + summaryText.Trim();
+                existingSummary.Content = string.IsNullOrWhiteSpace(existingSummary.Content)
+                    ? incrementSection
+                    : existingSummary.Content + "\n\n" + incrementSection;
+
+                _cacheSnapshotEntryIndex = null;
+                RecalculateEstimatedTokens();
+
+                Logger.Info($"[ContextManager] 第 {turnIndex} 轮已增量折叠：隐藏 {targetIndexes.Count} 条新增记录，并入总结 {incrementSection.Length} 字");
+                return true;
+            }
 
             // ── 2. 定位总结插入点：该轮最后一条 user 条目之后 ──
             //     一轮 TurnIndex 内往往不止一条 user：用户需求之后还有 Handoff 目标提示、

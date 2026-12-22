@@ -245,6 +245,55 @@ public class ConversationContextManagerFoldTests
     }
 
     /// <summary>
+    /// 回归：折叠后同一 TurnIndex 又追加工具循环与注入（Handoff 后续阶段，如 Edit 步骤）时，
+    /// 应允许再次折叠隐藏新增条目并并入总结，回放仍只剩「user 原文 → 总结 → 最终输出」。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_AfterFold_AllowsIncrementalFoldForNewEntries()
+    {
+        var manager = BuildToolLoopTurn(out int turnIndex);
+        manager.FoldTurnToolLoop(turnIndex, "第一阶段总结").Should().BeTrue();
+
+        // 折叠后已无参与回放的工具循环
+        manager.TurnHasToolLoop(turnIndex).Should().BeFalse();
+
+        // 同一轮继续追加：注入提示 + 新一轮工具循环 + 新的最终输出
+        manager.AddCustomMessage("user", "本计划共 5 步（stepId 可用于 update_task_progress 精确定位）：\n1. a", turnIndex);
+        manager.AddCustomMessage("system", "> 身份边界提示：INCREMENTAL_HINT", turnIndex);
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_2", "run_tests", """{"filter":"abc"}"""),
+        });
+        manager.AddToolResult("call_2", "run_tests", "total=4 passed=4");
+        manager.AddAssistantMessage("第二阶段最终输出");
+
+        // 新增工具循环让 TurnHasToolLoop 重新为 true，可再次折叠
+        manager.TurnHasToolLoop(turnIndex).Should().BeTrue();
+        manager.FoldTurnToolLoop(turnIndex, "第二阶段总结").Should().BeTrue();
+
+        var all = manager.BuildApiMessages();
+        var history = all.Where(m => m.Role != "system").ToList();
+
+        history.Should().HaveCount(3);
+        history[0].Role.Should().Be("user");
+        history[0].Content.Should().Contain("请搜索并读取文件");
+        history[1].Role.Should().Be("user");
+        history[1].Content.Should().StartWith("[本轮工具调用总结]");
+        history[1].Content.Should().Contain("第一阶段总结");
+        history[1].Content.Should().Contain("第二阶段总结");
+        history[2].Role.Should().Be("assistant");
+        history[2].Content.Should().Be("第二阶段最终输出");
+
+        // 新增的工具循环与注入条目均已隐藏
+        history.Should().NotContain(m => m.Role == "tool");
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("本计划共 5 步"));
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("INCREMENTAL_HINT"));
+
+        // 无新增条目后再次折叠为 no-op
+        manager.FoldTurnToolLoop(turnIndex, "第三阶段总结").Should().BeFalse();
+    }
+
+    /// <summary>
     /// 纯文本轮（无工具调用）不应被判定为可折叠，历史保持不变。
     /// </summary>
     [Fact]
