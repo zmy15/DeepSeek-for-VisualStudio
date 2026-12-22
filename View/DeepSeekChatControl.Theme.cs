@@ -572,6 +572,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 isLight ? Color.FromRgb(0xD0, 0xD0, 0xD0) : Color.FromRgb(0x45, 0x45, 0x45));
             SetResourceBrush("HistoryMenuDisabledForegroundBrush",
                 isLight ? Color.FromRgb(0xA0, 0xA0, 0xA0) : Color.FromRgb(0x6D, 0x6D, 0x6D));
+            // 文件改动列表（ChangeFileListBox 条目模板与汇总行）：
+            // 条目模板里写死颜色会盖掉列表的继承前景，浅色主题下文件名几乎不可见，统一改走资源键。
+            SetResourceBrush("ChangeSummaryFileForegroundBrush",
+                isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
+            SetResourceBrush("ChangeSummaryItemHoverBrush",
+                isLight ? Color.FromRgb(0xE5, 0xF1, 0xFB) : Color.FromRgb(0x3C, 0x3C, 0x3C));
+            SetResourceBrush("ChangeSummaryAddedBrush",
+                isLight ? Color.FromRgb(0x2E, 0xA8, 0x7A) : Color.FromRgb(0x4E, 0xC9, 0xB0));
+            SetResourceBrush("ChangeSummaryRemovedBrush",
+                isLight ? Color.FromRgb(0xC0, 0x40, 0x40) : Color.FromRgb(0xE0, 0x78, 0x78));
         }
 
         /// <summary>用新画刷替换动态资源，确保已展开的弹出层立即刷新。</summary>
