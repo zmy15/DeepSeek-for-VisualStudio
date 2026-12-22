@@ -74,6 +74,51 @@ public class ConversationContextManagerFoldTests
     }
 
     /// <summary>
+    /// 回归：同一轮内存在多条 user 注入（用户需求 + Handoff/步骤提示等追加 prompt）时，
+    /// 折叠总结必须排在该轮最后一条 user 之后、最终输出之前，不能插在注入内容之前造成错序。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_WithMultipleUserInjections_SummaryGoesAfterLastUser()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("请搜索并读取文件");
+        int turnIndex = manager.CurrentTurnIndex;
+
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_1", "grep_search", """{"query":"abc"}"""),
+        });
+        manager.AddToolResult("call_1", "grep_search", "命中 3 处");
+
+        // 同轮尾部 user 注入（对账补写路径的真实位置：工具循环之后、最终输出之前）
+        manager.AddCustomMessage("user", "[当前任务目标] 后续注入指令", turnIndex);
+
+        manager.AddAssistantMessage("最终输出");
+
+        const string summary = "本轮调用 grep_search 定位到 3 处命中。";
+        manager.FoldTurnToolLoop(turnIndex, summary).Should().BeTrue();
+
+        var history = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
+
+        history.Should().HaveCount(4);
+        history[0].Role.Should().Be("user");
+        history[0].Content.Should().Contain("请搜索并读取文件");
+        // 注入内容在前，总结紧随其后（总结不得插到注入之前）
+        history[1].Role.Should().Be("user");
+        history[1].Content.Should().Contain("后续注入指令");
+        history[2].Role.Should().Be("user");
+        history[2].Content.Should().StartWith("[本轮工具调用总结]");
+        history[2].Content.Should().Contain(summary);
+        // 最终输出固定在总结之后
+        history[3].Role.Should().Be("assistant");
+        history[3].Content.Should().Be("最终输出");
+
+        // 工具循环记录仍然退出回放
+        history.Should().NotContain(m => m.Role == "tool");
+        history.Should().NotContain(m => m.ToolCalls != null && m.ToolCalls.Count > 0);
+    }
+
+    /// <summary>
     /// 折叠后把折叠前的发送列表再次对账，不应重新补写被隐藏的工具条目；
     /// 同时导出快照（落盘用）应已剔除这些隐藏条目，仅保留 user 原文 + 总结 + 最终输出。
     /// </summary>
@@ -100,6 +145,51 @@ public class ConversationContextManagerFoldTests
         exported.Entries.Should().NotContain(e => e.Role == "tool");
         exported.Entries.Should().NotContain(e => e.ToolCalls != null && e.ToolCalls.Count > 0);
         exported.Entries.Should().Contain(e => e.Content != null && e.Content.Contains("[本轮工具调用总结]"));
+    }
+
+    /// <summary>
+    /// 回归：折叠后由对账补写的轮内注入（步骤清单 / volatile 快照 / 步骤提示）必须插在该轮总结之前，
+    /// 维持「注入 → 总结 → 最终输出」；重复对账不再追加同内容注入，volatile 每轮至多一份。
+    /// </summary>
+    [Fact]
+    public void SyncSentMessagesToHistory_AfterFold_InsertsInjectionBeforeSummary_AndDedupes()
+    {
+        var manager = BuildToolLoopTurn(out int turnIndex);
+        manager.FoldTurnToolLoop(turnIndex, "本轮调用 grep_search 与 read_file。").Should().BeTrue();
+
+        // 折叠后的发送列表：基础历史 + 轮内注入（步骤清单、volatile 快照、步骤提示）
+        var sent = manager.BuildApiMessages();
+        const string overview = "本计划共 4 步（stepId 可用于 update_task_progress 精确定位）：\n1. a";
+        const string stepPrompt = "[当前任务目标] 当前步骤 (2/4)";
+        const string volatileBlock = "[Git Context]\nCurrent branch: main";
+        sent.Add(new ChatApiMessage { Role = "user", Content = overview });
+        sent.Add(new ChatApiMessage { Role = "system", Content = volatileBlock });
+        sent.Add(new ChatApiMessage { Role = "user", Content = stepPrompt });
+
+        manager.SyncSentMessagesToHistory(sent).Should().BeGreaterThan(0);
+
+        var history = manager.BuildApiMessages();
+        int overviewIndex = history.FindIndex(m => m.Role == "user"
+            && m.Content != null && m.Content.Contains("本计划共 4 步"));
+        int stepIndex = history.FindIndex(m => m.Role == "user"
+            && m.Content != null && m.Content.Contains("当前步骤 (2/4)"));
+        int summaryIndex = history.FindIndex(m => m.Role == "user"
+            && m.Content != null && m.Content.Contains("[本轮工具调用总结]"));
+        int finalIndex = history.FindIndex(m => m.Role == "assistant" && m.Content == "最终输出");
+
+        overviewIndex.Should().BeGreaterThanOrEqualTo(0, "步骤清单注入应进入回放");
+        stepIndex.Should().BeGreaterThanOrEqualTo(0, "步骤提示注入应进入回放");
+        summaryIndex.Should().BeGreaterThan(overviewIndex, "总结必须排在轮内注入之后");
+        summaryIndex.Should().BeGreaterThan(stepIndex, "总结必须排在轮内注入之后");
+        finalIndex.Should().BeGreaterThan(summaryIndex, "最终输出固定在总结之后");
+
+        // volatile 每轮至多一份
+        history.Count(m => m.Role == "system"
+            && m.Content != null && m.Content.StartsWith("[Git Context]", StringComparison.Ordinal))
+            .Should().Be(1);
+
+        // 重复对账不得再追加任何注入
+        manager.SyncSentMessagesToHistory(sent).Should().Be(0);
     }
 
     /// <summary>

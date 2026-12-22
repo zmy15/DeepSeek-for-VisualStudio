@@ -1135,14 +1135,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     continue;
                 }
 
-                // ── 尾部当前 user 提示去重 ──
-                //     Edit 步骤推进等路径（BuildContextAwareMessages 的 deduplicateCurrentUser=false）
-                //     每轮工具循环请求都会在发送列表尾部重新追加同一条「当前任务目标」提示；
-                //     对账游标此时已越过历史中的同内容条目，故会被误判为脱节消息并反复补写，
-                //     同一提示随工具轮数在历史里堆积多份（线上请求曾出现 12 份相同步骤提示，
-                //     占整个请求约 25%）。故对尾部 user 采用「内容已存在即视为已登记」：
-                //     不新增条目、不做同角色合并、cursor 不动。
-                if (i == lastUserSentIndex && IsDuplicateTailUserEntry(msg))
+                // ── user 提示去重（尾部 + 注入型）──
+                //     ① 尾部：Edit 步骤推进等路径（BuildContextAwareMessages 的
+                //        deduplicateCurrentUser=false）每轮工具循环请求都会在发送列表尾部重新追加
+                //        同一条「当前任务目标」提示；对账游标此时已越过历史中的同内容条目，
+                //        不跳过就会反复补写（线上请求曾出现 12 份相同步骤提示，占整个请求约 25%）。
+                //     ② 注入型：步骤清单 / 步骤提示等一次性提示插在最后一条 user 之前（非尾部），
+                //        游标错位时同样会被每步重新补写一份（曾出现 3 份「本计划共 4 步」）。
+                //        它们不带「本轮用户需求」前缀，据此与真实用户原文区分。
+                //     命中即视为已登记：不新增条目、不做同角色合并、cursor 不动。
+                if ((i == lastUserSentIndex || IsInjectedUserPrompt(msg))
+                    && IsDuplicateUserPromptEntry(msg))
                     continue;
 
                 // ── 同内容 system 提示不重复补写 ──
@@ -1169,6 +1172,41 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 //     使前缀缓存从其后全部失效。故同轮已有任一份 volatile 快照时不再补写。
                 if (isVolatile && HasVolatileSnapshotInCurrentTurn(msg.Content))
                     continue;
+
+                // ── 折叠轮次：轮内注入补写应插到该轮总结之前 ──
+                //     折叠只把工具循环收成一条总结，之后步骤推进才补写的轮内注入
+                //     （步骤清单、步骤提示、volatile 快照）若照常追加到末尾就会落在总结之后，
+                //     回放呈现「总结 → 后续注入」的错序。此处插到总结条目之前，
+                //     维持「注入 → 总结 → 最终输出」，并跳过同角色合并以免注入内容并入总结文本。
+                //     工具循环的 assistant/tool 脱节消息不参与：折叠隐藏条目仍在 _entries 中
+                //     参与匹配，不会走到这里。
+                bool isInjectionCandidate = string.Equals(msg.Role, "user", StringComparison.Ordinal)
+                    || string.Equals(msg.Role, "system", StringComparison.Ordinal);
+                int foldedSummaryIndex = isInjectionCandidate
+                    ? FindFoldedTurnSummaryIndex(currentTurn)
+                    : -1;
+                if (foldedSummaryIndex >= 0)
+                {
+                    if (TryCreateEntry(out var foldedTurnEntry,
+                        Role: msg.Role,
+                        Content: msg.Content,
+                        MultimodalContent: CloneContentParts(msg.MultimodalContent),
+                        ReasoningContent: msg.ReasoningContent,
+                        ToolCalls: CloneToolCalls(msg.ToolCalls),
+                        HasToolCalls: msg.ToolCalls is { Count: > 0 },
+                        ToolCallId: msg.ToolCallId,
+                        Name: msg.Name,
+                        TurnIndex: currentTurn,
+                        IsVolatileSnapshot: isVolatile,
+                        Replay: !isTailSystem))
+                    {
+                        // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，因此不传增量
+                        _history.InsertEntry(foldedSummaryIndex, foldedTurnEntry!);
+                        cursor = _entries.Count;
+                        appended++;
+                    }
+                    continue;
+                }
 
                 // ── 同角色合并：历史里不能出现相邻 user/assistant ──
                 //    tool 角色连续是正常的（多个工具结果相邻），不参与合并。
@@ -1276,6 +1314,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 查找指定轮次折叠总结条目在 <c>_entries</c> 中的下标。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>总结条目的下标；该轮未折叠时返回 -1。</returns>
+        private int FindFoldedTurnSummaryIndex(int turnIndex)
+        {
+            if (turnIndex <= 0)
+                return -1;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || entry.TurnIndex != turnIndex || !entry.Replay)
+                    continue;
+
+                // 与 IsTurnFolded 保持同一判定：只认参与回放的总结条目
+                if (!string.IsNullOrEmpty(entry.Content)
+                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
         }
 
         /// <summary>
@@ -1411,18 +1476,23 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             foreach (int idx in targetIndexes)
                 _entries[idx].Replay = false;
 
-            // ── 2. 定位总结插入点：该轮 user 原文条目之后、折叠条目之前 ──
-            //     保持回放顺序恒为「user 原文 → 总结 → 最终输出」。
+            // ── 2. 定位总结插入点：该轮最后一条 user 条目之后 ──
+            //     一轮 TurnIndex 内往往不止一条 user：用户需求之后还有 Handoff 目标提示、
+            //     步骤提示、总结指令等注入内容（同轮对账补写）。若插在「第一条 user 之后」，
+            //     总结就会排在这些注入之前，回放呈现「总结 → 后续注入」的错序。
+            //     因此取该轮最后一条可回放的 user 条目之后插入，保证恒为
+            //     「本轮全部 user 注入 → 总结 → 最终输出」。
             int insertIndex = -1;
             for (int i = 0; i < _entries.Count; i++)
             {
                 var entry = _entries[i];
                 if (entry != null
                     && entry.TurnIndex == turnIndex
+                    && entry.Replay
                     && string.Equals(entry.Role, "user", StringComparison.Ordinal))
                 {
+                    // 不 break：持续取最后一个命中，覆盖同轮的多条 user 注入
                     insertIndex = i + 1;
-                    break;
                 }
             }
             if (insertIndex < 0)
@@ -1501,12 +1571,40 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 判断尾部当前 user 提示是否已存在于历史中（同角色 + 归一化内容一致）。
-        /// 只用于阻止同一提示在每轮工具循环请求中被反复补写，不参与历史匹配游标推进。
+        /// 判断 user 消息是否为「注入型提示」（步骤清单、步骤提示等），而非真实用户需求原文。
         /// </summary>
-        /// <param name="msg">发送列表中的尾部 user 消息。</param>
+        /// <param name="msg">发送列表中的消息。</param>
+        /// <returns>
+        /// true 表示 user 角色且不带「本轮用户需求」前缀（注入型提示）；
+        /// false 表示真实用户原文或非 user 角色。
+        /// </returns>
+        private static bool IsInjectedUserPrompt(ChatApiMessage msg)
+        {
+            if (!string.Equals(msg.Role, "user", StringComparison.Ordinal))
+                return false;
+
+            // 真实用户原文在落库与发送时都带「本轮用户需求」前缀，无前缀者只可能是注入型提示
+            string prefix = LocalizationService.Instance["system.agent.currentUserQuestionPrefix"];
+            if (string.IsNullOrWhiteSpace(prefix))
+                return false;
+
+            string? text = msg.Content;
+            if (string.IsNullOrEmpty(text) && msg.MultimodalContent is { Count: > 0 })
+                text = msg.MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
+
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            return !text!.Trim().StartsWith(prefix, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 判断 user 提示是否已存在于历史中（同角色 + 归一化内容一致）。
+        /// 用于阻止同一提示在每轮工具循环请求中被反复补写，不参与历史匹配游标推进。
+        /// </summary>
+        /// <param name="msg">发送列表中的 user 消息（尾部提示或注入型提示）。</param>
         /// <returns>true 表示历史中已有同内容 user 条目，对账时不应再补写。</returns>
-        private bool IsDuplicateTailUserEntry(ChatApiMessage msg)
+        private bool IsDuplicateUserPromptEntry(ChatApiMessage msg)
         {
             if (!string.Equals(msg.Role, "user", StringComparison.Ordinal)) return false;
 
@@ -1616,6 +1714,31 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             => ChatMessageCloner.CloneToolCalls(toolCalls);
 
         /// <summary>
+        /// 判断指定轮次是否已存在 volatile 快照条目（固化快照或对账补写）。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>true 表示该轮已有 volatile 快照条目。</returns>
+        private bool HasVolatileSnapshotInTurn(int turnIndex)
+        {
+            if (turnIndex < 0)
+                return false;
+
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                var entry = _entries[i];
+                if (entry == null || entry.TurnIndex != turnIndex)
+                    continue;
+                // 按「是否属于 volatile 快照」判重，而非逐字相等：IDE Context 含 Active File/Cursor、
+                // Git Context 含 HEAD，每次请求文本都不同，逐字比较恒为不等，
+                // 同一轮会反复固化多份内容各异的 system 块。
+                if (entry.IsVolatileSnapshot || IsVolatileSnapshotContent(entry.Content))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// 判断当前轮次（最近一条真实 user 所在轮）是否已存在 volatile 快照条目
         /// （含固化快照与对账补写）。
         ///
@@ -1634,19 +1757,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (currentTurn < 0)
                 return false;
 
-            for (int i = _entries.Count - 1; i >= 0; i--)
-            {
-                var entry = _entries[i];
-                if (entry.TurnIndex != currentTurn)
-                    continue;
-                // 按「是否属于 volatile 快照」判重，而非逐字相等：IDE Context 含 Active File/Cursor、
-                // Git Context 含 HEAD，每次请求文本都不同，逐字比较恒为不等，
-                // 同一轮会反复固化多份内容各异的 system 块。
-                if (IsVolatileSnapshotContent(entry.Content))
-                    return true;
-            }
-
-            return false;
+            return HasVolatileSnapshotInTurn(currentTurn);
         }
 
         /// <summary>
@@ -2030,12 +2141,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return false;
 
             int turnIndex = _entries[lastUserIndex].TurnIndex;
-            if (lastUserIndex > 0)
-            {
-                var previous = _entries[lastUserIndex - 1];
-                if (previous.IsVolatileSnapshot && previous.TurnIndex == turnIndex)
-                    return false;
-            }
+            // ── 同轮已有 volatile 快照即不再新增 ──
+            //     原实现只看「最后一个 user 的前一条」是否相邻的 volatile 同轮条目，
+            //     但步骤推进时中间会插入 user 注入（步骤清单 / 步骤提示），相邻关系被打破，
+            //     同轮就会重复固化出多份快照。改为按轮次整体判重，与对账路径共用同一语义。
+            if (HasVolatileSnapshotInTurn(turnIndex))
+                return false;
 
             var snapshotEntry = CreateEntry(
                 Role: "system",
