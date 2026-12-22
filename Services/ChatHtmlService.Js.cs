@@ -142,6 +142,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             => WebAssetLoader.GetJs("auto-scroll");
 
         /// <summary>
+        /// 用户消息定位条：页面左侧刻度条 + 悬停摘要预览 + 点击跳转到该消息。
+        /// 正文已外移至 <c>Resources\Chat\Js\user-message-rail.js</c>。
+        /// </summary>
+        private static string BuildUserMessageRailJs()
+            => WebAssetLoader.GetJs("user-message-rail");
+
+        /// <summary>
         /// 声明 window.__appendMessageHtml 函数，用于增量追加新消息到页面。
         /// </summary>
         private static string BuildAppendMessageJsFunction()

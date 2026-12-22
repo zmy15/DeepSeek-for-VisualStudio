@@ -1924,6 +1924,7 @@ return "<!DOCTYPE html><html lang='" + htmlLang + "' data-theme='" + (isLight ? 
        autoScrollJs +
        BuildAppendMessageJsFunction() +
        BuildRetryEditJsFunctions() +
+       BuildUserMessageRailJs() +
        BuildRenderMathJsFunction() +
        BuildRenderMermaidJsFunction() +
        "window.__wireSvgDiagramPreviews(document.getElementById('chat-container'));" +

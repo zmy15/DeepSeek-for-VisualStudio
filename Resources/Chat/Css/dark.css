@@ -137,3 +137,15 @@ ul,ol{padding-left:22px;margin:6px 0}li{margin:2px 0}blockquote{border-left:3px 
 .file-delete-btn-cancel{background:#3c3c3c;color:#ccc;border:1px solid #555;padding:6px 16px;border-radius:4px;cursor:pointer;font-size:12px;transition:all .15s}
 .file-delete-btn-cancel:hover{background:#505050;color:#fff}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:#1e1e1e}::-webkit-scrollbar-thumb{background:#555;border-radius:4px}::-webkit-scrollbar-thumb:hover{background:#777}
+/* ── 用户消息定位条（user-message-rail.js）：左侧刻度 + 悬停预览卡 + 点击高亮 ── */
+.user-msg-rail{position:fixed;left:3px;top:20px;bottom:20px;width:14px;display:none;z-index:40}
+.user-msg-rail.visible{display:block}
+.user-msg-tick{position:absolute;left:2px;width:10px;height:2px;padding:0;border:0;border-radius:1px;background:#5a5a5a;cursor:pointer;opacity:.7;transition:opacity .15s,background .15s}
+.user-msg-tick:hover,.user-msg-tick:focus{opacity:1;background:#569cd6;outline:none}
+.user-msg-tick.active{opacity:1;background:#4ec9b0}
+.user-msg-preview{position:fixed;display:none;z-index:60;max-width:280px;background:#252526;border:1px solid #454545;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.45);padding:8px 10px;pointer-events:none}
+.user-msg-preview.visible{display:block}
+.user-msg-preview-title{font-size:12px;font-weight:600;color:#e5e5e5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px}
+.user-msg-preview-body{font-size:11px;color:#a0a0a0;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.user-msg-flash{border-radius:8px;animation:user-msg-flash-anim 1.2s ease-out}
+@keyframes user-msg-flash-anim{0%{background-color:rgba(86,156,214,.28)}100%{background-color:transparent}}
