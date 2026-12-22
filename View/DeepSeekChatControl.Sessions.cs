@@ -210,6 +210,42 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 树写盘专用 JSON 选项：把 <see cref="ChatMessage.AttachedImageDataUris"/>（96px 缩略图 base64）
+        /// 从序列化元数据中移除，避免 base64 写进会话文件；读盘仍用普通选项以兼容旧文件。
+        /// </summary>
+        private static readonly System.Text.Json.JsonSerializerOptions TreeWriteJsonOptions = CreateTreeWriteJsonOptions();
+
+        private static System.Text.Json.JsonSerializerOptions CreateTreeWriteJsonOptions()
+        {
+            return new System.Text.Json.JsonSerializerOptions
+            {
+                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+                TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver
+                {
+                    Modifiers = { RemoveAttachedImageDataUris },
+                },
+            };
+        }
+
+        /// <summary>
+        /// 序列化元数据修饰器：从 <see cref="ChatMessage"/> 的持久化属性中移除
+        /// <c>attachedImageDataUris</c>（可由 <c>AttachedImagePaths</c> 现场重建）。
+        /// </summary>
+        private static void RemoveAttachedImageDataUris(System.Text.Json.Serialization.Metadata.JsonTypeInfo typeInfo)
+        {
+            if (typeInfo.Type != typeof(ChatMessage))
+                return;
+
+            for (int i = typeInfo.Properties.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(typeInfo.Properties[i].Name, nameof(ChatMessage.AttachedImageDataUris), StringComparison.OrdinalIgnoreCase))
+                {
+                    typeInfo.Properties.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>
         /// 把指定会话的内存状态写入其 <c>History</c> 并按需后台持久化。
         /// <para>
         /// 与「只认当前会话」的旧实现不同：后台任务收尾时传入 run 所属会话，
@@ -241,8 +277,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         var treeData = _tree.Serialize();
                         // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
                         // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
-                        treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                        treeJson = System.Text.Json.JsonSerializer.Serialize(treeData, TreeWriteJsonOptions);
 
                         // ── 诊断日志：记录树状态 ──
                         var activePath = _tree.GetActivePath();

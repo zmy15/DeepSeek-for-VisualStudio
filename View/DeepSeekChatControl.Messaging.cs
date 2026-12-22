@@ -656,6 +656,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         ImageUrl = new ChatImageUrl
                         {
                             Url = $"data:{mediaType};base64,{base64}",
+                            // 记住来源路径：会话落盘只存路径，读回/发送时再按路径重建 data URI。
+                            LocalPath = path,
                         },
                     });
                 }
@@ -731,27 +733,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         private static string? CreateImageThumbnailDataUri(string imagePath)
         {
-            try
-            {
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-                bitmap.DecodePixelWidth = 96;
-                bitmap.UriSource = new Uri(imagePath, UriKind.Absolute);
-                bitmap.EndInit();
-
-                var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                using var stream = new MemoryStream();
-                encoder.Save(stream);
-                return "data:image/png;base64," + Convert.ToBase64String(stream.ToArray());
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"[Preview] 图片预览 DATA URI 生成失败 {Path.GetFileName(imagePath)}: {ex.Message}");
-                return null;
-            }
+            string? dataUri = LocalImageRef.TryBuildThumbnailDataUri(imagePath);
+            if (dataUri == null)
+                Logger.Warn($"[Preview] 图片预览 DATA URI 生成失败 {Path.GetFileName(imagePath)}");
+            return dataUri;
         }
 
         #endregion

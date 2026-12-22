@@ -155,6 +155,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         [JsonPropertyName("detail")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? Detail { get; set; }
+
+        /// <summary>
+        /// 图片的本地来源路径（仅内存，不进 API 请求体也不进持久化 JSON）。
+        /// 会话落盘只保存路径，显示/发送时再按路径重新生成 <see cref="Url"/> 的 data URI。
+        /// </summary>
+        [JsonIgnore]
+        public string? LocalPath { get; set; }
     }
 
     /// <summary>

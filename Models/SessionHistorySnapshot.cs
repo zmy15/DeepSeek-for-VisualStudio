@@ -1,6 +1,9 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.Serialization;
 using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Utils;
 
 namespace DeepSeek_v4_for_VisualStudio.Models
 {
@@ -233,7 +236,8 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 EntryId = entry.EntryId,
                 Role = entry.Role,
                 Content = entry.Content,
-                MultimodalContent = entry.MultimodalContent,
+                // 落盘只保留图片路径：data URI 换成路径标记，避免 base64 写进会话文件。
+                MultimodalContent = EncodeMultimodalForPersistence(entry.MultimodalContent),
                 ReasoningContent = entry.ReasoningContent,
                 ToolCalls = entry.ToolCalls,
                 HasToolCalls = entry.HasToolCalls,
@@ -256,7 +260,7 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 EntryId = EntryId,
                 Role = Role,
                 Content = Content,
-                MultimodalContent = MultimodalContent,
+                MultimodalContent = DecodeMultimodalFromPersistence(MultimodalContent),
                 ReasoningContent = ReasoningContent,
                 ToolCalls = ToolCalls,
                 HasToolCalls = HasToolCalls,
@@ -282,12 +286,132 @@ namespace DeepSeek_v4_for_VisualStudio.Models
             {
                 Role = Role,
                 Content = Content,
-                MultimodalContent = MultimodalContent,
+                MultimodalContent = DecodeMultimodalFromPersistence(MultimodalContent),
                 ReasoningContent = ReasoningContent,
                 ToolCalls = ToolCalls,
                 ToolCallId = ToolCallId,
                 Name = Name,
             };
         }
+
+        /// <summary>
+        /// 把运行时条目的多模态内容转成可落盘形态：先深克隆（运行时对象还要用 data URI 发请求，
+        /// 不能原地改写），再把有本地来源路径的图片 data URI 换成路径标记；
+        /// 没有来源路径的（旧数据、PDF/PPT 页图等）保留原 data URI 以保证读取兼容。
+        /// </summary>
+        /// <param name="parts">运行时条目的多模态内容块，可为 null。</param>
+        /// <returns>可落盘的多模态内容块副本；空集合归一为 null。</returns>
+        private static List<ChatContentPart>? EncodeMultimodalForPersistence(List<ChatContentPart>? parts)
+        {
+            if (parts == null || parts.Count == 0)
+                return null;
+
+            var cloned = ChatMessageCloner.CloneContentParts(parts);
+            if (cloned == null)
+                return null;
+
+            foreach (var part in cloned)
+            {
+                var imageUrl = part.ImageUrl;
+                if (imageUrl == null)
+                    continue;
+
+                if (IsInlineImageDataUri(imageUrl.Url)
+                    && !string.IsNullOrWhiteSpace(imageUrl.LocalPath))
+                {
+                    imageUrl.Url = LocalImageRef.EncodePathMarker(imageUrl.LocalPath!);
+                }
+            }
+
+            return cloned;
+        }
+
+        /// <summary>
+        /// 把落盘形态的多模态内容还原为运行时形态：路径标记的图片按本地文件重新生成 data URI；
+        /// 文件已不存在（或读不出来）时降级为文本占位，避免请求里出现无效地址；
+        /// 旧 data URI / http URL 原样保留，保证旧会话仍可回放。
+        /// </summary>
+        /// <param name="parts">落盘形态的多模态内容块，可为 null。</param>
+        /// <returns>运行时形态的多模态内容块副本；空集合归一为 null。</returns>
+        private static List<ChatContentPart>? DecodeMultimodalFromPersistence(List<ChatContentPart>? parts)
+        {
+            if (parts == null || parts.Count == 0)
+                return null;
+
+            var result = new List<ChatContentPart>(parts.Count);
+            foreach (var part in parts)
+            {
+                if (part.ImageUrl != null
+                    && LocalImageRef.TryDecodePathMarker(part.ImageUrl.Url, out string imagePath))
+                {
+                    string? dataUri = LocalImageRef.TryBuildDataUriFromFile(imagePath);
+                    if (dataUri != null)
+                    {
+                        result.Add(new ChatContentPart
+                        {
+                            Type = part.Type,
+                            Text = part.Text,
+                            ImageUrl = new ChatImageUrl
+                            {
+                                Url = dataUri,
+                                Detail = part.ImageUrl.Detail,
+                                LocalPath = imagePath,
+                            },
+                            File = CloneFilePart(part.File),
+                        });
+                    }
+                    else
+                    {
+                        // 图片文件已不存在或读不出来：降级为文本占位，不让整条上下文丢失。
+                        result.Add(new ChatContentPart
+                        {
+                            Type = "text",
+                            Text = $"[图片文件已不存在: {Path.GetFileName(imagePath)}]",
+                        });
+                    }
+                    continue;
+                }
+
+                result.Add(new ChatContentPart
+                {
+                    Type = part.Type,
+                    Text = part.Text,
+                    ImageUrl = part.ImageUrl == null
+                        ? null
+                        : new ChatImageUrl
+                        {
+                            Url = part.ImageUrl.Url,
+                            Detail = part.ImageUrl.Detail,
+                            LocalPath = part.ImageUrl.LocalPath,
+                        },
+                    File = CloneFilePart(part.File),
+                });
+            }
+
+            return result.Count > 0 ? result : null;
+        }
+
+        /// <summary>
+        /// 判断 url 是否为内联图片 data URI（<c>data:image/...</c>）。
+        /// </summary>
+        /// <param name="url">image_url.url 的值。</param>
+        /// <returns>是内联图片 data URI 返回 true。</returns>
+        private static bool IsInlineImageDataUri(string? url)
+            => url != null && url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 克隆文件内容块，避免还原后的对象与落盘 DTO 共享引用。
+        /// </summary>
+        /// <param name="file">文件内容块，可为 null。</param>
+        /// <returns>新的文件内容块副本；入参为 null 时返回 null。</returns>
+        private static ChatFilePart? CloneFilePart(ChatFilePart? file)
+            => file == null
+                ? null
+                : new ChatFilePart
+                {
+                    FileId = file.FileId,
+                    FileData = file.FileData,
+                    Filename = file.Filename,
+                };
     }
 }

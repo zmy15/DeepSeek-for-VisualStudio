@@ -175,14 +175,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 var msg = messages[i];
                 if (msg.Role == "user")
                 {
+                    // 缩略图 base64 不落盘：加载历史后 AttachedImageDataUris 为空，按图片路径现场重建
+                    var thumbnails = ResolveUserImageThumbnails(msg);
                     AppendUserMessageHtml(
                         sb,
                         msg.Content ?? string.Empty,
                         msg.AttachedFiles,
                         i,
-                        msg.AttachedImageDataUris,
-                        msg.AttachedImageFileNames,
-                        msg.AttachedImagePaths);
+                        thumbnails.DataUris,
+                        thumbnails.FileNames,
+                        thumbnails.Paths);
 
                     // ── 分支导航兜底：仅当编辑分叉的用户消息还没有后续助手回复时，
                     //    仍在用户气泡下方渲染；否则统一挂到下方助手消息的操作行。──
@@ -787,6 +789,56 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         #endregion
 
         #region Private Methods - Message HTML Builders
+
+        /// <summary>
+        /// 解析用户消息的图片缩略图 data URI（含文件名与路径，三者一一对齐）。
+        /// <para>
+        /// 缩略图 base64 不落盘（树写盘时排除了 <see cref="ChatMessage.AttachedImageDataUris"/>），
+        /// 加载历史后为空；此时按 <see cref="ChatMessage.AttachedImagePaths"/> 现场生成缩略图，
+        /// 全部生成成功时写回内存缓存供后续渲染复用（仍不落盘）。
+        /// </para>
+        /// </summary>
+        /// <param name="msg">用户消息。</param>
+        /// <returns>对齐后的 (DataUris, FileNames, Paths)；无图片时三项均为 null。</returns>
+        internal static (List<string>? DataUris, List<string>? FileNames, List<string>? Paths) ResolveUserImageThumbnails(ChatMessage msg)
+        {
+            if (msg.AttachedImageDataUris.Count > 0)
+            {
+                return (
+                    msg.AttachedImageDataUris,
+                    msg.AttachedImageFileNames.Count > 0 ? msg.AttachedImageFileNames : null,
+                    msg.AttachedImagePaths.Count > 0 ? msg.AttachedImagePaths : null);
+            }
+
+            if (msg.AttachedImagePaths.Count == 0)
+                return (null, null, null);
+
+            var dataUris = new List<string>(msg.AttachedImagePaths.Count);
+            var fileNames = new List<string>(msg.AttachedImagePaths.Count);
+            var paths = new List<string>(msg.AttachedImagePaths.Count);
+            for (int i = 0; i < msg.AttachedImagePaths.Count; i++)
+            {
+                string path = msg.AttachedImagePaths[i];
+                string? dataUri = LocalImageRef.TryBuildThumbnailDataUri(path);
+                if (string.IsNullOrEmpty(dataUri))
+                    continue;
+
+                dataUris.Add(dataUri!);
+                fileNames.Add(i < msg.AttachedImageFileNames.Count
+                    ? msg.AttachedImageFileNames[i]
+                    : Path.GetFileName(path));
+                paths.Add(path);
+            }
+
+            if (dataUris.Count == 0)
+                return (null, null, null);
+
+            // 仅当全部图片都生成成功时才写回内存缓存，保证与 AttachedImageFileNames / AttachedImagePaths 下标对齐
+            if (dataUris.Count == msg.AttachedImagePaths.Count)
+                msg.AttachedImageDataUris = dataUris;
+
+            return (dataUris, fileNames, paths);
+        }
 
         private static void AppendUserMessageHtml(
             StringBuilder sb,
