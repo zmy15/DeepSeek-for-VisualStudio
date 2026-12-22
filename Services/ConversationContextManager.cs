@@ -1394,7 +1394,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 获取指定轮次中需要折叠的条目索引（assistant 带 ToolCalls、tool 结果、本轮中间 assistant 输出）。
+        /// 获取指定轮次中需要折叠的条目索引（assistant 带 ToolCalls、tool 结果、本轮中间 assistant 输出、
+        /// 以及同轮注入的临时提示），统一置为不参与回放。
         /// </summary>
         /// <param name="turnIndex">轮次序号（1-based）。</param>
         /// <returns>满足折叠条件的条目在 <c>_entries</c> 中的下标集合；无工具循环时返回空集合。</returns>
@@ -1432,11 +1433,54 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 bool isIntermediateAssistant = i != lastAssistantIndex
                     && string.Equals(entry.Role, "assistant", StringComparison.Ordinal);
 
-                if (declaresToolCalls || isToolResult || isIntermediateAssistant)
+                // 同轮注入提示（步骤清单、步骤提示、身份边界提示、总结指令等）也必须退出回放：
+                // 它们是 Agent 内部临时指令，只在本轮运行期有效。不隐藏则折叠后的该轮仍残留
+                // 多条注入，违背「跨轮回放仅呈现 user 原文 → 总结 → 最终输出」的设计目标。
+                if (declaresToolCalls || isToolResult || isIntermediateAssistant || IsTurnInjectionEntry(entry))
                     result.Add(i);
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// 判断条目是否为折叠轮次中应一并隐藏的「轮内注入」（步骤清单、步骤提示、身份边界提示等）。
+        /// </summary>
+        /// <param name="entry">同轮条目。</param>
+        /// <returns>true 表示是注入型提示条目，折叠时应退出回放。</returns>
+        private bool IsTurnInjectionEntry(ContextEntry entry)
+        {
+            // ── 注入型 user 提示：不带「本轮用户需求」前缀 ──
+            //     真实用户原文在落库时就带该前缀（AddUserMessage 写入），无前缀者只能是
+            //     Agent 注入的步骤清单/步骤提示/总结指令等。
+            if (string.Equals(entry.Role, "user", StringComparison.Ordinal))
+            {
+                string? text = entry.Content;
+                if (string.IsNullOrEmpty(text) && entry.MultimodalContent is { Count: > 0 })
+                    text = entry.MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
+
+                // 空壳条目（无任何文本）由回放构建时统一跳过，不在此处理
+                if (string.IsNullOrWhiteSpace(text))
+                    return false;
+
+                string prefix = LocalizationService.Instance["system.agent.currentUserQuestionPrefix"];
+                if (string.IsNullOrWhiteSpace(prefix))
+                    return false;
+
+                return !text!.Trim().StartsWith(prefix, StringComparison.Ordinal);
+            }
+
+            // ── 非 volatile 的 system 提示（身份边界提示、路由边界等）同样属于轮内注入 ──
+            //     volatile 快照保留：它需要在历史里占位，避免前缀缓存从旧快照位置断裂
+            if (string.Equals(entry.Role, "system", StringComparison.Ordinal))
+            {
+                if (entry.IsVolatileSnapshot || IsVolatileSnapshotContent(entry.Content))
+                    return false;
+
+                return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -1447,10 +1491,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <returns>true 表示已完成折叠；false 表示无需折叠（该轮无工具循环、已折叠、或当前正在压缩）。</returns>
         /// <exception cref="ArgumentException"><paramref name="summaryText"/> 为 null 或空白时抛出。</exception>
         /// <remarks>
-        /// 折叠不物理删除内存条目：把该轮的工具循环条目置 <c>Replay = false</c>（保留原文仅用于运行期
-        /// <see cref="SyncSentMessagesToHistory"/> 对账匹配命中，<see cref="ExportSnapshot"/> 导出/落盘时会过滤，
-        /// 不占会话主文件体积），并在该轮 user 原文之后插入一条
-        /// 总结条目。这样 <c>TurnIndex</c> / 条目下标 / user 计数保持不变，
+        /// 折叠不物理删除内存条目：把该轮的工具循环条目与轮内注入提示（步骤清单、步骤提示、
+        /// 身份边界提示、总结指令等，见 <see cref="IsTurnInjectionEntry"/>）置 <c>Replay = false</c>
+        /// （保留原文仅用于运行期 <see cref="SyncSentMessagesToHistory"/> 对账匹配命中，
+        /// <see cref="ExportSnapshot"/> 导出/落盘时会过滤，不占会话主文件体积），
+        /// 并在该轮 user 原文之后插入一条总结条目。这样 <c>TurnIndex</c> / 条目下标 / user 计数保持不变，
         /// <see cref="BuildApiMessagesSnapshot"/> 回放时会跳过被隐藏条目，
         /// 跨轮请求该轮自然呈现为「user 原文 → 总结 → 最终输出」。
         /// </remarks>

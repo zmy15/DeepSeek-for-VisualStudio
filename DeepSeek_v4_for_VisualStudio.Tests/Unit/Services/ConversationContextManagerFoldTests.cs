@@ -75,10 +75,10 @@ public class ConversationContextManagerFoldTests
 
     /// <summary>
     /// 回归：同一轮内存在多条 user 注入（用户需求 + Handoff/步骤提示等追加 prompt）时，
-    /// 折叠总结必须排在该轮最后一条 user 之后、最终输出之前，不能插在注入内容之前造成错序。
+    /// 折叠后注入条目一并不再回放，回放只剩「user 原文 → 总结 → 最终输出」。
     /// </summary>
     [Fact]
-    public void FoldTurnToolLoop_WithMultipleUserInjections_SummaryGoesAfterLastUser()
+    public void FoldTurnToolLoop_WithMultipleUserInjections_HidesInjectionsAndKeepsSummary()
     {
         var manager = new ConversationContextManager();
         manager.AddUserMessage("请搜索并读取文件");
@@ -100,22 +100,74 @@ public class ConversationContextManagerFoldTests
 
         var history = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
 
-        history.Should().HaveCount(4);
+        // 注入条目一并隐藏，回放只剩三条
+        history.Should().HaveCount(3);
         history[0].Role.Should().Be("user");
         history[0].Content.Should().Contain("请搜索并读取文件");
-        // 注入内容在前，总结紧随其后（总结不得插到注入之前）
         history[1].Role.Should().Be("user");
-        history[1].Content.Should().Contain("后续注入指令");
-        history[2].Role.Should().Be("user");
-        history[2].Content.Should().StartWith("[本轮工具调用总结]");
-        history[2].Content.Should().Contain(summary);
-        // 最终输出固定在总结之后
-        history[3].Role.Should().Be("assistant");
-        history[3].Content.Should().Be("最终输出");
+        history[1].Content.Should().StartWith("[本轮工具调用总结]");
+        history[1].Content.Should().Contain(summary);
+        history[2].Role.Should().Be("assistant");
+        history[2].Content.Should().Be("最终输出");
 
-        // 工具循环记录仍然退出回放
+        // 轮内注入与工具循环记录均不再回放
+        history.Should().NotContain(m => m.Content != null && m.Content.Contains("后续注入指令"));
         history.Should().NotContain(m => m.Role == "tool");
         history.Should().NotContain(m => m.ToolCalls != null && m.ToolCalls.Count > 0);
+    }
+
+    /// <summary>
+    /// 回归：折叠时应一并隐藏轮内注入的 user/system 提示（步骤清单、步骤提示、身份边界提示等），
+    /// 但保留 volatile 快照占位（避免前缀缓存断裂）。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_HidesInjectionsButKeepsVolatileSnapshot()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("请搜索并读取文件");
+        int turnIndex = manager.CurrentTurnIndex;
+
+        const string overview = "本计划共 4 步（stepId 可用于 update_task_progress 精确定位）：\n1. a";
+        const string stepPrompt = "[当前任务目标] 当前步骤 (2/4)";
+        const string boundaryHint = "> 身份边界提示：UNIT_TEST_HINT_MARKER";
+        const string volatileBlock = "[Git Context]\nCurrent branch: main";
+
+        manager.AddCustomMessage("user", overview, turnIndex);
+        manager.AddCustomMessage("system", boundaryHint, turnIndex);
+        manager.AddCustomMessage("user", stepPrompt, turnIndex);
+        manager.AddCustomMessage("system", volatileBlock, turnIndex);
+
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_1", "grep_search", """{"query":"abc"}"""),
+        });
+        manager.AddToolResult("call_1", "grep_search", "命中 3 处");
+        manager.AddAssistantMessage("最终输出");
+
+        manager.FoldTurnToolLoop(turnIndex, "本轮调用 grep_search 定位到 3 处命中。").Should().BeTrue();
+
+        var all = manager.BuildApiMessages();
+        var history = all.Where(m => m.Role != "system").ToList();
+
+        history.Should().HaveCount(3);
+        history[0].Role.Should().Be("user");
+        history[0].Content.Should().Contain("请搜索并读取文件");
+        history[1].Role.Should().Be("user");
+        history[1].Content.Should().StartWith("[本轮工具调用总结]");
+        history[2].Role.Should().Be("assistant");
+        history[2].Content.Should().Be("最终输出");
+
+        // 注入提示不再回放
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("本计划共 4 步"));
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("当前步骤 (2/4)"));
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("UNIT_TEST_HINT_MARKER"));
+        history.Should().NotContain(m => m.Role == "tool");
+        history.Should().NotContain(m => m.ToolCalls != null && m.ToolCalls.Count > 0);
+
+        // volatile 快照仍保留一份占位
+        all.Count(m => m.Role == "system"
+            && m.Content != null && m.Content.StartsWith("[Git Context]", StringComparison.Ordinal))
+            .Should().Be(1);
     }
 
     /// <summary>
