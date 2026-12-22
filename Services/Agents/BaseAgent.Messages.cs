@@ -96,15 +96,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 if (Context != null)
                     Context.ToolHistoryInsertIndex = result.Count;
 
-                result.Add(new ChatApiMessage { Role = "system", Content = AiPrompts.HandoffRoleBoundaryPrompt });
+                // ── 身份边界提示：整条链路只保留一份 ──
+                //   连续 Handoff（Ask→Edit→Build）会从复用前缀里继承上一份边界提示，
+                //   若无条件追加，链越长叠加越多（线上请求曾出现 4 份、相邻成对），
+                //   既浪费 token 又稀释该提示的约束力；前缀已有同内容时不再追加。
+                bool hasBoundaryHint = result.Any(m =>
+                    string.Equals(m.Role, "system", StringComparison.Ordinal)
+                    && string.Equals(m.Content, AiPrompts.HandoffRoleBoundaryPrompt, StringComparison.Ordinal));
+                if (!hasBoundaryHint)
+                    result.Add(new ChatApiMessage { Role = "system", Content = AiPrompts.HandoffRoleBoundaryPrompt });
 
-                // ── 身份边界提示固化进 _entries（持久化）──
+                // ── 身份边界提示固化进 _entries（持久化，同样幂等）──
                 //   上述 result 是「发射即焚」的局部列表：只参与本次 API 请求，不回写
                 //   ContextManager，故 GetFullContext()/ApiHistory 都导不出它。重启或切换会话后，
                 //   _entries 里仍保留着带来源 Agent 身份的历史（如「你是一个 Edit Agent」的任务
                 //   提示与工具调用记录），却没有对应的边界提示来中和，模型可能沿用旧身份。
-                //   这里同步写一份到 _entries，使边界提示随会话持久化，重启后仍然生效。
-                Context?.ContextManager?.AddCustomMessage("system", AiPrompts.HandoffRoleBoundaryPrompt);
+                //   这里同步写一份到 _entries，使边界提示随会话持久化，重启后仍然生效；
+                //   历史已有同内容边界提示时跳过，避免重复 Handoff 逐次叠加。
+                var contextManager = Context?.ContextManager;
+                if (contextManager != null && !contextManager.HasSystemMessage(AiPrompts.HandoffRoleBoundaryPrompt))
+                    contextManager.AddCustomMessage("system", AiPrompts.HandoffRoleBoundaryPrompt);
 
                 // ── 不再在 Handoff 分支注入易变上下文块（IDE Context / 工作区快照）──
                 //   易变块只应在「用户发起一次提问」时注入一次：主对话路径由

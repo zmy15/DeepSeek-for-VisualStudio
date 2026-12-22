@@ -342,14 +342,95 @@ public class SentMessagesHistorySyncTests
     }
 
     [Fact]
-    public void HasVolatileSnapshotInCurrentTurn_FalseForDifferentContent()
+    public void HasVolatileSnapshotInCurrentTurn_IsTypeBased_SameTurnOnly()
     {
         var mgr = new ConversationContextManager();
         mgr.SetSolutionPath(@"C:\proj");
         mgr.AddUserMessage("原始提问");
         mgr.PersistCurrentVolatileSnapshot();
 
-        mgr.HasVolatileSnapshotInCurrentTurn("完全不同的内容").Should().BeFalse();
+        // 判重不再逐字比较：IDE Context 含 Active File / Cursor，每次文本都不同，
+        // 同轮只要已有 volatile 快照即视为「已有」
+        mgr.HasVolatileSnapshotInCurrentTurn("完全不同的内容").Should().BeTrue();
         mgr.HasVolatileSnapshotInCurrentTurn(null).Should().BeFalse();
+
+        // 进入新一轮（先落 assistant，避免连续 user 被写时合并）后不再命中原轮次快照
+        mgr.AddAssistantMessage("回答");
+        mgr.AddUserMessage("下一轮提问");
+        mgr.HasVolatileSnapshotInCurrentTurn("完全不同的内容").Should().BeFalse();
+    }
+
+    [Fact]
+    public void Sync_RepeatedTailStepPrompt_IsNotAppendedAgain()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage("第一轮回答");
+
+        // 第一轮工具循环：请求尾部追加了步骤提示 → 首次出现，正常落库
+        var sent1 = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("assistant", "第一轮回答"),
+            Msg("user", "[当前任务目标] 步骤提示"));
+        mgr.SyncSentMessagesToHistory(sent1).Should().Be(1, "首次出现的步骤提示应落库");
+
+        // 第二轮工具循环：中间多了一条 assistant，尾部再次追加同一条步骤提示
+        mgr.AddAssistantMessage("中间输出");
+        var sent2 = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("assistant", "第一轮回答"),
+            Msg("user", "[当前任务目标] 步骤提示"),
+            Msg("assistant", "中间输出"),
+            Msg("user", "[当前任务目标] 步骤提示"));
+        mgr.SyncSentMessagesToHistory(sent2).Should().Be(0,
+            "同内容步骤提示已在历史中，不得再补一条");
+
+        mgr.GetFullContext().Count(m => (m.Content ?? string.Empty).Contains("步骤提示"))
+            .Should().Be(1, "同一轮多次工具循环请求只能留下一条步骤提示");
+    }
+
+    [Fact]
+    public void Sync_WhitespaceOnlyUserMessage_IsNotRecorded()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage("回答");
+
+        mgr.SyncSentMessagesToHistory(RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("assistant", "回答"),
+            Msg("user", "   "))).Should().Be(0, "仅含空白的占位 user 不应落库");
+
+        mgr.GetFullContext().Should().NotContain(m => string.IsNullOrWhiteSpace(m.Content));
+    }
+
+    [Fact]
+    public void Sync_SecondVolatileSnapshotInSameTurn_IsNotAppended()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.SetSolutionPath(@"C:\proj");
+        mgr.AddUserMessage("原始提问");
+
+        // 用真实 volatile 块拼装，避开本地化语言差异；文本变化模拟 Active File / Cursor 变动
+        string blockA = mgr.BuildVolatileContextBlock()!;
+        blockA.Should().NotBeNullOrWhiteSpace();
+        string blockB = blockA + "\n\n[IDE Context]\nActive File: 变化后的文件.cs";
+
+        mgr.SyncSentMessagesToHistory(RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("system", blockA),
+            Msg("user", "[当前任务目标] Edit 步骤提示")));
+
+        mgr.GetFullContext().Count(m => m.Content == blockA).Should().Be(1, "首份 volatile 块应落库并参与回放");
+
+        // 同一轮内文本变化后的第二份 volatile 块：不应再补写
+        mgr.SyncSentMessagesToHistory(RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("system", blockB),
+            Msg("user", "[当前任务目标] Edit 步骤提示"))).Should().Be(0,
+            "同轮已有 volatile 快照，不应再补写第二份");
+
+        mgr.GetFullContext().Should().NotContain(m => m.Content == blockB,
+            "第二份 volatile 块不得进入历史，避免中段堆积多份不同内容的 system 块");
     }
 }

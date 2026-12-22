@@ -1107,7 +1107,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     continue;
 
                 // ── 空壳消息（无内容、无工具调用）不落库，与 BuildApiMessagesSnapshot 的跳过规则一致 ──
-                bool hasBody = !string.IsNullOrEmpty(msg.Content)
+                //    用 IsNullOrWhiteSpace：仅含空格/换行的占位 user 同样不落库，
+                //    否则会在历史中留下空白 user，干扰同角色合并与轮次统计。
+                bool hasBody = !string.IsNullOrWhiteSpace(msg.Content)
                     || (msg.MultimodalContent is { Count: > 0 })
                     || (msg.ToolCalls is { Count: > 0 })
                     || (msg.Role == "tool" && !string.IsNullOrEmpty(msg.ToolCallId));
@@ -1133,6 +1135,24 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     continue;
                 }
 
+                // ── 尾部当前 user 提示去重 ──
+                //     Edit 步骤推进等路径（BuildContextAwareMessages 的 deduplicateCurrentUser=false）
+                //     每轮工具循环请求都会在发送列表尾部重新追加同一条「当前任务目标」提示；
+                //     对账游标此时已越过历史中的同内容条目，故会被误判为脱节消息并反复补写，
+                //     同一提示随工具轮数在历史里堆积多份（线上请求曾出现 12 份相同步骤提示，
+                //     占整个请求约 25%）。故对尾部 user 采用「内容已存在即视为已登记」：
+                //     不新增条目、不做同角色合并、cursor 不动。
+                if (i == lastUserSentIndex && IsDuplicateTailUserEntry(msg))
+                    continue;
+
+                // ── 同内容 system 提示不重复补写 ──
+                //    Handoff 身份边界提示先由 AddCustomMessage 落库一份、发送列表再带一份；
+                //    匹配游标错位时会被当作脱节消息再补一份，形成相邻重复。
+                //    system 提示是固定指令，同内容重复几乎必为重复注入，故历史已有即跳过。
+                if (string.Equals(msg.Role, "system", StringComparison.Ordinal)
+                    && HasSystemMessage(msg.Content))
+                    continue;
+
                 // ── 未匹配 → 主流程脱节内容，补写（不变量：主流程消息一条都不能缺）──
                 //     · user（Handoff 任务提示、Edit 步骤提示）归属当前轮次，不新开轮次；
                 //     · volatile 快照（当前解决方案 + Git/IDE）参与重放，并标记 IsVolatileSnapshot，
@@ -1142,6 +1162,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 bool isTailSystem = string.Equals(msg.Role, "system", StringComparison.Ordinal)
                     && i > lastUserSentIndex;
                 bool isVolatile = IsVolatileSnapshotContent(msg.Content);
+
+                // ── 同轮只保留一份 volatile 快照 ──
+                //     易变块内含 Active File / Cursor / Git HEAD，每次请求文本都不同，
+                //     逐字匹配无法命中，若仍补写则会在历史中段堆出多份内容各异的 system 块，
+                //     使前缀缓存从其后全部失效。故同轮已有任一份 volatile 快照时不再补写。
+                if (isVolatile && HasVolatileSnapshotInCurrentTurn(msg.Content))
+                    continue;
 
                 // ── 同角色合并：历史里不能出现相邻 user/assistant ──
                 //    tool 角色连续是正常的（多个工具结果相邻），不参与合并。
@@ -1474,6 +1501,87 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 判断尾部当前 user 提示是否已存在于历史中（同角色 + 归一化内容一致）。
+        /// 只用于阻止同一提示在每轮工具循环请求中被反复补写，不参与历史匹配游标推进。
+        /// </summary>
+        /// <param name="msg">发送列表中的尾部 user 消息。</param>
+        /// <returns>true 表示历史中已有同内容 user 条目，对账时不应再补写。</returns>
+        private bool IsDuplicateTailUserEntry(ChatApiMessage msg)
+        {
+            if (!string.Equals(msg.Role, "user", StringComparison.Ordinal)) return false;
+
+            string normalized = NormalizeUserPromptForDedupe(msg.Content);
+            if (normalized.Length == 0) return false;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null) continue;
+                if (!string.Equals(entry.Role, "user", StringComparison.Ordinal)) continue;
+
+                if (string.Equals(NormalizeUserPromptForDedupe(entry.Content), normalized, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 判断历史中是否已存在同内容的 system 条目。
+        /// 供对账补写与 Handoff 边界提示落库前做去重，避免固定 system 指令被重复写入。
+        /// </summary>
+        /// <param name="content">system 消息文本。</param>
+        /// <returns>true 表示历史中已有同内容 system 条目。</returns>
+        public bool HasSystemMessage(string? content)
+        {
+            if (string.IsNullOrWhiteSpace(content)) return false;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null) continue;
+                if (!string.Equals(entry.Role, "system", StringComparison.Ordinal)) continue;
+                if (string.Equals(entry.Content, content, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 归一化 user 提示文本用于去重比较：裁剪空白并剥离「本轮用户需求」「当前任务目标」前缀。
+        /// 这些前缀只加在发送副本上（ApplyCurrentUserQuestionPrefix 不写回历史），
+        /// 若不剥离，带前缀的尾部提示永远无法与历史原文匹配。
+        /// </summary>
+        /// <param name="content">user 消息文本。</param>
+        /// <returns>归一化后的文本；内容为空或仅空白时返回空串。</returns>
+        private static string NormalizeUserPromptForDedupe(string? content)
+        {
+            if (string.IsNullOrWhiteSpace(content)) return string.Empty;
+
+            string text = content.Trim();
+
+            // 两个已知前缀：主对话「本轮用户需求」、Handoff/子 Agent「当前任务目标」
+            string currentPrefix = LocalizationService.Instance["system.agent.currentUserQuestionPrefix"];
+            if (!string.IsNullOrWhiteSpace(currentPrefix)
+                && text.StartsWith(currentPrefix, StringComparison.Ordinal))
+            {
+                text = text.Substring(currentPrefix.Length).TrimStart();
+            }
+            else
+            {
+                string handoffPrefix = LocalizationService.Instance["system.agent.handoffTaskGoalPrefix"];
+                if (!string.IsNullOrWhiteSpace(handoffPrefix)
+                    && text.StartsWith(handoffPrefix, StringComparison.Ordinal))
+                {
+                    text = text.Substring(handoffPrefix.Length).TrimStart();
+                }
+            }
+
+            return text.Trim();
+        }
+
+        /// <summary>
         /// 重新累计 <c>_entries</c> 的估算 Token（含思维链与多模态开销）。
         /// 仅在对账补写等低频路径调用。
         /// </summary>
@@ -1508,14 +1616,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             => ChatMessageCloner.CloneToolCalls(toolCalls);
 
         /// <summary>
-        /// 判断当前轮次（最近一条真实 user 所在轮）是否已存在内容与 <paramref name="volatileBlock"/>
-        /// 完全相同的 volatile 快照条目（含固化快照与对账补写）。
+        /// 判断当前轮次（最近一条真实 user 所在轮）是否已存在 volatile 快照条目
+        /// （含固化快照与对账补写）。
         ///
         /// 供请求构建器在「临时注入易变块」前做去重：同一轮内的多次请求
-        /// （如 Edit 多步骤推进）不应把同一份易变块重复叠加，否则既浪费 token，
+        /// （如 Edit 多步骤推进）不应把易变块重复叠加，否则既浪费 token，
         /// 也让从 _entries 重建的链路与线上请求在这一点上前缀分叉。
         /// </summary>
-        /// <param name="volatileBlock">待注入的易变块文本。</param>
+        /// <param name="volatileBlock">待注入的易变块文本；仅用于空值判定。</param>
+        /// <returns>true 表示当前轮已有 volatile 快照条目，无需再注入或补写。</returns>
         public bool HasVolatileSnapshotInCurrentTurn(string? volatileBlock)
         {
             if (string.IsNullOrWhiteSpace(volatileBlock))
@@ -1530,7 +1639,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 var entry = _entries[i];
                 if (entry.TurnIndex != currentTurn)
                     continue;
-                if (string.Equals(entry.Content, volatileBlock, StringComparison.Ordinal))
+                // 按「是否属于 volatile 快照」判重，而非逐字相等：IDE Context 含 Active File/Cursor、
+                // Git Context 含 HEAD，每次请求文本都不同，逐字比较恒为不等，
+                // 同一轮会反复固化多份内容各异的 system 块。
+                if (IsVolatileSnapshotContent(entry.Content))
                     return true;
             }
 
