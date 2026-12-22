@@ -385,6 +385,8 @@
                             Foreground="#888888"
                             Cursor="Hand"
                             VerticalAlignment="Center" />
+                    <!-- Background=Transparent 是必需的：TextBlock 无填充时只有文字笔画参与命中测试，
+                         双击落在文字旁边的空白处收不到 MouseLeftButtonDown，重命名会时灵时不灵。 -->
                     <TextBlock x:Name="CurrentSessionTitle"
                                Text=""
                                FontSize="12"
@@ -392,7 +394,11 @@
                                VerticalAlignment="Center"
                                Margin="8,0,0,0"
                                TextTrimming="CharacterEllipsis"
-                               MaxWidth="220" />
+                               MaxWidth="220"
+                               Background="Transparent"
+                               Cursor="Hand"
+                               ToolTip="{utils:I18n input.renameSessionItemTip}"
+                               MouseLeftButtonDown="CurrentSessionTitle_MouseLeftButtonDown" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">

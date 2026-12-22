@@ -1645,6 +1645,35 @@ namespace DeepSeek_v4_for_VisualStudio.View
             BeginRenameHistoryItem(vm);
         }
 
+        /// <summary>
+        /// 顶部会话标题双击 → 打开历史浮层并让当前会话进入就地重命名。
+        /// <para>
+        /// 就地编辑的输入框属于历史浮层列表的模板，因此这里只负责「开浮层 + 定位当前项」，
+        /// 后续聚焦、提交、取消全部复用 <see cref="BeginRenameHistoryItem"/> 及其配套流程。
+        /// </para>
+        /// </summary>
+        /// <param name="sender">被双击的顶部标题文本元素。</param>
+        /// <param name="e">鼠标事件参数，<see cref="MouseButtonEventArgs.ClickCount"/> 为 2 才响应。</param>
+        private void CurrentSessionTitle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ClickCount < 2) return;
+            if (_activeSession == null || _sessionsContainer == null) return;
+
+            // 吃掉双击：无会话时前面已提前返回，此处不拦截会让事件继续冒泡给外层布局。
+            e.Handled = true;
+
+            // 刷新必须排在打开浮层之前：RefreshHistoryUI 会重建 HistoryItemViewModel，
+            // 先开浮层再刷新会拿到已被丢弃的旧实例，编辑态切换落不到任何可见元素上。
+            RefreshHistoryUI();
+            HistoryPopup.IsOpen = true;
+
+            var vm = (HistoryListBox?.ItemsSource as IEnumerable<HistoryItemViewModel>)?
+                .FirstOrDefault(i => i.Id == _activeSession.Id);
+            if (vm == null) return;
+
+            BeginRenameHistoryItem(vm);
+        }
+
         /// <summary>历史浮层列表项「重命名」按钮点击。</summary>
         /// <param name="sender">重命名按钮，其 <c>Tag</c> 为会话 Id。</param>
         /// <param name="e">事件参数。</param>
