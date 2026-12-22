@@ -166,6 +166,14 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (HistoryListBox != null) HistoryListBox.Foreground = textColor;
                 UpdateChromeThemeBrushes(isLight);
                 if (CurrentSessionTitle != null) CurrentSessionTitle.Foreground = textColor;
+                // 标题栏就地编辑框：前景/光标/背景/边框都跟随主题，深色下不能落回 WPF 默认白底。
+                if (CurrentSessionTitleEditor != null)
+                {
+                    CurrentSessionTitleEditor.Foreground = textColor;
+                    CurrentSessionTitleEditor.CaretBrush = textColor;
+                    CurrentSessionTitleEditor.Background = inputBg;
+                    CurrentSessionTitleEditor.BorderBrush = panelBorder;
+                }
                 // Update the "审批模式:" label (TextBlock sibling of ApprovalModeComboBox)
                 UpdateApprovalLabel(panelBg, textColor);
                 if (ApprovalModeComboBox != null) ApprovalModeComboBox.Foreground = textColor;
@@ -542,6 +550,38 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xF0, 0xF0, 0xF0));
             SetResourceBrush("ToolTipBorderBrush",
                 isLight ? Color.FromRgb(0xC8, 0xC8, 0xC8) : Color.FromRgb(0x55, 0x55, 0x55));
+            // 浮层内的就地编辑框（标题/分组/标签）在 DataTemplate 里拿不到控件引用，
+            // 统一走资源键，由 XAML 侧 DynamicResource 绑定。
+            SetResourceBrush("HistoryEditorBackgroundBrush",
+                isLight ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x2D, 0x2D, 0x2D));
+            SetResourceBrush("HistoryEditorForegroundBrush",
+                isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
+            SetResourceBrush("HistoryEditorBorderBrush",
+                isLight ? Color.FromRgb(0xD0, 0xD0, 0xD0) : Color.FromRgb(0x3F, 0x3F, 0x46));
+            // 历史浮层右键菜单（ContextMenu / MenuItem / Separator）主题画刷：
+            // 打开前由 ApplyHistoryMenuTheme 复制进 menu.Resources，确保跨 Popup 根也能解析。
+            SetResourceBrush("HistoryMenuBackgroundBrush",
+                isLight ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x2D, 0x2D, 0x2D));
+            SetResourceBrush("HistoryMenuForegroundBrush",
+                isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
+            SetResourceBrush("HistoryMenuBorderBrush",
+                isLight ? Color.FromRgb(0xCC, 0xCC, 0xCC) : Color.FromRgb(0x3F, 0x3F, 0x46));
+            SetResourceBrush("HistoryMenuItemHoverBrush",
+                isLight ? Color.FromRgb(0xE5, 0xF1, 0xFB) : Color.FromRgb(0x3C, 0x3C, 0x3C));
+            SetResourceBrush("HistoryMenuSeparatorBrush",
+                isLight ? Color.FromRgb(0xD0, 0xD0, 0xD0) : Color.FromRgb(0x45, 0x45, 0x45));
+            SetResourceBrush("HistoryMenuDisabledForegroundBrush",
+                isLight ? Color.FromRgb(0xA0, 0xA0, 0xA0) : Color.FromRgb(0x6D, 0x6D, 0x6D));
+            // 文件改动列表（ChangeFileListBox 条目模板与汇总行）：
+            // 条目模板里写死颜色会盖掉列表的继承前景，浅色主题下文件名几乎不可见，统一改走资源键。
+            SetResourceBrush("ChangeSummaryFileForegroundBrush",
+                isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
+            SetResourceBrush("ChangeSummaryItemHoverBrush",
+                isLight ? Color.FromRgb(0xE5, 0xF1, 0xFB) : Color.FromRgb(0x3C, 0x3C, 0x3C));
+            SetResourceBrush("ChangeSummaryAddedBrush",
+                isLight ? Color.FromRgb(0x2E, 0xA8, 0x7A) : Color.FromRgb(0x4E, 0xC9, 0xB0));
+            SetResourceBrush("ChangeSummaryRemovedBrush",
+                isLight ? Color.FromRgb(0xC0, 0x40, 0x40) : Color.FromRgb(0xE0, 0x78, 0x78));
         }
 
         /// <summary>用新画刷替换动态资源，确保已展开的弹出层立即刷新。</summary>

@@ -52,7 +52,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// SendMessage 的核心异步逻辑，从 async void 中分离以加固异常边界。
         /// </summary>
-        private async Task SendMessageCoreAsync(string? queuedUserText = null)
+        private async Task SendMessageCoreAsync(
+            string? queuedUserText = null,
+            IReadOnlyList<string>? queuedAttachedFilePaths = null)
         {
             bool isQueuedAppend = queuedUserText != null;
             var userText = isQueuedAppend
@@ -61,7 +63,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // ── 安全净化：防止用户通过 <|tool_calls|> 等标记注入工具调用 ──
             userText = StringExtensions.SanitizeUserInput(userText ?? string.Empty);
             if (string.IsNullOrWhiteSpace(userText)) userText = string.Empty;
-            bool hasAttachments = !isQueuedAppend && _attachedFilePaths.Count > 0;
+            // 排队项派发时用入队时快照的附件路径；普通发送用输入区当前附件。
+            List<string> attachmentPaths = isQueuedAppend
+                ? (queuedAttachedFilePaths?.ToList() ?? new List<string>())
+                : _attachedFilePaths;
+            bool hasAttachments = attachmentPaths.Count > 0;
 
             // ── 输入历史记录（仅记录用户实际输入，不含技能指令解析结果）──
             if (!isQueuedAppend && !string.IsNullOrEmpty(userText) && !userText.StartsWith("/"))
@@ -192,28 +198,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 与 BuiltInToolService/BaseAgent 工具层读同一数据源，避免 UI/工具层分裂。
             bool visionModelSelected = _apiService?.CurrentIsVision ?? false;
 
-            if (!isQueuedAppend && _attachedFilePaths.Count > 0)
+            if (attachmentPaths.Count > 0)
             {
                 StatusLabel.Text = LocalizationService.Instance["status.parsingFile"];
-                attachedFileNames = _attachedFilePaths
+                attachedFileNames = attachmentPaths
                     .Select(path => Path.GetFileName(path))
                     .Where(name => !string.IsNullOrWhiteSpace(name))
                     .Cast<string>()
                     .ToList();
 
                 // 附件只传路径引用，正文由模型按需调用 read_file 获取。
-                parseResults = FileParserService.CreateFileReferences(_attachedFilePaths);
+                parseResults = FileParserService.CreateFileReferences(attachmentPaths);
                 fileContext = FileParserService.FormatParseResultsForContext(parseResults);
 
                 if (visionModelSelected)
                 {
-                    var directImagePaths = _attachedFilePaths
+                    var directImagePaths = attachmentPaths
                         .Where(IsVisionImageFile)
                         .ToList();
-                    var directPdfPaths = _attachedFilePaths
+                    var directPdfPaths = attachmentPaths
                         .Where(IsPdfFile)
                         .ToList();
-                    var directPresentationPaths = _attachedFilePaths
+                    var directPresentationPaths = attachmentPaths
                         .Where(PresentationRenderService.IsPresentationFile)
                         .ToList();
                     var visionParts = new List<ChatContentPart>();
@@ -272,7 +278,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 缩略图需要 BitmapImage 解码 + PNG 重编码，大图/多图时很慢；
             // 此处已从上一个 Task.Run 回到 UI 线程，直接循环会卡住输入（issue #139 同类问题），
             // 因此只保留纯数据搬运，编码整体下沉到线程池。
-            var imagePathsForThumbnail = _attachedFilePaths.Where(OcrService.IsImageFile).ToList();
+            var imagePathsForThumbnail = attachmentPaths.Where(OcrService.IsImageFile).ToList();
             var thumbnailResults = await Task.Run(() =>
                 imagePathsForThumbnail
                     .Select(path => (Path: path, DataUri: CreateImageThumbnailDataUri(path)))
@@ -292,8 +298,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             // 记录视觉模型直传的 PDF 附件路径，供重试/回退恢复时重新渲染页面
-            List<string> attachedPdfPaths = _attachedFilePaths.Where(IsPdfFile).ToList();
-            List<string> attachedPresentationPaths = _attachedFilePaths
+            List<string> attachedPdfPaths = attachmentPaths.Where(IsPdfFile).ToList();
+            List<string> attachedPresentationPaths = attachmentPaths
                 .Where(PresentationRenderService.IsPresentationFile)
                 .ToList();
 
@@ -650,6 +656,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         ImageUrl = new ChatImageUrl
                         {
                             Url = $"data:{mediaType};base64,{base64}",
+                            // 记住来源路径：会话落盘只存路径，读回/发送时再按路径重建 data URI。
+                            LocalPath = path,
                         },
                     });
                 }
@@ -725,27 +733,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         private static string? CreateImageThumbnailDataUri(string imagePath)
         {
-            try
-            {
-                var bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-                bitmap.DecodePixelWidth = 96;
-                bitmap.UriSource = new Uri(imagePath, UriKind.Absolute);
-                bitmap.EndInit();
-
-                var encoder = new PngBitmapEncoder();
-                encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                using var stream = new MemoryStream();
-                encoder.Save(stream);
-                return "data:image/png;base64," + Convert.ToBase64String(stream.ToArray());
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn($"[Preview] 图片预览 DATA URI 生成失败 {Path.GetFileName(imagePath)}: {ex.Message}");
-                return null;
-            }
+            string? dataUri = LocalImageRef.TryBuildThumbnailDataUri(imagePath);
+            if (dataUri == null)
+                Logger.Warn($"[Preview] 图片预览 DATA URI 生成失败 {Path.GetFileName(imagePath)}");
+            return dataUri;
         }
 
         #endregion
@@ -851,11 +842,19 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// </summary>
         private void QueueAppendMessage(string userText)
         {
-            if (string.IsNullOrWhiteSpace(userText))
+            // 只有图片/附件没有文字时也要能入队，否则纯图片消息会被静默丢掉。
+            if (string.IsNullOrWhiteSpace(userText) && _attachedFilePaths.Count == 0)
                 return;
 
+            // 引导项只以纯文本插入当前任务上下文，带附件会丢图：强制按排队模式入队。
             var mode = _options?.AppendMessageMode ?? AppendMessageMode.Queue;
-            var item = _pendingAppendMessages.Add(userText, GetEffectiveModel(), mode);
+            if (mode == AppendMessageMode.Guidance && _attachedFilePaths.Count > 0)
+                mode = AppendMessageMode.Queue;
+
+            // 附件随消息一起入队（构造时已复制快照），派发时用这份快照，
+            // 而不是届时输入区里可能已经变了的附件。
+            var attachedPaths = _attachedFilePaths.ToList();
+            var item = _pendingAppendMessages.Add(userText, GetEffectiveModel(), mode, attachedPaths);
             lock (_lock)
             {
                 if (_activeAgent?.Context != null)
@@ -863,8 +862,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
 
             InputTextBox.Text = string.Empty;
-            // 生成中提交的文本已进入追加队列，同步草稿缓存避免切走后切回时“复活”；
-            // 此时附件并未发送（仍留在输入区供下一轮使用），只更新文本部分。
+            // 附件已随排队项入队，清空输入区并同步草稿缓存（先清附件再存草稿，
+            // 否则草稿里仍会残留已入队的附件）。
+            ClearAttachedFiles();
             SaveActiveSessionInputDraft();
             UpdateButtonsState();
             RefreshAppendQueuePanel();
@@ -966,6 +966,34 @@ namespace DeepSeek_v4_for_VisualStudio.View
             return button;
         }
 
+        /// <summary>
+        /// 构造排队面板的附件行：显示入队时的附件文件名，ToolTip 给完整路径。
+        /// </summary>
+        /// <param name="item">待处理的追加消息。</param>
+        /// <param name="L">本地化服务。</param>
+        /// <returns>附件行文本块；无附件时返回 null。</returns>
+        private static TextBlock? CreateAppendQueueAttachmentsText(PendingAppendMessage item, LocalizationService L)
+        {
+            if (item.AttachedFilePaths.Count == 0) return null;
+
+            var names = item.AttachedFilePaths
+                .Select(path => Path.GetFileName(path))
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Select(name => name!)
+                .ToList();
+            if (names.Count == 0) return null;
+
+            return new TextBlock
+            {
+                Text = string.Format(L["chat.append.attachments"], string.Join("、", names)),
+                Foreground = System.Windows.Media.Brushes.LightSteelBlue,
+                FontSize = 10,
+                Margin = new Thickness(0, 1, 0, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                ToolTip = string.Join(Environment.NewLine, item.AttachedFilePaths),
+            };
+        }
+
         private void RefreshAppendQueuePanel()
         {
             if (!Dispatcher.CheckAccess())
@@ -1061,6 +1089,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         Margin = new Thickness(0, 2, 0, 0),
                         TextTrimming = TextTrimming.CharacterEllipsis,
                     });
+                    var editAttachmentsText = CreateAppendQueueAttachmentsText(item, L);
+                    if (editAttachmentsText != null)
+                        info.Children.Add(editAttachmentsText);
 
                     var saveButton = CreateAppendQueueIconButton(
                         "\uE74E",
@@ -1110,6 +1141,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         FontSize = 10,
                         TextTrimming = TextTrimming.CharacterEllipsis,
                     });
+                    var attachmentsText = CreateAppendQueueAttachmentsText(item, L);
+                    if (attachmentsText != null)
+                        info.Children.Add(attachmentsText);
 
                     var toggleButton = new Button
                     {
@@ -1166,16 +1200,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
             StatusLabel.Text = string.Format(
                 LocalizationService.Instance["status.appendMessage.autoSending"],
                 next.Model);
-            _ = StartQueuedAppendAsync(next.Text);
+            _ = StartQueuedAppendAsync(next.Text, next.AttachedFilePaths);
             return true;
         }
 
 #pragma warning disable VSTHRD100
-        private async Task StartQueuedAppendAsync(string text)
+        private async Task StartQueuedAppendAsync(
+            string text,
+            IReadOnlyList<string>? attachedFilePaths)
         {
             try
             {
-                await SendMessageCoreAsync(text);
+                await SendMessageCoreAsync(text, attachedFilePaths);
             }
             catch (Exception ex)
             {

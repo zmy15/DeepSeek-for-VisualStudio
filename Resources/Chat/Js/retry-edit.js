@@ -591,6 +591,13 @@ window._showCopyFeedback=function(msgIndex){
                     var st = document.getElementById('status-text');
                     if (st) st.textContent = '';
                 }else if(msg.type==='prependHtml'){
+                    // 先移除旧的「加载更早」入口：前插的 html 自带新按钮（“还有 N 条”已更新），
+                    // 旧按钮不移除会残留在消息中间，多次加载后出现多个入口。
+                    var oldWraps=document.querySelectorAll('#load-earlier-wrap');
+                    for(var ow=0;ow<oldWraps.length;ow++){
+                        var owp=oldWraps[ow].parentNode;
+                        if(owp)owp.removeChild(oldWraps[ow]);
+                    }
                     var cc2=document.getElementById('chat-container');
                     if(cc2){
                         cc2.insertAdjacentHTML('afterbegin',msg.html);
@@ -1001,4 +1008,26 @@ window._showCopyFeedback=function(msgIndex){
             window.__scrollToBottom('auto');
         }
     }
+
+    // ── 滚到顶部自动加载更早的消息 ──
+    // 按钮 #load-earlier-btn 只在还有更早消息时由 C# 侧渲染（BuildMessagesWindowHtml）；
+    // 每次「上滚到顶」只自动拉一批：滚离顶部（>120px）才重新武装，避免前插后仍停在
+    // 顶端时反复请求、一口气拉回整段历史。想继续加载可再滚一次或点按钮。
+    var __loadEarlierArmed=false;
+    var __loadEarlierTick=false;
+    function __autoLoadEarlierCheck(){
+        __loadEarlierTick=false;
+        var y=window.scrollY||document.documentElement.scrollTop||document.body.scrollTop||0;
+        if(y>120){__loadEarlierArmed=true;return;}
+        if(y>40||!__loadEarlierArmed)return;
+        if(!document.getElementById('load-earlier-btn'))return;
+        __loadEarlierArmed=false;
+        if(typeof window.__loadEarlier==='function')window.__loadEarlier();
+    }
+    window.addEventListener('scroll',function(){
+        if(__loadEarlierTick)return;
+        __loadEarlierTick=true;
+        if(window.requestAnimationFrame)window.requestAnimationFrame(__autoLoadEarlierCheck);
+        else setTimeout(__autoLoadEarlierCheck,50);
+    },{passive:true});
 })();

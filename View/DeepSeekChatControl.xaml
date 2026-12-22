@@ -350,6 +350,139 @@
                 </Setter.Value>
             </Setter>
         </Style>
+
+        <!-- ═══ 历史浮层右键菜单主题化样式 ═══
+             ContextMenu / MenuItem 活在被 Popup 托管的独立根上，隐式样式命中不到，
+             因此在代码里显式套用（见 Sessions.cs 的 ApplyHistoryMenuTheme）。
+             所有颜色走 DynamicResource 画刷键，由 ApplyHistoryMenuTheme 复制进 menu.Resources，
+             确保跨 Popup 根也能解析并跟随主题切换。 -->
+        <Style x:Key="HistoryContextMenuStyle" TargetType="ContextMenu">
+            <Setter Property="Background" Value="{DynamicResource HistoryMenuBackgroundBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource HistoryMenuForegroundBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource HistoryMenuBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="HasDropShadow" Value="False" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}"
+                                SnapsToDevicePixels="True">
+                            <StackPanel IsItemsHost="True"
+                                        Grid.IsSharedSizeScope="True"
+                                        KeyboardNavigation.DirectionalNavigation="Cycle" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- 菜单项（子菜单项形态）：支持复选勾、右侧子菜单箭头与子菜单弹层；
+             默认 Aero2 模板的勾选底色/菜单背景取系统色，深色主题下会露白，故整体替换模板。 -->
+        <Style x:Key="HistoryMenuItemStyle" TargetType="MenuItem">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource HistoryMenuForegroundBrush}" />
+            <Setter Property="Padding" Value="0,5,10,5" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Grid>
+                            <Border x:Name="ItemBorder"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="3"
+                                    Padding="{TemplateBinding Padding}"
+                                    SnapsToDevicePixels="True">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="18" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <!-- 复选勾：仅 IsChecked 时显示 -->
+                                    <Path x:Name="CheckMark"
+                                          Grid.Column="0"
+                                          Data="M0,4 L3,7.2 L8.5,1"
+                                          Stroke="{TemplateBinding Foreground}"
+                                          StrokeThickness="1.5"
+                                          StrokeStartLineCap="Round"
+                                          StrokeEndLineCap="Round"
+                                          StrokeLineJoin="Round"
+                                          HorizontalAlignment="Left"
+                                          VerticalAlignment="Center"
+                                          Visibility="Collapsed" />
+                                    <ContentPresenter Grid.Column="1"
+                                                      ContentSource="Header"
+                                                      RecognizesAccessKey="True"
+                                                      VerticalAlignment="Center" />
+                                    <!-- 子菜单箭头：仅有子项时显示 -->
+                                    <Path x:Name="SubmenuArrow"
+                                          Grid.Column="2"
+                                          Data="M0,0 L4,4.5 L0,9 Z"
+                                          Fill="{TemplateBinding Foreground}"
+                                          Margin="12,0,0,0"
+                                          VerticalAlignment="Center"
+                                          Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+                            <Popup x:Name="PART_Popup"
+                                   Placement="Right"
+                                   HorizontalOffset="0"
+                                   VerticalOffset="-4"
+                                   IsOpen="{TemplateBinding IsSubmenuOpen}"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   PopupAnimation="None">
+                                <Border Background="{DynamicResource HistoryMenuBackgroundBrush}"
+                                        BorderBrush="{DynamicResource HistoryMenuBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="2"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel IsItemsHost="True"
+                                                Grid.IsSharedSizeScope="True"
+                                                KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="HasItems" Value="True">
+                                <Setter TargetName="SubmenuArrow" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBorder" Property="Background"
+                                        Value="{DynamicResource HistoryMenuItemHoverBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground"
+                                        Value="{DynamicResource HistoryMenuDisabledForegroundBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="HistoryMenuSeparatorStyle" TargetType="Separator">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" Margin="6,3"
+                                Background="{DynamicResource HistoryMenuSeparatorBrush}"
+                                SnapsToDevicePixels="True" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
     </UserControl.Resources>
 
     <Grid Margin="0">
@@ -385,6 +518,8 @@
                             Foreground="#888888"
                             Cursor="Hand"
                             VerticalAlignment="Center" />
+                    <!-- Background=Transparent 是必需的：TextBlock 无填充时只有文字笔画参与命中测试，
+                         双击落在文字旁边的空白处收不到 MouseLeftButtonDown，重命名会时灵时不灵。 -->
                     <TextBlock x:Name="CurrentSessionTitle"
                                Text=""
                                FontSize="12"
@@ -392,7 +527,29 @@
                                VerticalAlignment="Center"
                                Margin="8,0,0,0"
                                TextTrimming="CharacterEllipsis"
-                               MaxWidth="220" />
+                               MaxWidth="220"
+                               Background="Transparent"
+                               Cursor="Hand"
+                               ToolTip="{utils:I18n input.renameSessionItemTip}"
+                               MouseLeftButtonDown="CurrentSessionTitle_MouseLeftButtonDown" />
+                    <!-- 标题栏就地编辑框：双击标题切换显隐，Enter 提交、Esc 取消、失焦提交。
+                         与 CurrentSessionTitle 互斥显示；不打开历史浮层——StaysOpen=False 的 Popup
+                         在 MouseLeftButtonDown 里打开后会因鼠标捕获丢失而立即关闭（之前的一闪而过）。 -->
+                    <TextBox x:Name="CurrentSessionTitleEditor"
+                             Visibility="Collapsed"
+                             FontSize="12"
+                             MinWidth="120"
+                             MaxWidth="220"
+                             MaxLength="80"
+                             Padding="2,0"
+                             Margin="8,0,0,0"
+                             VerticalAlignment="Center"
+                             Background="{DynamicResource HistoryEditorBackgroundBrush}"
+                             Foreground="{DynamicResource HistoryEditorForegroundBrush}"
+                             CaretBrush="{DynamicResource HistoryEditorForegroundBrush}"
+                             BorderBrush="{DynamicResource HistoryEditorBorderBrush}"
+                             KeyDown="CurrentSessionTitleEditor_KeyDown"
+                             LostFocus="CurrentSessionTitleEditor_LostFocus" />
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
@@ -447,24 +604,138 @@
                StaysOpen="False"
                AllowsTransparency="True"
                Focusable="False"
-               PopupAnimation="Fade">
+               PopupAnimation="Fade"
+               Closed="HistoryPopup_Closed">
             <Border x:Name="HistoryPopupBorder"
                     Background="#2D2D2D"
                     BorderBrush="#555555"
                     BorderThickness="1"
                     CornerRadius="6"
                     Padding="4"
-                    MinWidth="300"
-                    MaxHeight="380">
-                <ListBox x:Name="HistoryListBox"
+                    Width="380"
+                    MaxHeight="380"
+                    PreviewMouseDown="HistoryPopupBorder_PreviewMouseDown">
+                <!-- 顶部 chips 用 Auto、列表用 * ：新增 chips 行后列表自动收缩，不会溢出浮层 -->
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- 标签筛选 chips：「全部」+ 所有现存标签。左键筛选，右键删除标签（见 TagFilterChip_*） -->
+                    <Border Grid.Row="0"
+                            BorderBrush="#3F3F3F"
+                            BorderThickness="0,0,0,1"
+                            Margin="0,0,0,4"
+                            Padding="2,0,2,4">
+                        <ItemsControl x:Name="TagFilterItemsControl">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <!-- Background=Transparent 是必需的：Grid 无填充时空白处收不到鼠标事件 -->
+                                    <Grid Background="Transparent"
+                                          Cursor="Hand"
+                                          Margin="0,0,4,4"
+                                          Tag="{Binding}"
+                                          ToolTip="{utils:I18n input.filterByTagTip}"
+                                          MouseLeftButtonDown="TagFilterChip_Click"
+                                          MouseRightButtonUp="TagFilterChip_MouseRightButtonUp">
+                                        <!-- 选中/未选中两层叠放，用显隐字符串切换，不引入值转换器 -->
+                                        <Border Background="#094771" CornerRadius="9" Padding="8,2"
+                                                Visibility="{Binding SelectedVisibility}">
+                                            <TextBlock Text="{Binding Name}" FontSize="11" Foreground="#FFFFFF" />
+                                        </Border>
+                                        <Border Background="#3C3C3C" CornerRadius="9" Padding="8,2"
+                                                Visibility="{Binding UnselectedVisibility}">
+                                            <TextBlock Text="{Binding Name}" FontSize="11" Foreground="#B0B0B0" />
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Border>
+
+                <ListBox Grid.Row="1"
+                         x:Name="HistoryListBox"
                          Background="Transparent"
                          BorderThickness="0"
                          Style="{StaticResource HistoryListBoxStyle}"
                          SelectionChanged="HistoryListBox_SelectionChanged"
-                         VirtualizingPanel.ScrollUnit="Pixel">
+                         AllowDrop="True"
+                         PreviewMouseLeftButtonDown="HistoryListBox_PreviewMouseLeftButtonDown"
+                         PreviewMouseMove="HistoryListBox_PreviewMouseMove"
+                         PreviewMouseLeftButtonUp="HistoryListBox_PreviewMouseLeftButtonUp"
+                         DragOver="HistoryListBox_DragOver"
+                         DragLeave="HistoryListBox_DragLeave"
+                         Drop="HistoryListBox_Drop"
+                         VirtualizingPanel.IsVirtualizing="True"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
+                         VirtualizingPanel.ScrollUnit="Item">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid Margin="4,3">
+                            <!-- 一个模板承载两种行：分组标题行（GroupHeaderVisibility）与会话行（SessionRowVisibility），
+                                 两者互斥显隐；Background=Transparent 保证整行可命中。 -->
+                            <Grid Background="Transparent" Margin="4,3">
+                                <!-- ── 分组标题行：点击折叠/展开，右键重命名或删除分组 ── -->
+                                <Border Background="Transparent"
+                                        Cursor="Hand"
+                                        Visibility="{Binding GroupHeaderVisibility}"
+                                        MouseLeftButtonDown="HistoryGroupHeader_MouseLeftButtonDown"
+                                        MouseRightButtonUp="HistoryGroupHeader_MouseRightButtonUp">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding GroupToggleGlyphText}"
+                                                   FontSize="10"
+                                                   Foreground="#888888"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,4,0" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding GroupHeaderText}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#CCCCCC"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding SessionCountText}"
+                                                   FontSize="10"
+                                                   Foreground="#888888"
+                                                   VerticalAlignment="Center"
+                                                   Margin="6,0,0,0" />
+                                        <!-- 标题行就地重命名：右键菜单触发，Enter 提交、Esc 取消 -->
+                                        <TextBox x:Name="HistoryHeaderGroupEditor"
+                                                 Grid.Column="3"
+                                                 Text="{Binding EditingGroupText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding GroupEditorVisibility}"
+                                                 FontSize="12"
+                                                 Background="{DynamicResource HistoryEditorBackgroundBrush}"
+                                                 Foreground="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 CaretBrush="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 BorderBrush="{DynamicResource HistoryEditorBorderBrush}"
+                                                 MinWidth="100"
+                                                 MaxWidth="160"
+                                                 MaxLength="20"
+                                                 Padding="2,0"
+                                                 Margin="6,0,0,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.groupEditorPlaceholder}"
+                                                 KeyDown="HistoryHeaderGroupEditor_KeyDown"
+                                                 LostFocus="HistoryHeaderGroupEditor_LostFocus" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- ── 会话行：原有两列布局原样保留，仅外层多了显隐绑定 ── -->
+                                <Grid Visibility="{Binding SessionRowVisibility}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -479,10 +750,73 @@
                                                    VerticalAlignment="Center"
                                                    ToolTip="{Binding RunningBadgeText}"
                                                    Visibility="{Binding RunningBadgeVisibility}" />
+                                        <!-- 就地重命名：双击标题进入编辑态。Background=Transparent 是必需的，
+                                             否则 TextBlock 无命中区域，收不到 MouseLeftButtonDown。 -->
                                         <TextBlock Text="{Binding Title}"
                                                    FontSize="12"
-                                                   TextTrimming="CharacterEllipsis" />
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Background="Transparent"
+                                                   Visibility="{Binding TitleVisibility}"
+                                                   MouseLeftButtonDown="HistoryTitle_MouseLeftButtonDown" />
+                                        <TextBox Text="{Binding EditingTitle, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding EditorVisibility}"
+                                                 FontSize="12"
+                                                 Background="{DynamicResource HistoryEditorBackgroundBrush}"
+                                                 Foreground="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 CaretBrush="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 BorderBrush="{DynamicResource HistoryEditorBorderBrush}"
+                                                 MinWidth="140"
+                                                 MaxWidth="220"
+                                                 MaxLength="80"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 KeyDown="HistoryRenameEditor_KeyDown"
+                                                 LostFocus="HistoryRenameEditor_LostFocus" />
+                                        <!-- 分组就地编辑框：与标题编辑框互斥显隐 -->
+                                        <TextBox x:Name="HistoryGroupEditor"
+                                                 Text="{Binding EditingGroupText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding GroupEditorVisibility}"
+                                                 FontSize="12"
+                                                 Background="{DynamicResource HistoryEditorBackgroundBrush}"
+                                                 Foreground="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 CaretBrush="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 BorderBrush="{DynamicResource HistoryEditorBorderBrush}"
+                                                 MinWidth="100"
+                                                 MaxWidth="160"
+                                                 MaxLength="20"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.groupEditorPlaceholder}"
+                                                 KeyDown="HistoryGroupEditor_KeyDown"
+                                                 LostFocus="HistoryGroupEditor_LostFocus" />
+                                        <!-- 标签就地编辑框：逗号分隔多个标签 -->
+                                        <TextBox x:Name="HistoryTagEditor"
+                                                 Text="{Binding EditingTagsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding TagEditorVisibility}"
+                                                 FontSize="12"
+                                                 Background="{DynamicResource HistoryEditorBackgroundBrush}"
+                                                 Foreground="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 CaretBrush="{DynamicResource HistoryEditorForegroundBrush}"
+                                                 BorderBrush="{DynamicResource HistoryEditorBorderBrush}"
+                                                 MinWidth="140"
+                                                 MaxWidth="220"
+                                                 MaxLength="120"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.tagEditorPlaceholder}"
+                                                 KeyDown="HistoryTagEditor_KeyDown"
+                                                 LostFocus="HistoryTagEditor_LostFocus" />
                                     </StackPanel>
+                                    <TextBlock Text="{Binding GroupLabelText}"
+                                               Visibility="{Binding GroupLabelVisibility}"
+                                               Foreground="#888888"
+                                               FontSize="10"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding TagsText}"
+                                               Visibility="{Binding TagsVisibility}"
+                                               Foreground="#4EC9B0"
+                                               FontSize="10"
+                                               TextTrimming="CharacterEllipsis" />
                                     <TextBlock Text="{Binding LastActiveText}"
                                                Foreground="#888888"
                                                FontSize="10" />
@@ -490,19 +824,31 @@
                                 <StackPanel Grid.Column="1"
                                             Orientation="Horizontal"
                                             VerticalAlignment="Center">
-                                    <Button Content="&#xE74E;"
+                                    <!-- 行内只留「重命名 / 删除」这两个高频操作；编辑标签、编辑分组（及开发者开启时的导出评测）
+                                         收进「⋯」溢出菜单，避免右侧图标堆得太挤。 -->
+                                    <Button Content="&#xE70F;"
                                             FontFamily="{StaticResource IconFontFamily}"
                                             FontSize="11"
-                                            Foreground="#D7BA7D"
+                                            Foreground="#888888"
                                             Background="Transparent"
                                             BorderThickness="0"
                                             Cursor="Hand"
                                             Padding="4,2"
-                                            ToolTip="导出此会话评测"
-                                            Loaded="HistoryExportButton_Loaded"
-                                            Visibility="{Binding ExportVisibility}"
+                                            ToolTip="重命名此对话"
+                                            Loaded="HistoryRenameButton_Loaded"
                                             Tag="{Binding Id}"
-                                            Click="ExportHistoryItem_Click" />
+                                            Click="RenameHistoryItem_Click" />
+                                    <Button Content="&#xE712;"
+                                            FontFamily="{StaticResource IconFontFamily}"
+                                            FontSize="11"
+                                            Foreground="#888888"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Cursor="Hand"
+                                            Padding="4,2"
+                                            ToolTip="{utils:I18n input.moreActionsTip}"
+                                            Tag="{Binding Id}"
+                                            Click="HistoryMoreActions_Click" />
                                     <Button Content="&#xE74D;"
                                             FontFamily="{StaticResource IconFontFamily}"
                                             FontSize="11"
@@ -517,6 +863,7 @@
                                             Tag="{Binding Id}"
                                             Click="DeleteHistoryItem_Click" />
                                 </StackPanel>
+                                </Grid>
                             </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -544,6 +891,13 @@
                                                         Property="Background"
                                                         Value="{DynamicResource HistoryItemSelectedBrush}" />
                                             </Trigger>
+                                            <!-- 分组标题行的点击只表示折叠/展开，不代表切换会话，
+                                                 因此覆盖掉选中高亮（放在最后，优先级高于 IsSelected）。 -->
+                                            <DataTrigger Binding="{Binding IsGroupHeader}" Value="True">
+                                                <Setter TargetName="HB"
+                                                        Property="Background"
+                                                        Value="Transparent" />
+                                            </DataTrigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
@@ -551,6 +905,7 @@
                         </Style>
                     </ListBox.ItemContainerStyle>
                 </ListBox>
+                </Grid>
             </Border>
         </Popup>
 
@@ -727,12 +1082,12 @@
                                 HorizontalAlignment="Right"
                                 VerticalAlignment="Center">
                         <TextBlock x:Name="ChangeSummaryAdded"
-                                   Foreground="#4EC9B0"
+                                   Foreground="{DynamicResource ChangeSummaryAddedBrush}"
                                    FontSize="11"
                                    VerticalAlignment="Center"
                                    Margin="0,0,8,0" />
                         <TextBlock x:Name="ChangeSummaryRemoved"
-                                   Foreground="#E07878"
+                                   Foreground="{DynamicResource ChangeSummaryRemovedBrush}"
                                    FontSize="11"
                                    VerticalAlignment="Center"
                                    Margin="0,0,10,0" />
@@ -779,17 +1134,17 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0"
                                            Text="{Binding FileName}"
-                                           Foreground="#D4D4D4"
+                                           Foreground="{DynamicResource ChangeSummaryFileForegroundBrush}"
                                            FontSize="11"
                                            TextTrimming="CharacterEllipsis" />
                                 <TextBlock Grid.Column="1"
                                            Text="{Binding AddedText}"
-                                           Foreground="#4EC9B0"
+                                           Foreground="{DynamicResource ChangeSummaryAddedBrush}"
                                            FontSize="11"
                                            Margin="8,0,0,0" />
                                 <TextBlock Grid.Column="2"
                                            Text="{Binding RemovedText}"
-                                           Foreground="#E07878"
+                                           Foreground="{DynamicResource ChangeSummaryRemovedBrush}"
                                            FontSize="11"
                                            Margin="6,0,0,0" />
                             </Grid>
@@ -810,7 +1165,7 @@
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="CIB" Property="Background" Value="#3C3C3C" />
+                                                <Setter TargetName="CIB" Property="Background" Value="{DynamicResource ChangeSummaryItemHoverBrush}" />
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>

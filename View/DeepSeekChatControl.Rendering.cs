@@ -2065,13 +2065,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var msg = _messages[i];
                 if (msg.Role == "user")
                 {
+                    // 缩略图 base64 不落盘（树写盘时被排除）：加载历史后 AttachedImageDataUris 为空，
+                    // 这里按 AttachedImagePaths 现场重建并缓存回内存，保证缩略图仍能显示。
+                    var imageThumbnails = ChatHtmlService.ResolveUserImageThumbnails(msg);
                     sb.Append(ChatHtmlService.BuildUserMessageHtml(
                         msg.Content ?? string.Empty,
                         msg.AttachedFiles.Count > 0 ? msg.AttachedFiles : null,
                         i,
-                        msg.AttachedImageDataUris.Count > 0 ? msg.AttachedImageDataUris : null,
-                        msg.AttachedImageFileNames.Count > 0 ? msg.AttachedImageFileNames : null,
-                        msg.AttachedImagePaths.Count > 0 ? msg.AttachedImagePaths : null));
+                        imageThumbnails.DataUris,
+                        imageThumbnails.FileNames,
+                        imageThumbnails.Paths));
                     if (msg.SiblingCount > 1)
                     {
                         sb.Append(ChatHtmlService.BuildBranchNavHtml(msg, i));

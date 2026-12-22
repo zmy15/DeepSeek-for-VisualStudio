@@ -89,15 +89,27 @@ public class ChatPersistenceServiceTests
                     Title = "Test Session",
                     CreatedAt = new DateTime(2026, 5, 15),
                     LastActiveAt = new DateTime(2026, 5, 15),
-                    CompressedSummaries = new List<CompressedTurnSummary>
+                    // 新格式：压缩摘要存进 History 快照（旧的 ChatSession.CompressedSummaries 只读不写）
+                    History = new SessionHistorySnapshot
                     {
-                        new()
+                        Entries = new List<ContextEntryDto>
                         {
-                            FromTurn = 1,
-                            ToTurn = 3,
-                            Summary = "persisted-summary",
-                            OriginalTokens = 100,
-                            CompressedTokens = 20,
+                            new()
+                            {
+                                Role = "user",
+                                Content = "hello",
+                            },
+                        },
+                        CompressedSummaries = new List<CompressedTurnSummary>
+                        {
+                            new()
+                            {
+                                FromTurn = 1,
+                                ToTurn = 3,
+                                Summary = "persisted-summary",
+                                OriginalTokens = 100,
+                                CompressedTokens = 20,
+                            },
                         },
                     },
                 }
@@ -105,23 +117,117 @@ public class ChatPersistenceServiceTests
             ActiveSessionId = "session-1",
         };
 
-        // Act: 保存
-        ChatPersistenceService.SaveSessions(testPath, original);
+        try
+        {
+            // Act: 保存
+            ChatPersistenceService.SaveSessions(testPath, original);
 
-        // Act: 加载
-        var loaded = ChatPersistenceService.LoadSessions(testPath);
+            // Act: 加载
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
 
-        // Assert
-        loaded.Should().NotBeNull();
-        loaded.Sessions.Should().HaveCount(1);
-        loaded.Sessions[0].Id.Should().Be("session-1");
-        loaded.Sessions[0].Title.Should().Be("Test Session");
-        loaded.Sessions[0].CompressedSummaries.Should().ContainSingle();
-        loaded.Sessions[0].CompressedSummaries[0].Summary.Should().Be("persisted-summary");
-        loaded.ActiveSessionId.Should().Be("session-1");
+            // Assert
+            loaded.Should().NotBeNull();
+            loaded.Sessions.Should().HaveCount(1);
+            loaded.Sessions[0].Id.Should().Be("session-1");
+            loaded.Sessions[0].Title.Should().Be("Test Session");
+            loaded.Sessions[0].History.Should().NotBeNull();
+            loaded.Sessions[0].History!.Entries.Should().ContainSingle();
+            loaded.Sessions[0].History!.CompressedSummaries.Should().ContainSingle();
+            loaded.Sessions[0].History!.CompressedSummaries[0].Summary.Should().Be("persisted-summary");
+            loaded.ActiveSessionId.Should().Be("session-1");
 
-        // Cleanup
-        ChatPersistenceService.DeleteAllSessions(testPath);
+            // 旧字段只读不写：保存出的 JSON 里 ChatSession 上不应再出现三个废弃字段
+            string json = File.ReadAllText(ChatPersistenceService.GetStoragePath(testPath), Encoding.UTF8);
+            using var document = JsonDocument.Parse(json);
+            var sessionElement = document.RootElement.GetProperty("sessions")[0];
+            sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
+            sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
+            sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
+        }
+        finally
+        {
+            // Cleanup
+            ChatPersistenceService.DeleteAllSessions(testPath);
+        }
+    }
+
+    /// <summary>
+    /// 旧字段（apiHistory / compressedSummaries / treeDataJson）只保留读取兼容：
+    /// 旧格式文件仍能加载并迁移进 History 快照，再保存后旧字段不再写出。
+    /// </summary>
+    [Fact]
+    public void LegacySessionFields_AreReadableButNotWrittenBack()
+    {
+        var testPath = string.Format(@"F:\TestData\LegacyFields{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
+        const string legacyJson = """
+            {
+              "solutionPath": "placeholder",
+              "lastSaved": "2026-12-22T10:00:00",
+              "activeSessionId": "legacy-session",
+              "sessions": [
+                {
+                  "id": "legacy-session",
+                  "title": "Legacy",
+                  "apiHistory": [
+                    { "role": "user", "content": "legacy question" }
+                  ],
+                  "compressedSummaries": [
+                    {
+                      "fromTurn": 1,
+                      "toTurn": 2,
+                      "summary": "legacy-summary",
+                      "originalTokens": 50,
+                      "compressedTokens": 10
+                    }
+                  ],
+                  "treeDataJson": "{\"nodes\":[]}",
+                  "createdAt": "2026-12-01T10:00:00",
+                  "lastActiveAt": "2026-12-01T10:00:00"
+                }
+              ]
+            }
+            """;
+
+        try
+        {
+            File.WriteAllText(storagePath, legacyJson);
+
+            // 1) 旧格式仍能读入：三个旧字段原样反序列化
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
+            var session = loaded.Sessions.Should().ContainSingle().Subject;
+            session.History.Should().BeNull("旧文件只有旧字段，History 快照要到迁移时才生成");
+            session.ApiHistory.Should().ContainSingle();
+            session.CompressedSummaries.Should().ContainSingle();
+            session.TreeDataJson.Should().Be("{\"nodes\":[]}");
+
+            // 旧字段可迁移成新快照（读取兼容路径不变）
+            var snapshot = session.History ?? session.UpgradeLegacyHistory();
+            snapshot.Should().NotBeNull();
+            snapshot!.Entries.Should().ContainSingle();
+            snapshot.CompressedSummaries.Should().ContainSingle()
+                .Which.Summary.Should().Be("legacy-summary");
+            snapshot.TreeDataJson.Should().Be("{\"nodes\":[]}");
+
+            // 2) 再保存：ChatSession 上的旧字段不再写出，新快照里同名的新字段必须照常写出
+            session.History = snapshot;
+            ChatPersistenceService.SaveSessions(testPath, loaded);
+
+            string json = File.ReadAllText(storagePath, Encoding.UTF8);
+            using var document = JsonDocument.Parse(json);
+            var sessionElement = document.RootElement.GetProperty("sessions")[0];
+            sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
+            sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
+            sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
+
+            var historyElement = sessionElement.GetProperty("history");
+            historyElement.TryGetProperty("compressedSummaries", out _).Should().BeTrue();
+            historyElement.TryGetProperty("treeDataJson", out _).Should().BeTrue();
+        }
+        finally
+        {
+            ChatPersistenceService.DeleteAllSessions(testPath);
+        }
     }
 
     /// <summary>

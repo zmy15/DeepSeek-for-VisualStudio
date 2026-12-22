@@ -42,11 +42,25 @@ namespace DeepSeek_v4_for_VisualStudio.Models
 
         public AppendMessageState State { get; internal set; }
 
-        public PendingAppendMessage(string text, string model, AppendMessageMode mode)
+        /// <summary>
+        /// 入队时输入区附件（图片 / PDF / 其他文件）的路径快照。
+        /// 与 <see cref="Text"/> 一同排队，保证排队项派发时仍能携带附件。
+        /// </summary>
+        public IReadOnlyList<string> AttachedFilePaths { get; }
+
+        public PendingAppendMessage(
+            string text,
+            string model,
+            AppendMessageMode mode,
+            IReadOnlyList<string>? attachedFilePaths = null)
         {
             Text = text ?? string.Empty;
             Model = model ?? string.Empty;
             Mode = mode;
+            // 复制一份快照：入队后输入区的附件列表还会被清空/重新添加，不能持有原引用。
+            AttachedFilePaths = attachedFilePaths == null
+                ? Array.Empty<string>()
+                : attachedFilePaths.Where(path => !string.IsNullOrWhiteSpace(path)).ToList();
         }
     }
 
@@ -60,11 +74,23 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         private readonly List<PendingAppendMessage> _items = new();
         private long _sequence;
 
-        public PendingAppendMessage Add(string text, string model, AppendMessageMode mode)
+        /// <summary>
+        /// 新增一条待处理追加消息。
+        /// </summary>
+        /// <param name="text">消息文本，可为空（仅附件时）。</param>
+        /// <param name="model">发送时使用的模型名。</param>
+        /// <param name="mode">追加模式（排队 / 引导）。</param>
+        /// <param name="attachedFilePaths">入队时输入区附件路径的快照，可为 null。</param>
+        /// <returns>新建的排队项。</returns>
+        public PendingAppendMessage Add(
+            string text,
+            string model,
+            AppendMessageMode mode,
+            IReadOnlyList<string>? attachedFilePaths = null)
         {
             lock (_sync)
             {
-                var item = new PendingAppendMessage(text, model, mode)
+                var item = new PendingAppendMessage(text, model, mode, attachedFilePaths)
                 {
                     Sequence = ++_sequence,
                 };
@@ -88,6 +114,10 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 var item = _items.FirstOrDefault(candidate =>
                     string.Equals(candidate.Id, id, StringComparison.Ordinal));
                 if (item == null || item.State != AppendMessageState.Pending)
+                    return false;
+
+                // 引导项只以纯文本插入当前任务的上下文，带附件的消息切到引导会丢图，直接拒绝。
+                if (item.Mode == AppendMessageMode.Queue && item.AttachedFilePaths.Count > 0)
                     return false;
 
                 item.Mode = item.Mode == AppendMessageMode.Queue

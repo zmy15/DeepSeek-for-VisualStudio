@@ -137,3 +137,21 @@ ul,ol{padding-left:22px;margin:6px 0}li{margin:2px 0}blockquote{border-left:3px 
 .file-delete-btn-cancel{background:#e8e8e8;color:#555;border:1px solid #ccc;padding:6px 16px;border-radius:4px;cursor:pointer;font-size:12px;transition:all .15s}
 .file-delete-btn-cancel:hover{background:#d0d0d0;color:#333}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:#f0f0f0}::-webkit-scrollbar-thumb{background:#ccc;border-radius:4px}::-webkit-scrollbar-thumb:hover{background:#999}
+/* ── 用户消息定位条（user-message-rail.js）：左侧刻度 + 悬停预览卡 + 点击高亮 ── */
+.user-msg-rail{position:fixed;left:3px;top:20px;bottom:20px;width:14px;display:none;z-index:40}
+.user-msg-rail.visible{display:block}
+.user-msg-tick{position:absolute;left:2px;width:10px;height:2px;padding:0;border:0;border-radius:1px;background:#c4c4c4;cursor:pointer;opacity:.7;transition:opacity .15s,background .15s}
+.user-msg-tick:hover,.user-msg-tick:focus{opacity:1;background:#0078d4;outline:none}
+.user-msg-tick.active{opacity:1;background:#2ea87a}
+.user-msg-preview{position:fixed;display:none;z-index:60;max-width:280px;background:#ffffff;border:1px solid #d0d0d0;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.18);padding:8px 10px;pointer-events:none}
+.user-msg-preview.visible{display:block}
+.user-msg-preview-title{font-size:12px;font-weight:600;color:#222222;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:2px}
+.user-msg-preview-body{font-size:11px;color:#666666;line-height:1.5;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.user-msg-flash{border-radius:8px;animation:user-msg-flash-anim 1.2s ease-out}
+@keyframes user-msg-flash-anim{0%{background-color:rgba(0,120,212,.18)}100%{background-color:transparent}}
+/* ── “加载更早的消息”按钮（ChatHtmlService.BuildLoadEarlierButtonHtml 生成）──
+   .msg-action-btn 默认 opacity:0，只靠 .msg-wrapper:hover 才显形；该按钮不在 .msg-wrapper 内，
+   必须单独覆盖为常显，否则用户滚到窗口顶部也看不到入口。 */
+#load-earlier-wrap{text-align:center;padding:8px 0;margin-top:4px}
+#load-earlier-btn.msg-action-btn{opacity:1;border:1px solid #ccc;border-radius:6px;background:transparent;color:#666;cursor:pointer;padding:4px 14px;font-size:11px;min-height:26px;line-height:1.4;box-sizing:border-box}
+#load-earlier-btn.msg-action-btn:hover{background:#e8e8e8;color:#333;border-color:#bbb}

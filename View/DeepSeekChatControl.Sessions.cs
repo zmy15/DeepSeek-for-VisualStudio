@@ -5,12 +5,15 @@ using DeepSeek_v4_for_VisualStudio.Utils;
 using Microsoft.VisualStudio.Shell;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Controls;
 using System.Windows;
+using System.Windows.Input;
 
 namespace DeepSeek_v4_for_VisualStudio.View
 {
@@ -207,6 +210,42 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 树写盘专用 JSON 选项：把 <see cref="ChatMessage.AttachedImageDataUris"/>（96px 缩略图 base64）
+        /// 从序列化元数据中移除，避免 base64 写进会话文件；读盘仍用普通选项以兼容旧文件。
+        /// </summary>
+        private static readonly System.Text.Json.JsonSerializerOptions TreeWriteJsonOptions = CreateTreeWriteJsonOptions();
+
+        private static System.Text.Json.JsonSerializerOptions CreateTreeWriteJsonOptions()
+        {
+            return new System.Text.Json.JsonSerializerOptions
+            {
+                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+                TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver
+                {
+                    Modifiers = { RemoveAttachedImageDataUris },
+                },
+            };
+        }
+
+        /// <summary>
+        /// 序列化元数据修饰器：从 <see cref="ChatMessage"/> 的持久化属性中移除
+        /// <c>attachedImageDataUris</c>（可由 <c>AttachedImagePaths</c> 现场重建）。
+        /// </summary>
+        private static void RemoveAttachedImageDataUris(System.Text.Json.Serialization.Metadata.JsonTypeInfo typeInfo)
+        {
+            if (typeInfo.Type != typeof(ChatMessage))
+                return;
+
+            for (int i = typeInfo.Properties.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(typeInfo.Properties[i].Name, nameof(ChatMessage.AttachedImageDataUris), StringComparison.OrdinalIgnoreCase))
+                {
+                    typeInfo.Properties.RemoveAt(i);
+                }
+            }
+        }
+
+        /// <summary>
         /// 把指定会话的内存状态写入其 <c>History</c> 并按需后台持久化。
         /// <para>
         /// 与「只认当前会话」的旧实现不同：后台任务收尾时传入 run 所属会话，
@@ -238,8 +277,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         var treeData = _tree.Serialize();
                         // 不缩进：树 JSON 会跟着会话一起写盘，缩进只增加体积与耗时，
                         // 且保存发生在 UI 线程（会话切换/新建），对可读性没有实际收益。
-                        treeJson = System.Text.Json.JsonSerializer.Serialize(treeData,
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                        treeJson = System.Text.Json.JsonSerializer.Serialize(treeData, TreeWriteJsonOptions);
 
                         // ── 诊断日志：记录树状态 ──
                         var activePath = _tree.GetActivePath();
@@ -1104,6 +1142,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
         #pragma warning disable VSTHRD100 // async void 用于会话切换（从事件处理程序调用），异常已在方法内处理
         private async void SwitchToSession(ChatSession session)
         {
+            // 切换会话前先退出标题栏就地编辑态：编辑框绑定的是旧会话，留着会改错对象。
+            CancelCurrentSessionTitleEdit();
+
             ResetConversationElapsedTimer();
             _discardContextOnNextSend = false;
             _contextManager.ClearConversationResetNotice();
@@ -1415,8 +1456,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>历史浮层条目视图模型。</summary>
-        internal sealed class HistoryItemViewModel
+        internal sealed class HistoryItemViewModel : INotifyPropertyChanged
         {
+            /// <summary>属性变更通知。就地重命名需要它切换标题与输入框的显隐。</summary>
+            public event PropertyChangedEventHandler? PropertyChanged;
+
+            /// <summary>触发 <see cref="PropertyChanged"/>。</summary>
+            /// <param name="name">发生变更的属性名，默认取调用方成员名。</param>
+            private void OnPropertyChanged([CallerMemberName] string? name = null)
+                => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
             public string Id { get; set; } = string.Empty;
             public string Title { get; set; } = string.Empty;
             public string LastActiveText { get; set; } = string.Empty;
@@ -1436,6 +1485,151 @@ namespace DeepSeek_v4_for_VisualStudio.View
             /// 角标提示文案。复用现有「生成中」文案，不新增本地化资源。
             /// </summary>
             public string RunningBadgeText => LocalizationService.Instance["chat.generating"];
+
+            private bool _isEditing;
+
+            /// <summary>
+            /// 是否处于就地重命名状态。
+            /// <para>
+            /// 变更时额外通知两个显隐属性：模板绑定的是预生成的 <c>Visibility</c> 字符串
+            /// （与 <see cref="RunningBadgeVisibility"/> 同一做法，避免引入 XAML 转换器）。
+            /// </para>
+            /// </summary>
+            public bool IsEditing
+            {
+                get => _isEditing;
+                set
+                {
+                    if (_isEditing == value) return;
+                    _isEditing = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(TitleVisibility));
+                    OnPropertyChanged(nameof(EditorVisibility));
+                }
+            }
+
+            /// <summary>标题只读展示元素的显示状态。</summary>
+            public string TitleVisibility => IsEditing ? "Collapsed" : "Visible";
+
+            /// <summary>就地编辑输入框的显示状态。</summary>
+            public string EditorVisibility => IsEditing ? "Visible" : "Collapsed";
+
+            /// <summary>
+            /// 就地编辑期间文本框绑定的草稿值。
+            /// 不直接改写 <see cref="Title"/>，这样 Esc 取消时无需回滚即可丢弃输入。
+            /// </summary>
+            public string EditingTitle { get; set; } = string.Empty;
+
+            #region 分组标题行与会话行的区分字段
+
+            /// <summary>该行是否为分组标题行。代码分支判定用；XAML 用显隐字符串切换模板两套内容。</summary>
+            public bool IsGroupHeader { get; init; }
+
+            /// <summary>会话行所属分组名；null 表示未分组（标题行为虚拟分组时为 null）。</summary>
+            public string? GroupName { get; init; }
+
+            /// <summary>分组标题行右侧的数量提示（已本地化的格式，如 "(3)"）。</summary>
+            public string SessionCountText { get; init; } = string.Empty;
+
+            /// <summary>分组标题行显示文本；未分组时取本地化的「未分组」。</summary>
+            public string GroupHeaderText { get; init; } = string.Empty;
+
+            /// <summary>分组标题行的显隐；与会话行的 <see cref="SessionRowVisibility"/> 互斥。</summary>
+            public string GroupHeaderVisibility => IsGroupHeader ? "Visible" : "Collapsed";
+
+            /// <summary>会话行（标题、按钮、时间等既有内容）的显隐；与标题行互斥。</summary>
+            public string SessionRowVisibility => IsGroupHeader ? "Collapsed" : "Visible";
+
+            /// <summary>会话行内展示的分组名；未分组为空串（由 <see cref="GroupLabelVisibility"/> 隐藏）。</summary>
+            public string GroupLabelText { get; init; } = string.Empty;
+
+            /// <summary>会话行分组名展示区的显隐。</summary>
+            public string GroupLabelVisibility => GroupLabelText.Length > 0 ? "Visible" : "Collapsed";
+
+            /// <summary>会话行标签区的展示文本（形如 "#a  #b"）；空串时隐藏。</summary>
+            public string TagsText { get; init; } = string.Empty;
+
+            /// <summary>会话行标签展示区的显隐。</summary>
+            public string TagsVisibility => TagsText.Length > 0 ? "Visible" : "Collapsed";
+
+            /// <summary>原始标签列表，供就地编辑初始化与提交使用。</summary>
+            public IReadOnlyList<string> Tags { get; init; } = Array.Empty<string>();
+
+            /// <summary>分组标题行的折叠箭头字符：展开为 ▾、折叠为 ▸。</summary>
+            public string GroupToggleGlyphText { get; set; } = "▾";
+
+            #endregion
+
+            #region 会话行就地编辑字段（分组 / 标签）
+
+            private bool _isGroupEditing;
+
+            /// <summary>是否处于「分组」就地编辑态。变更时同步通知编辑框显隐。</summary>
+            public bool IsGroupEditing
+            {
+                get => _isGroupEditing;
+                set
+                {
+                    if (_isGroupEditing == value) return;
+                    _isGroupEditing = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(GroupEditorVisibility));
+                }
+            }
+
+            /// <summary>分组就地编辑框的显隐（与其它显隐属性保持一致，用字符串绑定）。</summary>
+            public string GroupEditorVisibility => IsGroupEditing ? "Visible" : "Collapsed";
+
+            /// <summary>分组就地编辑的草稿值；提交或取消前不回写 <see cref="GroupName"/>。</summary>
+            public string EditingGroupText { get; set; } = string.Empty;
+
+            private bool _isTagEditing;
+
+            /// <summary>是否处于「标签」就地编辑态。变更时同步通知编辑框显隐。</summary>
+            public bool IsTagEditing
+            {
+                get => _isTagEditing;
+                set
+                {
+                    if (_isTagEditing == value) return;
+                    _isTagEditing = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(TagEditorVisibility));
+                }
+            }
+
+            /// <summary>标签就地编辑框的显隐。</summary>
+            public string TagEditorVisibility => IsTagEditing ? "Visible" : "Collapsed";
+
+            /// <summary>标签就地编辑的草稿值（逗号分隔的原始文本）。</summary>
+            public string EditingTagsText { get; set; } = string.Empty;
+
+            #endregion
+        }
+
+        /// <summary>
+        /// 浮层顶部标签筛选 chips 的视图模型。
+        /// <para>
+        /// 「全部」与各标签共用同一模板，选中态用两个叠放的 Border 各自绑定显隐字符串切换，
+        /// 不引入任何值转换器。
+        /// </para>
+        /// </summary>
+        internal sealed class TagChipItem
+        {
+            /// <summary>chip 显示文本：「全部」取本地化文案，标签取标签名本身。</summary>
+            public string Name { get; init; } = string.Empty;
+
+            /// <summary>点击时用于筛选的标签名；「全部」chip 为 null。</summary>
+            public string? Tag { get; init; }
+
+            /// <summary>是否为「全部」chip（右键菜单需据此屏蔽删除标签）。</summary>
+            public bool IsAll { get; init; }
+
+            /// <summary>选中态叠层的显隐字符串。</summary>
+            public string SelectedVisibility { get; init; } = "Collapsed";
+
+            /// <summary>未选中态叠层的显隐字符串。</summary>
+            public string UnselectedVisibility { get; init; } = "Visible";
         }
 
         /// <summary>
@@ -1476,20 +1670,66 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (HistoryListBox == null || _sessionsContainer == null) return;
 
-                var items = _sessionsContainer.Sessions
-                    .OrderByDescending(s => _activeSession != null && s.Id == _activeSession.Id)
-                    .ThenByDescending(s => s.LastActiveAt)
-                    .Select(s => new HistoryItemViewModel
+                // 存量数据兑底：旧版本可能在 KnownGroups 里遗留已无会话使用的空分组，
+                // 每次刷新清一次；确有改动才重新写盘，避免频繁保存。
+                if (PruneUnusedKnownGroups())
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+
+                // 容错：筛选标签已不存在于任何会话时（标签被删除、会话被删光），
+                // 必须自动退回「全部」，否则列表会一直空着且没有入口退出该状态。
+                if (_activeTagFilter != null)
+                {
+                    bool filterStillExists = _sessionsContainer.Sessions
+                        .SelectMany(s => SessionLabelRules.TagsOf(s))
+                        .Any(t => string.Equals(t, _activeTagFilter, StringComparison.OrdinalIgnoreCase));
+                    if (!filterStillExists) _activeTagFilter = null;
+                }
+
+                // 分组、组内排序、筛选与折叠统一由纯函数投影，UI 只做映射。
+                var rows = SessionLabelRules.BuildRows(
+                    _sessionsContainer.Sessions,
+                    _activeSession?.Id,
+                    _activeTagFilter,
+                    _collapsedGroups);
+
+                var L = LocalizationService.Instance;
+                var items = new List<HistoryItemViewModel>(rows.Count);
+
+                foreach (var row in rows)
+                {
+                    if (row.IsGroupHeader)
                     {
-                        Id = s.Id,
-                        Title = GetSessionDisplayTitle(s),
-                        LastActiveText = FormatRelativeTime(s.LastActiveAt),
-                        IsCurrent = _activeSession != null && s.Id == _activeSession.Id,
+                        // 集合里不存在的分组默认展开，因此只有命中集合才显示折叠箭头。
+                        bool collapsed = _collapsedGroups.Contains(row.GroupName ?? SessionLabelRules.UngroupedKey);
+                        items.Add(new HistoryItemViewModel
+                        {
+                            IsGroupHeader = true,
+                            GroupName = row.GroupName,
+                            GroupHeaderText = row.GroupName ?? L["history.groupUngrouped"],
+                            SessionCountText = L.Format("history.groupCountFormat", row.SessionCount),
+                            GroupToggleGlyphText = collapsed ? "▸" : "▾",
+                        });
+                        continue;
+                    }
+
+                    var session = row.Session;
+                    if (session == null) continue;
+
+                    items.Add(new HistoryItemViewModel
+                    {
+                        Id = session.Id,
+                        Title = GetSessionDisplayTitle(session),
+                        LastActiveText = FormatRelativeTime(session.LastActiveAt),
+                        IsCurrent = _activeSession != null && session.Id == _activeSession.Id,
                         ExportVisibility = IsEvaluationExportEnabled() ? "Visible" : "Collapsed",
                         // 后台执行中角标：不抢焦点，仅让用户知道「那个会话还在跑」。
-                        IsRunning = HasActiveRunForSession(s.Id),
-                    })
-                    .ToList();
+                        IsRunning = HasActiveRunForSession(session.Id),
+                        GroupName = row.GroupName,
+                        GroupLabelText = row.GroupName ?? string.Empty,
+                        Tags = SessionLabelRules.TagsOf(session),
+                        TagsText = BuildTagsText(SessionLabelRules.TagsOf(session)),
+                    });
+                }
 
                 _suppressSessionSelection = true;
                 try
@@ -1500,11 +1740,72 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     _suppressSessionSelection = false;
                 }
+
+                UpdateTagChips();
             }
             catch (Exception ex)
             {
                 Logger.Warn($"[History] 刷新失败: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// 把会话标签拼成展示文本（形如 "#a  #b"），供会话行标签区绑定。
+        /// </summary>
+        /// <param name="tags">已规范化的标签列表。</param>
+        /// <returns>拼接后的展示文本；无标签返回空串（绑定侧据此隐藏标签区）。</returns>
+        private static string BuildTagsText(IReadOnlyList<string> tags)
+        {
+            if (tags == null || tags.Count == 0) return string.Empty;
+
+            var L = LocalizationService.Instance;
+            return string.Join("  ", tags.Select(t => L.Format("history.tagItemPrefix", t)));
+        }
+
+        /// <summary>
+        /// 重建浮层顶部的标签筛选 chips：「全部」+ 所有现存标签。
+        /// </summary>
+        private void UpdateTagChips()
+        {
+            // 步骤 3 的 XAML 尚未接入时该控件为 null，此处直接跳过避免空引用。
+            if (TagFilterItemsControl == null || _sessionsContainer == null) return;
+
+            var L = LocalizationService.Instance;
+            var chips = new List<TagChipItem>();
+
+            bool allSelected = _activeTagFilter == null;
+            chips.Add(new TagChipItem
+            {
+                IsAll = true,
+                Tag = null,
+                Name = L["input.filterAllTags"],
+                SelectedVisibility = allSelected ? "Visible" : "Collapsed",
+                UnselectedVisibility = allSelected ? "Collapsed" : "Visible",
+            });
+
+            // 所有会话标签的并集：忽略大小写去重（保留首次出现的写法）后按名称排序，便于查找。
+            var tags = _sessionsContainer.Sessions
+                .SelectMany(s => SessionLabelRules.TagsOf(s))
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .GroupBy(t => t, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g.First())
+                .OrderBy(t => t, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string tag in tags)
+            {
+                bool selected = _activeTagFilter != null
+                    && string.Equals(_activeTagFilter, tag, StringComparison.OrdinalIgnoreCase);
+                chips.Add(new TagChipItem
+                {
+                    Tag = tag,
+                    Name = tag,
+                    SelectedVisibility = selected ? "Visible" : "Collapsed",
+                    UnselectedVisibility = selected ? "Collapsed" : "Visible",
+                });
+            }
+
+            _lastTagChips = chips;
+            TagFilterItemsControl.ItemsSource = chips;
         }
 
         private void HistoryToggleButton_Click(object sender, RoutedEventArgs e)
@@ -1560,15 +1861,1360 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 btn.ToolTip = LocalizationService.Instance["input.deleteSessionItemTip"];
         }
 
-        private void HistoryExportButton_Loaded(object sender, RoutedEventArgs e)
+        #region 会话标签与分组状态
+
+        /// <summary>当前生效的标签筛选（已规范化）；null 表示「全部」。</summary>
+        private string? _activeTagFilter;
+
+        /// <summary>已折叠分组名集合（忽略大小写）；「未分组」使用 <see cref="SessionLabelRules.UngroupedKey"/>。</summary>
+        private readonly HashSet<string> _collapsedGroups = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>最近一次生成的顶部标签 chips（右键删除等场景直接复用，避免重算）。</summary>
+        private List<TagChipItem> _lastTagChips = new();
+
+        /// <summary>
+        /// 是否已经排了一次「低优先级保存」的调度。
+        /// <para>
+        /// 用于合并连续操作（例如连续拖拽多个会话改分组）：前一次回调未执行前，
+        /// 后续请求直接合并进去，只序列化一次。
+        /// </para>
+        /// </summary>
+        private bool _sessionSaveScheduled;
+
+        #endregion
+
+        #region 会话拖拽改分组（把会话行拖到分组标题行上）
+
+        /// <summary>
+        /// 拖拽会话行时写入 DataObject 的自定义格式名。
+        /// 用自定义格式避免与系统文件拖放等其它拖拽数据互相干扰。
+        /// </summary>
+        private const string HistorySessionDragFormat = "DeepSeekVS.ChatControl.HistorySessionDrag";
+
+        /// <summary>按下时命中的会话 Id（候选拖拽对象）；非空表示本次按下可能变成拖拽。</summary>
+        private string? _historyDragCandidateSessionId;
+
+        /// <summary>按下时的鼠标位置（相对 HistoryListBox），用于与系统拖动阈值比较。</summary>
+        private Point _historyDragStartPoint;
+
+        /// <summary>当前拖拽悬停命中的分组标题行背景元素；null 表示无高亮。</summary>
+        private Border? _historyDropHighlightBorder;
+
+        /// <summary>高亮前的原 Background 本地值，用于拖拽离开/投放后恢复。</summary>
+        private object? _historyDropHighlightOldBackground;
+
+        #endregion
+
+        #region 会话重命名（issue #151：自定义对话名称）
+
+        /// <summary>
+        /// 用户自定义会话名称的最大长度。
+        /// 历史浮层的列表项与下拉框都是单行省略显示，超长名称没有额外信息量，
+        /// 反而会在持久化文件里留下一大段无意义文本，因此写入前统一截断。
+        /// </summary>
+        private const int MaxUserSessionTitleLength = 80;
+
+        /// <summary>
+        /// 标题栏会话标题是否正处于就地编辑态。
+        /// <para>
+        /// 用于区分「已提交/已取消」与失焦提交：Enter/Esc 收起输入框时也会触发 LostFocus，
+        /// 靠这个标志拦下二次提交（与历史浮层就地重命名同一约定）。
+        /// </para>
+        /// </summary>
+        private bool _isEditingCurrentSessionTitle;
+
+        /// <summary>历史浮层重命名按钮的 Loaded 钩子：套用本地化 ToolTip。</summary>
+        /// <param name="sender">触发事件的重命名按钮。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryRenameButton_Loaded(object sender, RoutedEventArgs e)
         {
             if (sender is System.Windows.Controls.Button btn)
-                btn.ToolTip = LocalizationService.Instance["input.exportSessionItemTip"];
+                btn.ToolTip = LocalizationService.Instance["input.renameSessionItemTip"];
         }
 
-        private void ExportHistoryItem_Click(object sender, RoutedEventArgs e)
+        /// <summary>
+        /// 历史浮层列表项双击标题 → 进入就地重命名。
+        /// </summary>
+        /// <param name="sender">被双击的标题文本元素。</param>
+        /// <param name="e">鼠标事件参数，<see cref="MouseButtonEventArgs.ClickCount"/> 为 2 才响应。</param>
+        private void HistoryTitle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ClickCount < 2) return;
+            if (sender is not FrameworkElement fe || fe.DataContext is not HistoryItemViewModel vm) return;
+
+            // 分组标题行不参与重命名；该项已在编辑标签/分组时也不叠加标题编辑框，
+            // 否则同一行会同时出现两个编辑框。
+            if (vm.IsGroupHeader || vm.IsEditing || vm.IsGroupEditing || vm.IsTagEditing) return;
+
+            // 必须吃掉双击：否则 ListBoxItem 会把它当成「选中/切换会话」，
+            // 而切换路径会关闭历史浮层，输入框刚出现就随浮层一起消失。
+            e.Handled = true;
+            BeginRenameHistoryItem(vm);
+        }
+
+        /// <summary>
+        /// 顶部会话标题双击 → 在标题栏就地进入编辑态。
+        /// <para>
+        /// 不再打开历史浮层：HistoryPopup 是 StaysOpen=False 的 Popup，在 MouseLeftButtonDown
+        /// 里打开后，鼠标抬起/捕获丢失会把它立即关闭，表现为编辑框一闪而过。
+        /// </para>
+        /// </summary>
+        /// <param name="sender">被双击的顶部标题文本元素。</param>
+        /// <param name="e">鼠标事件参数，<see cref="MouseButtonEventArgs.ClickCount"/> 为 2 才响应。</param>
+        private void CurrentSessionTitle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ClickCount < 2) return;
+            if (_activeSession == null) return;
+
+            // 吃掉双击：无会话时前面已提前返回，此处不拦截会让事件继续冒泡给外层布局。
+            e.Handled = true;
+
+            BeginCurrentSessionTitleEdit();
+        }
+
+        /// <summary>
+        /// 让顶部会话标题进入就地编辑态：隐藏文本、显示输入框并聚焦全选。
+        /// </summary>
+        private void BeginCurrentSessionTitleEdit()
+        {
+            if (_activeSession == null || CurrentSessionTitle == null || CurrentSessionTitleEditor == null) return;
+
+            _isEditingCurrentSessionTitle = true;
+
+            // 填真实标题而不是「新对话」兑底文案：否则用户回车提交会把兑底文案写进数据。
+            CurrentSessionTitleEditor.Text = _activeSession.Title;
+            CurrentSessionTitle.Visibility = Visibility.Collapsed;
+            CurrentSessionTitleEditor.Visibility = Visibility.Visible;
+
+            CurrentSessionTitleEditor.Focus();
+            CurrentSessionTitleEditor.SelectAll();
+        }
+
+        /// <summary>
+        /// 提交标题栏就地编辑：规范化后写入会话并持久化，然后收起输入框。
+        /// </summary>
+        private void CommitCurrentSessionTitleEdit()
+        {
+            if (!_isEditingCurrentSessionTitle) return;
+
+            _isEditingCurrentSessionTitle = false;
+            string title = NormalizeUserSessionTitle(CurrentSessionTitleEditor?.Text);
+            EndCurrentSessionTitleEdit();
+
+            // 空白输入视为取消：标题一旦被清空，会话会退回「未命名」，
+            // 下一轮会被自动标题重新覆盖，反而丢失用户原本的名称。
+            if (string.IsNullOrWhiteSpace(title) || _activeSession == null) return;
+
+            TryRenameSession(_activeSession.Id, title);
+        }
+
+        /// <summary>取消标题栏就地编辑：只恢复原标题显示，不写盘。</summary>
+        private void CancelCurrentSessionTitleEdit()
+        {
+            if (!_isEditingCurrentSessionTitle) return;
+
+            _isEditingCurrentSessionTitle = false;
+            EndCurrentSessionTitleEdit();
+        }
+
+        /// <summary>
+        /// 收起标题栏编辑框并恢复标题文本显示。
+        /// </summary>
+        private void EndCurrentSessionTitleEdit()
+        {
+            if (CurrentSessionTitleEditor != null)
+                CurrentSessionTitleEditor.Visibility = Visibility.Collapsed;
+
+            if (CurrentSessionTitle != null)
+            {
+                CurrentSessionTitle.Visibility = Visibility.Visible;
+                // 取消路径不会走 RefreshHistoryUI，这里负责把显示文本恢复原样（含「新对话」兑底）。
+                CurrentSessionTitle.Text = GetSessionDisplayTitle(_activeSession);
+            }
+        }
+
+        /// <summary>标题栏就地编辑框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">标题栏编辑框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void CurrentSessionTitleEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitCurrentSessionTitleEdit();
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelCurrentSessionTitleEdit();
+            }
+        }
+
+        /// <summary>标题栏就地编辑框失焦（点击别处）视为提交。</summary>
+        /// <param name="sender">标题栏编辑框。</param>
+        /// <param name="e">事件参数。</param>
+        private void CurrentSessionTitleEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            // Enter/Esc 已退出编辑态，此处不再重复提交，避免二次写盘。
+            if (!_isEditingCurrentSessionTitle) return;
+
+            CommitCurrentSessionTitleEdit();
+        }
+
+        /// <summary>历史浮层列表项「重命名」按钮点击。</summary>
+        /// <param name="sender">重命名按钮，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void RenameHistoryItem_Click(object sender, RoutedEventArgs e)
         {
             if ((sender is System.Windows.Controls.Button btn ? btn.Tag as string : null) is not string id)
+                return;
+
+            var vm = (HistoryListBox?.ItemsSource as IEnumerable<HistoryItemViewModel>)?
+                .FirstOrDefault(i => i.Id == id);
+            if (vm == null) return;
+
+            BeginRenameHistoryItem(vm);
+        }
+
+        /// <summary>
+        /// 让指定列表项进入就地重命名状态，并在布局完成后聚焦输入框、全选原文。
+        /// </summary>
+        /// <param name="vm">要重命名的历史列表项。</param>
+        private void BeginRenameHistoryItem(HistoryItemViewModel vm)
+        {
+            if (vm == null || vm.IsEditing || vm.IsGroupHeader) return;
+
+            // 同一时刻只保留一个就地编辑框：该行若还在标签/分组编辑态，先退出。
+            // 这两个编辑框收起后会失焦，而它们的 LostFocus 处理函数会因编辑标志已为 false 而不再提交。
+            vm.IsGroupEditing = false;
+            vm.IsTagEditing = false;
+
+            vm.EditingTitle = vm.Title;
+            vm.IsEditing = true;
+
+            // 输入框刚从 Collapsed 变为 Visible，此刻模板尚未完成布局、元素还取不到，
+            // 因此放到 Input 优先级的下一轮消息循环里再定位并聚焦。
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!vm.IsEditing) return;
+
+                var container = HistoryListBox?.ItemContainerGenerator.ContainerFromItem(vm) as DependencyObject;
+                var editor = FindVisualDescendant<TextBox>(container);
+                if (editor == null) return;
+
+                editor.Focus();
+                editor.SelectAll();
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>就地重命名输入框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">重命名输入框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void HistoryRenameEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel vm) return;
+
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitHistoryRename(vm, editor.Text);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelHistoryRename(vm);
+            }
+        }
+
+        /// <summary>就地重命名输入框失焦（如点击别处）视为提交。</summary>
+        /// <param name="sender">重命名输入框。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryRenameEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel vm) return;
+
+            // Enter/Esc 提交后已退出编辑态，此处不再重复提交，避免二次写盘。
+            if (!vm.IsEditing) return;
+
+            CommitHistoryRename(vm, editor.Text);
+        }
+
+        /// <summary>
+        /// 提交就地重命名：把输入框文本规范后写回目标会话并持久化。
+        /// </summary>
+        /// <param name="vm">被编辑的列表项视图模型。</param>
+        /// <param name="rawTitle">输入框中的原始文本。</param>
+        private void CommitHistoryRename(HistoryItemViewModel vm, string? rawTitle)
+        {
+            if (vm == null) return;
+
+            vm.IsEditing = false;
+
+            string title = NormalizeUserSessionTitle(rawTitle);
+
+            // 空白输入视为取消：标题一旦被清空，会话会退回「未命名」，
+            // 下一轮会被自动标题重新覆盖，反而丢失用户原本的名称。
+            if (string.IsNullOrWhiteSpace(title)) return;
+
+            TryRenameSession(vm.Id, title);
+        }
+
+        /// <summary>
+        /// 把用户手动输入的名称规范成可写入会话的标题。
+        /// <para>
+        /// 复用生成标题的规范化规则（去首尾空白、去引号、只取第一行），
+        /// 并截断到 <see cref="MaxUserSessionTitleLength"/>。
+        /// </para>
+        /// </summary>
+        /// <param name="rawTitle">输入框中的原始文本。</param>
+        /// <returns>规范化后的标题；输入为空或仅空白时返回空串，调用方据此视为取消改名。</returns>
+        internal static string NormalizeUserSessionTitle(string? rawTitle)
+        {
+            string title = NormalizeGeneratedSessionTitle(rawTitle);
+            if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+
+            // 截断后再 TrimEnd，避免截断点正好落在空白上留下尾随空格。
+            if (title.Length > MaxUserSessionTitleLength)
+                title = title.Substring(0, MaxUserSessionTitleLength).TrimEnd();
+
+            return title;
+        }
+
+        /// <summary>取消就地重命名：只退出编辑态，不改动会话数据。</summary>
+        /// <param name="vm">被编辑的列表项视图模型。</param>
+        private void CancelHistoryRename(HistoryItemViewModel vm)
+        {
+            if (vm == null) return;
+            vm.IsEditing = false;
+        }
+
+        /// <summary>
+        /// 把用户输入的名称写入目标会话并持久化。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id。</param>
+        /// <param name="title">已规范化的新标题（非空白）。</param>
+        /// <returns>确实写入了新标题返回 true；会话不存在或名称未变化返回 false。</returns>
+        private bool TryRenameSession(string sessionId, string title)
+        {
+            if (_sessionsContainer == null || string.IsNullOrWhiteSpace(sessionId)) return false;
+
+            // 空标题在这里再拦一次：调用方（含后续可能新增的入口）若忘了校验，
+            // 一旦写入空标题，会话会退回「未命名」并被下一轮自动标题接管。
+            if (string.IsNullOrWhiteSpace(title)) return false;
+
+            var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (target == null) return false;
+            if (string.Equals(target.Title, title, StringComparison.Ordinal)) return false;
+
+            target.Title = title;
+
+            // 打上用户命名标记：迁移与清空流程据此跳过会抹掉自定义名称的处理（issue #151）。
+            target.IsUserRenamed = true;
+
+            // 用户显式命名后不应再有自动标题介入：清掉等待状态，
+            // 避免首轮请求完成后仍走一遍自动标题回调（虽然 HasEmptyTitle 已能拦住写入）。
+            if (ReferenceEquals(_activeSession, target))
+            {
+                _pendingAiTitle = false;
+                _firstUserMessageForTitle = null;
+            }
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            PopulateSessionComboBox();
+            RefreshHistoryUI();
+            return true;
+        }
+
+        /// <summary>
+        /// 在可视化树中递归查找指定类型的后代元素。
+        /// </summary>
+        /// <param name="root">查找起点；为 null 时直接返回 null。</param>
+        /// <typeparam name="T">要查找的元素类型。</typeparam>
+        /// <returns>第一个命中的后代元素；未找到返回 null。</returns>
+        private static T? FindVisualDescendant<T>(DependencyObject? root) where T : DependencyObject
+        {
+            if (root == null) return null;
+
+            int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+                if (child is T match) return match;
+
+                var found = FindVisualDescendant<T>(child);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        #endregion
+
+        #region 会话标签与分组（分类、折叠、筛选、就地编辑）
+
+        /// <summary>点击标签筛选 chip：切换当前生效的标签筛选。</summary>
+        /// <param name="sender">被点击的 chip 元素（DataContext 为 <see cref="TagChipItem"/>）。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void TagFilterChip_Click(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.DataContext is not TagChipItem chip) return;
+
+            // 「全部」chip 清除筛选；标签 chip 用规范化后的值，浮层保持打开。
+            _activeTagFilter = chip.IsAll ? null : SessionLabelRules.NormalizeFilterTag(chip.Tag);
+            e.Handled = true;
+
+            RefreshHistoryUI();
+        }
+
+        /// <summary>右键标签筛选 chip → 提供「删除标签」菜单（「全部」chip 不弹菜单）。</summary>
+        /// <param name="sender">被右键的 chip 元素。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void TagFilterChip_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.DataContext is not TagChipItem chip) return;
+            if (chip.IsAll || string.IsNullOrWhiteSpace(chip.Tag)) return;
+
+            e.Handled = true;
+            string tag = chip.Tag!;
+
+            var menu = new ContextMenu();
+            var deleteItem = new MenuItem
+            {
+                Header = LocalizationService.Instance["history.tagContextDelete"],
+            };
+            deleteItem.Click += (_, _) => DeleteTag(tag);
+            menu.Items.Add(deleteItem);
+            ApplyHistoryMenuTheme(menu);
+            menu.PlacementTarget = fe;
+            menu.IsOpen = true;
+        }
+
+        /// <summary>
+        /// 从所有会话中移除指定标签；若当前筛选正是该标签则退回「全部」。
+        /// </summary>
+        /// <param name="tag">要删除的标签名。</param>
+        private void DeleteTag(string tag)
+        {
+            if (_sessionsContainer == null) return;
+
+            string? normalized = SessionLabelRules.NormalizeLabel(tag);
+            if (normalized == null) return;
+
+            // 用规范化重建每个会话的标签：顺带清掉大小写变体这类同义重复项。
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                var remaining = SessionLabelRules.NormalizeTags(
+                    SessionLabelRules.TagsOf(session)
+                        .Where(t => !string.Equals(t, normalized, StringComparison.OrdinalIgnoreCase)));
+
+                session.Tags = remaining.Count > 0 ? remaining : null;
+            }
+
+            if (_activeTagFilter != null
+                && string.Equals(_activeTagFilter, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeTagFilter = null;
+            }
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>点击分组标题行 → 折叠/展开该分组（不切换会话、不关闭浮层）。</summary>
+        /// <param name="sender">被点击的标题行元素。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void HistoryGroupHeader_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.DataContext is not HistoryItemViewModel item) return;
+            if (!item.IsGroupHeader) return;
+
+            string key = item.GroupName ?? SessionLabelRules.UngroupedKey;
+            // Remove 返回 false 说明原来没折叠，等价于「切换」。
+            if (!_collapsedGroups.Remove(key)) _collapsedGroups.Add(key);
+
+            // 吃掉点击：否则 ListBoxItem 会选中该行并触发 SelectionChanged。
+            e.Handled = true;
+            RefreshHistoryUI();
+        }
+
+        /// <summary>右键分组标题行 → 「重命名分组」「删除分组」菜单（未分组时两项禁用）。</summary>
+        /// <param name="sender">被右键的标题行元素。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void HistoryGroupHeader_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.DataContext is not HistoryItemViewModel item) return;
+            if (!item.IsGroupHeader) return;
+
+            e.Handled = true;
+            var L = LocalizationService.Instance;
+            bool isUngrouped = item.GroupName == null;
+
+            var menu = new ContextMenu();
+
+            var renameItem = new MenuItem
+            {
+                Header = L["history.groupContextRename"],
+                IsEnabled = !isUngrouped,
+            };
+            renameItem.Click += (_, _) => BeginRenameGroup(item);
+
+            var deleteItem = new MenuItem
+            {
+                Header = L["history.groupContextDelete"],
+                IsEnabled = !isUngrouped,
+            };
+            deleteItem.Click += (_, _) => DeleteGroup(item.GroupName!);
+
+            menu.Items.Add(renameItem);
+            menu.Items.Add(deleteItem);
+            ApplyHistoryMenuTheme(menu);
+            menu.PlacementTarget = fe;
+            menu.IsOpen = true;
+        }
+
+        /// <summary>
+        /// 分组标题行进入就地重命名状态（右键菜单触发）。
+        /// </summary>
+        /// <param name="header">分组标题行视图模型。</param>
+        private void BeginRenameGroup(HistoryItemViewModel header)
+        {
+            // 未分组是虚拟分组，没有真实名称可改。
+            if (header == null || !header.IsGroupHeader || header.GroupName == null) return;
+
+            header.EditingGroupText = header.GroupName;
+            header.IsGroupEditing = true;
+
+            // 输入框刚从 Collapsed 变为 Visible，下一轮消息循环里布局才完成，此时才取得到元素。
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!header.IsGroupEditing) return;
+
+                var container = HistoryListBox?.ItemContainerGenerator.ContainerFromItem(header) as DependencyObject;
+                var editor = FindNamedVisualDescendant<TextBox>(container, "HistoryHeaderGroupEditor");
+                if (editor == null) return;
+
+                editor.Focus();
+                editor.SelectAll();
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>
+        /// 提交分组重命名：把组内所有会话的分组名改为新名，并同步 KnownGroups 与折叠状态。
+        /// </summary>
+        /// <param name="oldName">分组原名。</param>
+        /// <param name="rawNewName">输入框中的原始新名。</param>
+        private void CommitGroupRename(string oldName, string? rawNewName)
+        {
+            if (_sessionsContainer == null) return;
+
+            string? oldNormalized = SessionLabelRules.NormalizeGroup(oldName);
+            string? newName = SessionLabelRules.NormalizeGroup(rawNewName);
+
+            // 空白输入或与原名一致（忽略大小写）：视为取消，只刷新界面退出编辑态。
+            if (oldNormalized == null || newName == null
+                || string.Equals(oldNormalized, newName, StringComparison.OrdinalIgnoreCase))
+            {
+                RefreshHistoryUI();
+                return;
+            }
+
+            // 目标名已被其它分组占用时不静默合并分组，直接放弃并退出编辑态。
+            bool nameTaken = _sessionsContainer.Sessions.Any(s =>
+                string.Equals(SessionLabelRules.NormalizeGroup(s.Group), newName, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(SessionLabelRules.NormalizeGroup(s.Group), oldNormalized, StringComparison.OrdinalIgnoreCase));
+            if (nameTaken)
+            {
+                RefreshHistoryUI();
+                return;
+            }
+
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                if (string.Equals(SessionLabelRules.NormalizeGroup(session.Group), oldNormalized, StringComparison.OrdinalIgnoreCase))
+                    session.Group = newName;
+            }
+
+            // KnownGroups 里的旧名替换为新名（此前没有该新名则追加一条）。
+            var known = _sessionsContainer.KnownGroups;
+            if (known != null)
+            {
+                for (int i = 0; i < known.Count; i++)
+                {
+                    if (string.Equals(known[i], oldNormalized, StringComparison.OrdinalIgnoreCase))
+                        known[i] = newName;
+                }
+                if (!known.Any(g => string.Equals(g, newName, StringComparison.OrdinalIgnoreCase)))
+                    known.Add(newName);
+            }
+
+            // 折叠状态跟随改名，否则改名后的分组会突然重新展开。
+            if (_collapsedGroups.Remove(oldNormalized)) _collapsedGroups.Add(newName);
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>
+        /// 删除分组：组内会话回到「未分组」，同时清理 KnownGroups 与折叠状态。
+        /// </summary>
+        /// <param name="groupName">要删除的分组名。</param>
+        private void DeleteGroup(string groupName)
+        {
+            if (_sessionsContainer == null) return;
+
+            string? normalized = SessionLabelRules.NormalizeGroup(groupName);
+            if (normalized == null) return;
+
+            var L = LocalizationService.Instance;
+            string confirm = L.Format("history.deleteGroupConfirm", normalized);
+            // 必须显式传 owner：本方法由右键菜单（ContextMenu）触发，不传 owner 时 WPF 取当前活动
+            // 窗口（即菜单的 Popup 窗口）作 owner，菜单关闭销毁窗口时确认框会被一并带走（一闪而过）。
+            var result = System.Windows.MessageBox.Show(
+                Window.GetWindow(this),
+                confirm,
+                L["history.groupContextDelete"],
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Warning);
+            if (result != System.Windows.MessageBoxResult.Yes) return;
+
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                if (string.Equals(SessionLabelRules.NormalizeGroup(session.Group), normalized, StringComparison.OrdinalIgnoreCase))
+                    session.Group = null;
+            }
+
+            _sessionsContainer.KnownGroups?.RemoveAll(
+                g => string.Equals(g, normalized, StringComparison.OrdinalIgnoreCase));
+            _collapsedGroups.Remove(normalized);
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>会话行「编辑分组」按钮点击 → 进入分组就地编辑态。</summary>
+        /// <param name="sender">编辑分组按钮，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void EditSessionGroup_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender is FrameworkElement fe ? fe.Tag as string : null) is not string id) return;
+
+            var item = FindHistoryItemById(id);
+            if (item == null || item.IsGroupHeader) return;
+
+            item.EditingGroupText = item.GroupName ?? string.Empty;
+            item.IsGroupEditing = true;
+            FocusHistoryEditor(item, "HistoryGroupEditor");
+        }
+
+        /// <summary>
+        /// 把指定会话的分组改成给定值并持久化（「编辑分组」子菜单项的选择入口）。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id。</param>
+        /// <param name="groupName">目标分组名；null 表示「未分组」。</param>
+        private void SelectSessionGroup(string sessionId, string? groupName)
+        {
+            if (_sessionsContainer == null) return;
+
+            var session = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (session == null) return;
+
+            string? normalized = SessionLabelRules.NormalizeGroup(groupName);
+
+            // 与当前分组相同就不写盘，避免无意义的保存与列表重绘。
+            if (string.Equals(SessionLabelRules.NormalizeGroup(session.Group), normalized, StringComparison.Ordinal))
+                return;
+
+            session.Group = normalized;
+
+            // 选中的分组记入 KnownGroups，供后续菜单列表使用（未分组不记）。
+            if (normalized != null)
+            {
+                var known = _sessionsContainer.KnownGroups;
+                if (known == null)
+                {
+                    known = new List<string>();
+                    _sessionsContainer.KnownGroups = known;
+                }
+                if (!known.Any(g => string.Equals(g, normalized, StringComparison.OrdinalIgnoreCase)))
+                    known.Add(normalized);
+            }
+
+            // 最后一个会话移走后，原分组变成空分组：自动从 KnownGroups 移除。
+            // 必须在 RefreshHistoryUI 之前调用：否则它内部的存量兵底 prune 会再触发一次同步序列化。
+            PruneUnusedKnownGroups();
+
+            // 先刷新界面，让用户立刻看到分组变化；保存排到这一帧渲染之后的低优先级回调，
+            // 避免同步序列化整个会话容器堵住重绘（拖拽松手后卡顿）。
+            RefreshHistoryUI();
+            ScheduleSessionSave();
+        }
+
+        /// <summary>
+        /// 清理 KnownGroups 中已没有任何会话使用的空分组，并同步移除它们的折叠状态。
+        /// </summary>
+        /// <returns>确实移除了空分组返回 true。</returns>
+        private bool PruneUnusedKnownGroups()
+        {
+            if (_sessionsContainer?.KnownGroups == null || _sessionsContainer.KnownGroups.Count == 0)
+                return false;
+
+            // 以会话实际引用的分组为准（规范化后忽略大小写比较），名字未命中的即空分组。
+            var usedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                string? normalized = SessionLabelRules.NormalizeGroup(session.Group);
+                if (normalized != null) usedGroups.Add(normalized);
+            }
+
+            int removed = _sessionsContainer.KnownGroups.RemoveAll(
+                g => SessionLabelRules.NormalizeGroup(g) is not string normalized || !usedGroups.Contains(normalized));
+            if (removed == 0) return false;
+
+            // 空分组对应的折叠状态一并清掉（保留「未分组」的折叠键）：
+            // 同名分组以后重建时不会莫名其妙处于折叠状态。
+            foreach (string key in _collapsedGroups
+                .Where(k => !string.Equals(k, SessionLabelRules.UngroupedKey, StringComparison.OrdinalIgnoreCase)
+                            && !usedGroups.Contains(k))
+                .ToList())
+            {
+                _collapsedGroups.Remove(key);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 把「保存会话容器」排到当前这一帧渲染之后的低优先级回调里执行。
+        /// <para>
+        /// 为什么不直接调 <see cref="ChatPersistenceService.SaveSessionsInBackground"/>：
+        /// 它只把写盘放到后台，JSON 序列化仍在调用线程（SessionsContainer 无锁，刻意留在 UI 线程）；
+        /// 一次松手改分组就同步序列化整个容器，会让 WPF 来不及重绘，表现为「松手后卡一下才看到新分组」。
+        /// 改用 DispatcherPriority.Background（低于 Render）能保证先把新的分组列表画出来再序列化。
+        /// </para>
+        /// <para>
+        /// 同一时刻只排一次：连续拖拽多个会话时后续请求直接合并进已排的那次，只序列化一次。
+        /// 也不要把序列化丢到后台线程：SessionsContainer 无锁，会和 UI 线程的写入竞态。
+        /// </para>
+        /// </summary>
+        private void ScheduleSessionSave()
+        {
+            if (_sessionSaveScheduled) return;
+            _sessionSaveScheduled = true;
+
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _sessionSaveScheduled = false;
+                if (_sessionsContainer != null)
+                    ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        /// <summary>
+        /// 收集可选分组名：KnownGroups ∪ 现存会话里出现过的分组，忽略大小写去重并按名称排序。
+        /// </summary>
+        /// <returns>去重排序后的分组名列表。</returns>
+        private List<string> CollectKnownGroupNames()
+        {
+            var names = new List<string>();
+            if (_sessionsContainer == null) return names;
+
+            void AddIfNew(string? raw)
+            {
+                string? normalized = SessionLabelRules.NormalizeGroup(raw);
+                if (normalized == null) return;
+                if (names.Any(n => string.Equals(n, normalized, StringComparison.OrdinalIgnoreCase))) return;
+                names.Add(normalized);
+            }
+
+            // 先取 KnownGroups（历史上显式创建过的分组），再补上现存会话里出现过的分组；
+            // 空分组已由 PruneUnusedKnownGroups 清理，两者合并去重后即「编辑分组」子菜单的可选项。
+            if (_sessionsContainer.KnownGroups != null)
+            {
+                foreach (string known in _sessionsContainer.KnownGroups)
+                    AddIfNew(known);
+            }
+
+            foreach (var session in _sessionsContainer.Sessions)
+                AddIfNew(session.Group);
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return names;
+        }
+
+        /// <summary>会话行「编辑标签」按钮点击 → 进入标签就地编辑态。</summary>
+        /// <param name="sender">编辑标签按钮，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void EditSessionTags_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender is FrameworkElement fe ? fe.Tag as string : null) is not string id) return;
+
+            var item = FindHistoryItemById(id);
+            if (item == null || item.IsGroupHeader) return;
+
+            item.EditingTagsText = string.Join(", ", item.Tags);
+            item.IsTagEditing = true;
+            FocusHistoryEditor(item, "HistoryTagEditor");
+        }
+
+        /// <summary>
+        /// 勾选 / 取消勾选某个标签并持久化（标签复选菜单项的选择入口）。
+        /// </summary>
+        /// <param name="sessionId">目标会话 Id。</param>
+        /// <param name="tag">要切换的标签名。</param>
+        private void ToggleSessionTag(string sessionId, string tag)
+        {
+            if (_sessionsContainer == null) return;
+
+            var session = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+            if (session == null) return;
+
+            string? normalized = SessionLabelRules.NormalizeLabel(tag);
+            if (normalized == null) return;
+
+            var tags = SessionLabelRules.TagsOf(session).ToList();
+
+            // 已存在（忽略大小写）则移除，否则追加——即“勾选 / 取消勾选”。
+            int existingIndex = tags.FindIndex(t => string.Equals(t, normalized, StringComparison.OrdinalIgnoreCase));
+            if (existingIndex >= 0)
+                tags.RemoveAt(existingIndex);
+            else
+                tags.Add(normalized);
+
+            // 走统一规范化：超上限（MaxTagCount）时自动丢弃多余项、去重后再写回。
+            var normalizedTags = SessionLabelRules.NormalizeTags(tags);
+            session.Tags = normalizedTags.Count > 0 ? normalizedTags : null;
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>
+        /// 清除指定会话的全部标签并持久化。
+        /// </summary>
+        /// <param name="sender">「清除标签」菜单项，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void ClearSessionTags_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender is FrameworkElement fe ? fe.Tag as string : null) is not string id) return;
+            if (_sessionsContainer == null) return;
+
+            var session = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == id);
+            if (session == null) return;
+            if (session.Tags == null || session.Tags.Count == 0) return;
+
+            session.Tags = null;
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>
+        /// 收集所有现存标签的并集（忽略大小写去重并按名称排序），供标签复选菜单使用。
+        /// </summary>
+        /// <returns>去重排序后的标签名列表。</returns>
+        private List<string> CollectAllTagNames()
+        {
+            var names = new List<string>();
+            if (_sessionsContainer == null) return names;
+
+            foreach (var session in _sessionsContainer.Sessions)
+            {
+                foreach (string raw in SessionLabelRules.TagsOf(session))
+                {
+                    string? normalized = SessionLabelRules.NormalizeLabel(raw);
+                    if (normalized == null) continue;
+                    if (names.Any(n => string.Equals(n, normalized, StringComparison.OrdinalIgnoreCase))) continue;
+                    names.Add(normalized);
+                }
+            }
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return names;
+        }
+
+        /// <summary>
+        /// 给历史浮层的右键菜单套用主题样式：递归套用 <c>HistoryMenuItemStyle</c> /
+        /// <c>HistoryMenuSeparatorStyle</c>，并把主题画刷键复制进菜单自己的 Resources。
+        /// </summary>
+        /// <remarks>
+        /// ContextMenu 挂在独立 Popup 根上，样式里的 DynamicResource 走不到 UserControl.Resources，
+        /// 因此先把画刷复制到 <see cref="ContextMenu.Resources"/>，主菜单与子菜单才能命中当前主题色。
+        /// </remarks>
+        /// <param name="menu">刚创建、已加入全部菜单项的右键菜单。</param>
+        private void ApplyHistoryMenuTheme(ContextMenu menu)
+        {
+            if (menu == null) return;
+
+            string[] brushKeys =
+            {
+                "HistoryMenuBackgroundBrush",
+                "HistoryMenuForegroundBrush",
+                "HistoryMenuBorderBrush",
+                "HistoryMenuItemHoverBrush",
+                "HistoryMenuSeparatorBrush",
+                "HistoryMenuDisabledForegroundBrush",
+            };
+            foreach (string key in brushKeys)
+            {
+                if (TryFindResource(key) is System.Windows.Media.Brush brush) menu.Resources[key] = brush;
+            }
+
+            if (TryFindResource("HistoryContextMenuStyle") is Style menuStyle) menu.Style = menuStyle;
+
+            var itemStyle = TryFindResource("HistoryMenuItemStyle") as Style;
+            var separatorStyle = TryFindResource("HistoryMenuSeparatorStyle") as Style;
+
+            ApplyToItems(menu.Items);
+
+            void ApplyToItems(ItemCollection items)
+            {
+                foreach (object item in items)
+                {
+                    if (item is MenuItem menuItem)
+                    {
+                        if (itemStyle != null) menuItem.Style = itemStyle;
+                        // 子菜单（编辑标签 / 编辑分组）内部项同样处理，勾选与悬停色才能对上。
+                        if (menuItem.Items.Count > 0) ApplyToItems(menuItem.Items);
+                    }
+                    else if (item is Separator separator && separatorStyle != null)
+                    {
+                        separator.Style = separatorStyle;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 会话行「⋯」更多操作按钮 → 弹出溢出菜单：编辑标签、编辑分组，
+        /// 以及仅在开发者设置开启时才出现的「导出会话评测」。
+        /// </summary>
+        /// <param name="sender">「⋯」按钮，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryMoreActions_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement fe || fe.Tag is not string id) return;
+
+            var item = FindHistoryItemById(id);
+            if (item == null || item.IsGroupHeader) return;
+
+            var L = LocalizationService.Instance;
+            var menu = new ContextMenu();
+
+            // 「编辑标签」改为子菜单：已有标签复选列表（可连续勾选）+（有标签时）清除标签 +
+            // 「新建标签…」；勾选即时生效，只有新建标签才需要回到就地输入框。
+            var editTagsItem = new MenuItem
+            {
+                Header = L["input.editTagsTip"],
+            };
+
+            foreach (string tagName in CollectAllTagNames())
+            {
+                string target = tagName;
+                var tagItem = new MenuItem
+                {
+                    Header = target,
+                    IsCheckable = true,
+                    IsChecked = item.Tags.Any(t => string.Equals(t, target, StringComparison.OrdinalIgnoreCase)),
+                    // 勾选后不关闭菜单，便于一次勾多个标签。
+                    StaysOpenOnClick = true,
+                };
+                tagItem.Click += (_, _) => ToggleSessionTag(id, target);
+                editTagsItem.Items.Add(tagItem);
+            }
+
+            editTagsItem.Items.Add(new Separator());
+
+            // 只有当前会话已有标签时才提供「清除标签」，避免出现永远无效的菜单项。
+            if (item.Tags.Count > 0)
+            {
+                var clearTagsItem = new MenuItem
+                {
+                    Header = L["history.tagPickerClear"],
+                    Tag = id,
+                };
+                clearTagsItem.Click += ClearSessionTags_Click;
+                editTagsItem.Items.Add(clearTagsItem);
+            }
+
+            var newTagItem = new MenuItem
+            {
+                Header = L["history.tagPickerNew"],
+                Tag = id,
+            };
+            // 新建标签仍走原来的就地输入框（逗号分隔多标签）。
+            newTagItem.Click += EditSessionTags_Click;
+            editTagsItem.Items.Add(newTagItem);
+
+            // 「编辑分组」改为子菜单：未分组 + 所有已有分组 + 「新建分组…」，
+            // 避免每次都要手输已有分组名；只有新建分组才需要回到就地输入框。
+            var editGroupItem = new MenuItem
+            {
+                Header = L["input.editGroupTip"],
+            };
+
+            var ungroupedItem = new MenuItem
+            {
+                Header = L["history.groupUngrouped"],
+                IsCheckable = true,
+                IsChecked = string.IsNullOrEmpty(item.GroupName),
+            };
+            // 点击回调只用会话 Id，不复用构建菜单时捕获的 vm：RefreshHistoryUI 会重建列表项。
+            ungroupedItem.Click += (_, _) => SelectSessionGroup(id, null);
+            editGroupItem.Items.Add(ungroupedItem);
+
+            foreach (string groupName in CollectKnownGroupNames())
+            {
+                string target = groupName;
+                var groupItem = new MenuItem
+                {
+                    Header = target,
+                    IsCheckable = true,
+                    IsChecked = string.Equals(target, item.GroupName, StringComparison.OrdinalIgnoreCase),
+                };
+                groupItem.Click += (_, _) => SelectSessionGroup(id, target);
+                editGroupItem.Items.Add(groupItem);
+            }
+
+            editGroupItem.Items.Add(new Separator());
+
+            var newGroupItem = new MenuItem
+            {
+                Header = L["history.groupPickerNew"],
+                Tag = id,
+            };
+            // 新建分组仍走原来的就地输入框（需要用户输入新名称）。
+            newGroupItem.Click += EditSessionGroup_Click;
+            editGroupItem.Items.Add(newGroupItem);
+
+            menu.Items.Add(editTagsItem);
+            menu.Items.Add(editGroupItem);
+
+            // 导出评测属于开发者能力：默认隐藏，仅在设置里开启后才出现在菜单中
+            // （与之前行内按钮的可见性判定保持同一来源）。
+            if (IsEvaluationExportEnabled())
+            {
+                var exportItem = new MenuItem
+                {
+                    Header = L["input.exportSessionItemTip"],
+                    Tag = id,
+                };
+                exportItem.Click += ExportHistoryItem_Click;
+                menu.Items.Add(exportItem);
+            }
+
+            ApplyHistoryMenuTheme(menu);
+            menu.PlacementTarget = fe;
+            menu.IsOpen = true;
+        }
+
+        /// <summary>标签就地编辑框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">标签编辑框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void HistoryTagEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel item) return;
+            if (!item.IsTagEditing) return;
+
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitHistoryTagsEdit(item);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelHistoryEdit(item);
+            }
+        }
+
+        /// <summary>标签就地编辑框失焦（点击别处）视为提交。</summary>
+        /// <param name="sender">标签编辑框。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryTagEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel item) return;
+            // Enter/Esc 已退出编辑态，此处不再重复提交，避免二次写盘。
+            if (!item.IsTagEditing) return;
+
+            CommitHistoryTagsEdit(item);
+        }
+
+        /// <summary>分组就地编辑框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">分组编辑框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void HistoryGroupEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel item) return;
+            if (!item.IsGroupEditing) return;
+
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitHistoryGroupEdit(item);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelHistoryEdit(item);
+            }
+        }
+
+        /// <summary>分组就地编辑框失焦（点击别处）视为提交。</summary>
+        /// <param name="sender">分组编辑框。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryGroupEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel item) return;
+            if (!item.IsGroupEditing) return;
+
+            CommitHistoryGroupEdit(item);
+        }
+
+        /// <summary>分组标题行就地重命名框按键：Enter 提交、Esc 取消。</summary>
+        /// <param name="sender">标题行的分组编辑框。</param>
+        /// <param name="e">键盘事件参数。</param>
+        private void HistoryHeaderGroupEditor_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel header) return;
+            if (!header.IsGroupHeader || !header.IsGroupEditing) return;
+
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                CommitGroupRename(header.GroupName ?? string.Empty, editor.Text);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelHistoryEdit(header);
+            }
+        }
+
+        /// <summary>分组标题行就地重命名框失焦视为提交。</summary>
+        /// <param name="sender">标题行的分组编辑框。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryHeaderGroupEditor_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (sender is not TextBox editor || editor.DataContext is not HistoryItemViewModel header) return;
+            if (!header.IsGroupHeader || !header.IsGroupEditing) return;
+
+            CommitGroupRename(header.GroupName ?? string.Empty, editor.Text);
+        }
+
+        /// <summary>提交会话行分组编辑并持久化。</summary>
+        /// <param name="item">被编辑的列表项。</param>
+        private void CommitHistoryGroupEdit(HistoryItemViewModel item)
+        {
+            if (item == null || !item.IsGroupEditing) return;
+
+            // 先退出编辑态：随后 RefreshHistoryUI 会重建列表项，这里不依赖重建来重置状态。
+            item.IsGroupEditing = false;
+
+            if (_sessionsContainer == null) return;
+            var session = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == item.Id);
+            if (session == null) return;
+
+            string? newGroup = SessionLabelRules.NormalizeGroup(item.EditingGroupText);
+            session.Group = newGroup;
+
+            // 新建的分组名记入 KnownGroups，供后续菜单与去重使用；清空分组不必移除旧名。
+            if (newGroup != null)
+            {
+                var known = _sessionsContainer.KnownGroups;
+                if (known == null)
+                {
+                    known = new List<string>();
+                    _sessionsContainer.KnownGroups = known;
+                }
+                if (!known.Any(g => string.Equals(g, newGroup, StringComparison.OrdinalIgnoreCase)))
+                    known.Add(newGroup);
+            }
+
+            // 原分组可能因这次编辑变空（最后一个会话被改走）：自动清掉空分组。
+            // 必须在 RefreshHistoryUI 之前调用：否则它内部的存量兵底 prune 会再触发一次同步序列化。
+            PruneUnusedKnownGroups();
+
+            // 先刷新界面再低优先级保存，避免回车/失焦提交时同步序列化整个容器造成卡顿。
+            RefreshHistoryUI();
+            ScheduleSessionSave();
+        }
+
+        /// <summary>提交会话行标签编辑（逗号分隔）并持久化。</summary>
+        /// <param name="item">被编辑的列表项。</param>
+        private void CommitHistoryTagsEdit(HistoryItemViewModel item)
+        {
+            if (item == null || !item.IsTagEditing) return;
+
+            item.IsTagEditing = false;
+
+            if (_sessionsContainer == null) return;
+            var session = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == item.Id);
+            if (session == null) return;
+
+            // 中英文逗号都作为分隔符：用户常在中文输入法下直接敲逗号。
+            string[] parts = (item.EditingTagsText ?? string.Empty)
+                .Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries);
+            var tags = SessionLabelRules.NormalizeTags(parts);
+            session.Tags = tags.Count > 0 ? tags : null;
+
+            ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+            RefreshHistoryUI();
+        }
+
+        /// <summary>取消某个列表项的任意就地编辑态（不写盘）。</summary>
+        /// <param name="item">要取消编辑的列表项。</param>
+        private void CancelHistoryEdit(HistoryItemViewModel item)
+        {
+            if (item == null) return;
+
+            item.IsEditing = false;
+            item.IsGroupEditing = false;
+            item.IsTagEditing = false;
+        }
+
+        /// <summary>
+        /// 浮层内任意按下：若点不在当前就地编辑框里，则先提交编辑再让本次点击继续。
+        /// </summary>
+        /// <remarks>
+        /// 就地编辑框只挂了 LostFocus 提交，但 WPF 里点 Border / TextBlock / 透明 Grid 这类
+        /// 不可聚焦元素不会移走键盘焦点，LostFocus 根本不触发——之前只有 Enter 才能确认。
+        /// </remarks>
+        /// <param name="sender">浮层根边框。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void HistoryPopupBorder_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            CommitActiveHistoryEdit(e.OriginalSource as DependencyObject);
+        }
+
+        /// <summary>
+        /// 浮层关闭（例如点击浮层外部）：兜底提交仍处于编辑态的就地编辑，避免丢失输入。
+        /// </summary>
+        /// <param name="sender">历史浮层。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryPopup_Closed(object sender, EventArgs e)
+        {
+            CommitActiveHistoryEdit(null);
+        }
+
+        /// <summary>
+        /// 提交当前处于就地编辑态的历史列表项（同一时刻至多只有一个编辑态）。
+        /// </summary>
+        /// <param name="source">本次点击的原始事件源；为 null 表示浮层已关闭（无需排除任何区域）。</param>
+        private void CommitActiveHistoryEdit(DependencyObject? source)
+        {
+            // 点在编辑框自身内部（移动光标、拖选文字）时不提交。
+            if (source != null && IsInsideTextBox(source)) return;
+
+            if (HistoryListBox?.ItemsSource is not IEnumerable<HistoryItemViewModel> items) return;
+
+            foreach (var item in items)
+            {
+                if (item.IsGroupEditing)
+                {
+                    // 分组标题行的编辑框提交到分组重命名，会话行提交到会话分组编辑。
+                    if (item.IsGroupHeader)
+                        CommitGroupRename(item.GroupName ?? string.Empty, item.EditingGroupText);
+                    else
+                        CommitHistoryGroupEdit(item);
+                    return;
+                }
+
+                if (item.IsTagEditing)
+                {
+                    CommitHistoryTagsEdit(item);
+                    return;
+                }
+
+                if (item.IsEditing)
+                {
+                    CommitHistoryRename(item, item.EditingTitle);
+                    return;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 判断事件源是否落在某个 <see cref="TextBox"/> 内部（即编辑框自身区域）。
+        /// </summary>
+        /// <param name="source">事件原始源。</param>
+        /// <returns>位于 TextBox 内部返回 true。</returns>
+        private static bool IsInsideTextBox(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is TextBox) return true;
+                current = GetSafeParent(current);
+            }
+            return false;
+        }
+
+        /// <summary>按会话 Id 从当前历史浮层列表项中查找视图模型。</summary>
+        /// <param name="id">会话 Id。</param>
+        /// <returns>匹配的列表项；未找到返回 null。</returns>
+        private HistoryItemViewModel? FindHistoryItemById(string id)
+        {
+            return (HistoryListBox?.ItemsSource as IEnumerable<HistoryItemViewModel>)?
+                .FirstOrDefault(i => i.Id == id);
+        }
+
+        /// <summary>
+        /// 让指定列表项的某个具名编辑框取得焦点并全选文本。
+        /// </summary>
+        /// <param name="item">目标列表项。</param>
+        /// <param name="editorName">模板中编辑框的 <c>x:Name</c>。</param>
+        private void FocusHistoryEditor(HistoryItemViewModel item, string editorName)
+        {
+            // 输入框刚从 Collapsed 变为 Visible 时布局尚未完成，放到下一轮消息循环里再取元素。
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var container = HistoryListBox?.ItemContainerGenerator.ContainerFromItem(item) as DependencyObject;
+                var editor = FindNamedVisualDescendant<TextBox>(container, editorName);
+                if (editor == null || editor.Visibility != Visibility.Visible) return;
+
+                editor.Focus();
+                editor.SelectAll();
+            }), System.Windows.Threading.DispatcherPriority.Input);
+        }
+
+        /// <summary>
+        /// 在可视化树中递归查找指定类型且指定 <c>Name</c> 的后代元素。
+        /// <para>
+        /// 与 <see cref="FindVisualDescendant{T}"/> 的区别：一个列表项模板里有多个 TextBox
+        /// （标题/分组/标签编辑框），必须按名称区分，否则只能拿到第一个。
+        /// </para>
+        /// </summary>
+        /// <param name="root">查找起点；为 null 时返回 null。</param>
+        /// <param name="name">元素的 <c>x:Name</c>（在模板命名域内唯一）。</param>
+        /// <typeparam name="T">要查找的元素类型。</typeparam>
+        /// <returns>命中的元素；未找到返回 null。</returns>
+        private static T? FindNamedVisualDescendant<T>(DependencyObject? root, string name) where T : FrameworkElement
+        {
+            if (root == null) return null;
+
+            int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+                if (child is T match && string.Equals(match.Name, name, StringComparison.Ordinal))
+                    return match;
+
+                var found = FindNamedVisualDescendant<T>(child, name);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        #endregion
+
+        /// <summary>
+        /// 导出会话评测入口（由「⋯」溢出菜单项触发）。
+        /// </summary>
+        /// <param name="sender">菜单项，其 <c>Tag</c> 为会话 Id。</param>
+        /// <param name="e">事件参数。</param>
+        private void ExportHistoryItem_Click(object sender, RoutedEventArgs e)
+        {
+            // 放宽为 FrameworkElement：该入口改由「⋯」菜单的 MenuItem 触发，不再限制为 Button。
+            if ((sender is FrameworkElement fe ? fe.Tag as string : null) is not string id)
                 return;
             ExportSessionEvaluation(id);
         }
@@ -1576,6 +3222,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private void HistoryListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_suppressSessionSelection) return;
+
+            // 分组标题行只是个折叠开关，不是会话：点中后立即撤销选中，
+            // 既不切换会话也不关闭历史浮层（选中高亮已由模板的 DataTrigger 屏蔽）。
+            if (HistoryListBox.SelectedItem is HistoryItemViewModel { IsGroupHeader: true })
+            {
+                _suppressSessionSelection = true;
+                try { HistoryListBox.SelectedItem = null; }
+                finally { _suppressSessionSelection = false; }
+                return;
+            }
+
             if (HistoryListBox.SelectedItem is HistoryItemViewModel vm && _sessionsContainer != null)
             {
                 var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == vm.Id);
@@ -1592,6 +3249,275 @@ namespace DeepSeek_v4_for_VisualStudio.View
             HistoryPopup.IsOpen = false;
         }
 
+        /// <summary>
+        /// 历史浮层列表按下：记录候选拖拽会话，并暂缓「按下即选中」。
+        /// </summary>
+        /// <remarks>
+        /// ListBoxItem 在按下时就会选中 → SelectionChanged 会立即切换会话并关闭浮层，
+        /// 那样就来不及拖动了。因此先置 _suppressSessionSelection 暂缓，
+        /// 等抬起时再按「未拖动」的单击语义收尾（见 PreviewMouseLeftButtonUp）。
+        /// </remarks>
+        private void HistoryListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            // 上一次按下若没有配对抬起（焦点被抢走等），这里复位标志，避免永久屏蔽选择。
+            _suppressSessionSelection = false;
+            _historyDragCandidateSessionId = null;
+
+            DependencyObject? source = e.OriginalSource as DependencyObject;
+            var vm = FindHistoryItemViewModelFromSource(source);
+            if (vm == null || vm.IsGroupHeader || string.IsNullOrEmpty(vm.Id)) return;
+
+            // 点在行内按钮或编辑框上时保持原有行为，不参与拖拽：
+            // 否则会抢掉按钮点击，或在编辑框里拖选文本时误起拖。
+            if (HasInteractiveHistoryChild(source)) return;
+
+            _historyDragCandidateSessionId = vm.Id;
+            _historyDragStartPoint = e.GetPosition(HistoryListBox);
+
+            // 暂缓选中处理：真正的切换/关闭留到抬起时判断（拖动则不算点击）。
+            _suppressSessionSelection = true;
+        }
+
+        /// <summary>
+        /// 历史浮层列表移动：按下后位移超过系统拖动阈值即开始会话拖拽。
+        /// </summary>
+        private void HistoryListBox_PreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_historyDragCandidateSessionId == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed) return;
+
+            Point current = e.GetPosition(HistoryListBox);
+            if (Math.Abs(current.X - _historyDragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(current.Y - _historyDragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                return;
+            }
+
+            string sessionId = _historyDragCandidateSessionId;
+            _historyDragCandidateSessionId = null;
+
+            // HistoryPopup 是 StaysOpen=False 的 Popup，OLE 拖拽期间鼠标捕获转移会让它自行关闭；
+            // 拖拽期间临时保持打开，结束后恢复。
+            HistoryPopup.StaysOpen = true;
+            try
+            {
+                DragDrop.DoDragDrop(
+                    HistoryListBox,
+                    new DataObject(HistorySessionDragFormat, sessionId),
+                    DragDropEffects.Move);
+            }
+            finally
+            {
+                HistoryPopup.StaysOpen = false;
+                // 拖拽被取消（按 Esc）或投放到别处时不会再收到 DragLeave，这里兜底清掉高亮。
+                SetHistoryDropHighlight(null);
+                // 拖拽结束后清掉按下时被选中的项：拖动不是点击，不应留下选中高亮；
+                // 同时恢复被暂缓的选中处理。
+                _suppressSessionSelection = true;
+                try { HistoryListBox.SelectedItem = null; }
+                finally { _suppressSessionSelection = false; }
+            }
+        }
+
+        /// <summary>
+        /// 历史浮层列表抬起：若未进入拖拽，则按原单击语义收尾。
+        /// </summary>
+        private void HistoryListBox_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            // 拖拽路径在 PreviewMouseMove 的 finally 里已清掉候选并自行处理；
+            // 这里只处理「按下 → 抬起」的普通单击。
+            string? sessionId = _historyDragCandidateSessionId;
+            _historyDragCandidateSessionId = null;
+
+            if (sessionId == null) return;
+
+            _suppressSessionSelection = false;
+            CompleteHistoryRowClick(sessionId);
+        }
+
+        /// <summary>
+        /// 把历史浮层里的一次普通单击（未拖动）按既有语义收尾：
+        /// 点的是别的会话就切换过去并关闭浮层，否则也关闭浮层。
+        /// </summary>
+        /// <param name="sessionId">被点击的会话 Id。</param>
+        private void CompleteHistoryRowClick(string sessionId)
+        {
+            if (_sessionsContainer != null)
+            {
+                var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+                if (target != null && target != _activeSession)
+                {
+                    // 先关浮层再切换：SwitchToSession 前半段是连续占用 UI 线程的同步代码。
+                    HistoryPopup.IsOpen = false;
+                    SwitchToSession(target);
+                    return;
+                }
+            }
+
+            // 未命中可切换会话（例如点在当前会话上）时同样要关闭浮层。
+            HistoryPopup.IsOpen = false;
+        }
+
+        /// <summary>
+        /// 从事件源沿可视树向上找所属的列表项视图模型（会话行或分组标题行）。
+        /// </summary>
+        /// <param name="source">事件原始源，可为 null。</param>
+        /// <returns>命中的视图模型；未命中返回 null。</returns>
+        private static HistoryItemViewModel? FindHistoryItemViewModelFromSource(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null)
+            {
+                if (current is FrameworkElement fe && fe.DataContext is HistoryItemViewModel vm)
+                    return vm;
+
+                current = GetSafeParent(current);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 判断事件源到列表项容器之间是否存在按钮或编辑框等交互子元素
+        /// （此时不应作为拖拽起点）。
+        /// </summary>
+        /// <param name="source">事件原始源。</param>
+        /// <returns>遇到交互子元素返回 true。</returns>
+        private static bool HasInteractiveHistoryChild(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is System.Windows.Controls.Primitives.ButtonBase || current is TextBox)
+                    return true;
+
+                current = GetSafeParent(current);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 安全地取父元素：Visual 走可视树，非 Visual（如 Run）走逻辑树，
+        /// 避免对内容元素调用 VisualTreeHelper.GetParent 时抛异常。
+        /// </summary>
+        /// <param name="child">子元素。</param>
+        /// <returns>父元素；无父元素时返回 null。</returns>
+        private static DependencyObject? GetSafeParent(DependencyObject child)
+        {
+            return child is System.Windows.Media.Visual
+                ? System.Windows.Media.VisualTreeHelper.GetParent(child)
+                : LogicalTreeHelper.GetParent(child);
+        }
+
+        /// <summary>
+        /// 拖拽经过历史浮层列表：仅分组标题行（含「未分组」）是合法落点。
+        /// </summary>
+        private void HistoryListBox_DragOver(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+
+            // 只接收本列表发出的会话拖拽，其它外部拖拽（如文件）一律不接受。
+            if (e.Data == null || !e.Data.GetDataPresent(HistorySessionDragFormat))
+            {
+                SetHistoryDropHighlight(null);
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            var headerBorder = FindHistoryGroupHeaderBorder(e.OriginalSource as DependencyObject);
+            SetHistoryDropHighlight(headerBorder);
+            e.Effects = headerBorder != null ? DragDropEffects.Move : DragDropEffects.None;
+        }
+
+        /// <summary>拖拽离开历史浮层列表：清掉悬停高亮。</summary>
+        private void HistoryListBox_DragLeave(object sender, DragEventArgs e)
+        {
+            SetHistoryDropHighlight(null);
+        }
+
+        /// <summary>
+        /// 在历史浮层列表上放下拖拽的会话行：把该会话改到目标分组。
+        /// </summary>
+        private void HistoryListBox_Drop(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+
+            var headerBorder = FindHistoryGroupHeaderBorder(e.OriginalSource as DependencyObject);
+            SetHistoryDropHighlight(null);
+
+            if (e.Data == null
+                || e.Data.GetData(HistorySessionDragFormat) is not string sessionId
+                || string.IsNullOrEmpty(sessionId)
+                || headerBorder == null)
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            var header = headerBorder.DataContext as HistoryItemViewModel;
+            if (header == null || !header.IsGroupHeader)
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            // GroupName 为 null 表示「未分组」；规范化、写盘与列表刷新都交给现有的 SelectSessionGroup。
+            SelectSessionGroup(sessionId, header.GroupName);
+            e.Effects = DragDropEffects.Move;
+        }
+
+        /// <summary>
+        /// 从事件源向上找到命中行的分组标题行背景 Border；非分组标题行返回 null。
+        /// </summary>
+        /// <param name="source">拖拽事件的原始源。</param>
+        /// <returns>分组标题行的 Border；未命中返回 null。</returns>
+        private static Border? FindHistoryGroupHeaderBorder(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is Border border
+                    && border.DataContext is HistoryItemViewModel { IsGroupHeader: true })
+                {
+                    return border;
+                }
+
+                current = GetSafeParent(current);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 高亮当前拖拽悬停的目标分组标题行；传 null 表示清除高亮并恢复原背景。
+        /// </summary>
+        /// <param name="headerBorder">目标标题行 Border；null 表示清除。</param>
+        private void SetHistoryDropHighlight(Border? headerBorder)
+        {
+            if (ReferenceEquals(headerBorder, _historyDropHighlightBorder)) return;
+
+            // 先恢复上一个高亮目标的原背景：旧值可能是 XAML 里的本地值（Transparent），
+            // 也可能本来就没有本地值（null 时用 ClearValue 回到未设置）。
+            if (_historyDropHighlightBorder != null)
+            {
+                if (_historyDropHighlightOldBackground != null)
+                    _historyDropHighlightBorder.SetValue(Border.BackgroundProperty, _historyDropHighlightOldBackground);
+                else
+                    _historyDropHighlightBorder.ClearValue(Border.BackgroundProperty);
+            }
+
+            _historyDropHighlightBorder = headerBorder;
+            _historyDropHighlightOldBackground = null;
+
+            if (headerBorder == null) return;
+
+            object oldValue = headerBorder.ReadLocalValue(Border.BackgroundProperty);
+            if (!ReferenceEquals(oldValue, DependencyProperty.UnsetValue))
+                _historyDropHighlightOldBackground = oldValue;
+
+            // 用主题资源刷（Theme.cs 里动态注册），不写死颜色，深浅主题都能适配。
+            if (headerBorder.TryFindResource("HistoryItemSelectedBrush") is System.Windows.Media.Brush highlight)
+                headerBorder.SetValue(Border.BackgroundProperty, highlight);
+        }
+
         private void DeleteHistoryItem_Click(object sender, RoutedEventArgs e)
         {
             if ((sender is System.Windows.Controls.Button btn ? btn.Tag as string : null) is not string id)
@@ -1604,7 +3530,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 return;
             }
 
+            // 显式传 owner：确认框在历史浮层（Popup）内弹出，无 owner 时会被 Popup 窗口的关闭带走。
             var result = System.Windows.MessageBox.Show(
+                Window.GetWindow(this),
                 LocalizationService.Instance["chat.confirmDeleteConversation"] ?? "删除此对话？",
                 LocalizationService.Instance["chat.deleteConversation"] ?? "删除对话",
                 System.Windows.MessageBoxButton.YesNo,
@@ -1619,6 +3547,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     _sessionsContainer.Sessions.Remove(target);
                     TryDeleteSessionMemory(target.Id);   // 新增：清理会话记忆
                 }
+                // 被删会话可能是某分组最后一个成员：自动清掉因此变空的分组。
+                PruneUnusedKnownGroups();
                 ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
             }
             RefreshHistoryUI();
@@ -1810,6 +3740,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 string deletedTitle = _activeSession.Title;
                 string deletedSessionId = _activeSession.Id;
                 _sessionsContainer.Sessions.Remove(_activeSession);
+                // 被删会话可能是某分组最后一个成员：自动清掉因此变空的分组。
+                PruneUnusedKnownGroups();
                 TryDeleteSessionMemory(deletedSessionId);
                 // 会话已删除，对应内存草稿一并丢弃，避免字典里留下访问不到的孤儿条目
                 DiscardSessionInputDraft(deletedSessionId);
@@ -1970,8 +3902,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     _activeSession.ApiHistory.Clear();
                     _activeSession.TreeDataJson = null;
-                    // 重置为空标题，展示层回退为本地化文案
-                    _activeSession.Title = string.Empty;
+                    // 用户显式命名过的会话保留名称：清空对话只清内容，
+                    // 抹掉名称与 issue #151「用自定义名称区分会话」的诉求相冲突；
+                    // 未命名的会话仍重置为空标题，展示层回退为本地化「新对话」。
+                    if (!_activeSession.IsUserRenamed)
+                        _activeSession.Title = string.Empty;
                 }
 
                 // 文件改动列表随会话清空：丢弃上一会话残留的待处理追踪

@@ -77,7 +77,12 @@ namespace DeepSeek_v4_for_VisualStudio.Utils
                 Text = p.Text,
                 ImageUrl = p.ImageUrl == null
                     ? null
-                    : new ChatImageUrl { Url = p.ImageUrl.Url, Detail = p.ImageUrl.Detail },
+                    : new ChatImageUrl
+                    {
+                        Url = p.ImageUrl.Url,
+                        Detail = p.ImageUrl.Detail,
+                        LocalPath = p.ImageUrl.LocalPath,
+                    },
                 File = p.File == null
                     ? null
                     : new ChatFilePart

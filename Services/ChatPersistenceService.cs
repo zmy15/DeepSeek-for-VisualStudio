@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading.Tasks;
 
 namespace DeepSeek_v4_for_VisualStudio.Services
@@ -37,6 +38,52 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // 被展开成 6 个字符的 \uXXXX，显著放大文件并拖慢加载。
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
+
+        /// <summary>
+        /// 写盘专用序列化选项：在读取选项基础上裁掉 ChatSession 上已废弃的旧字段
+        /// （apiHistory / compressedSummaries / treeDataJson）。旧字段只保留读取兼容，
+        /// 新保存不再写出，避免同一份历史重复占盘。
+        /// </summary>
+        private static readonly JsonSerializerOptions WriteJsonOptions = CreateWriteJsonOptions();
+
+        /// <summary>
+        /// 构造写盘专用选项：复制读取选项的策略，再用类型信息修饰器移除旧字段。
+        /// </summary>
+        private static JsonSerializerOptions CreateWriteJsonOptions()
+        {
+            var options = new JsonSerializerOptions(JsonOptions)
+            {
+                TypeInfoResolver = new DefaultJsonTypeInfoResolver
+                {
+                    Modifiers = { RemoveLegacyChatSessionProperties },
+                },
+            };
+            return options;
+        }
+
+        /// <summary>
+        /// 从 <see cref="ChatSession"/> 的序列化元数据中移除三个已废弃的旧字段。
+        /// <para>
+        /// 只限定 ChatSession：新快照 <see cref="SessionHistorySnapshot"/> 里同名的
+        /// compressedSummaries / treeDataJson 是新格式的唯一载体，必须照常写出。
+        /// </para>
+        /// </summary>
+        private static void RemoveLegacyChatSessionProperties(JsonTypeInfo typeInfo)
+        {
+            if (typeInfo.Type != typeof(ChatSession)) return;
+
+            var properties = typeInfo.Properties;
+            for (int i = properties.Count - 1; i >= 0; i--)
+            {
+                string name = properties[i].Name;
+                if (string.Equals(name, "apiHistory", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "compressedSummaries", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, "treeDataJson", StringComparison.OrdinalIgnoreCase))
+                {
+                    properties.RemoveAt(i);
+                }
+            }
+        }
 
         /// <summary>JSON 文件统一使用 UTF-8 无 BOM，确保标准 JSON 工具可直接解析。</summary>
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
@@ -303,7 +350,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             try
             {
-                json = JsonSerializer.Serialize(container, JsonOptions);
+                // 写盘用 WriteJsonOptions：屏蔽 ChatSession 的已废弃旧字段；
+                // 读盘（LoadSessions）仍用 JsonOptions，保证旧文件兼容读取。
+                json = JsonSerializer.Serialize(container, WriteJsonOptions);
                 Logger.Debug($"[会话] 已序列化 {container.Sessions.Count} 个会话，{json.Length:N0} 字符");
                 return true;
             }
@@ -403,6 +452,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             foreach (var session in container.Sessions)
             {
                 if (session == null || string.IsNullOrWhiteSpace(session.Title)) continue;
+
+                // 用户手动命名过的会话跳过：改名后的文本可能就是「新对话」/「New Conversation」，
+                // 只按文本判等会把用户的自定义名称误判成旧版默认标题并抹掉（issue #151）。
+                if (session.IsUserRenamed) continue;
 
                 // 仅当标题恰为某语言的「新对话」时才还原，用户自定义标题不受影响
                 if (!legacyDefaults.Contains(session.Title.Trim())) continue;
