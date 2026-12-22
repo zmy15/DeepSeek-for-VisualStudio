@@ -2375,6 +2375,48 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string previousReasoning;
             ChatMessage assistantMessage;
 
+            // ── 附件回显：为引导 user 气泡准备附件引用与图片缩略图 ──
+            var guidanceAttachedPaths = item.AttachedFilePaths;
+            List<string> guidanceAttachedFileNames = new();
+            List<FileParseResult> guidanceAttachedFiles = new();
+            List<string> guidanceImageDataUris = new();
+            List<string> guidanceImageFileNames = new();
+            List<string> guidanceImagePaths = new();
+            List<string> guidancePdfPaths = new();
+            List<string> guidancePresentationPaths = new();
+            if (guidanceAttachedPaths.Count > 0)
+            {
+                guidanceAttachedFileNames = guidanceAttachedPaths
+                    .Select(path => Path.GetFileName(path))
+                    .Where(name => !string.IsNullOrWhiteSpace(name))
+                    .Cast<string>()
+                    .ToList();
+                // 附件正文由模型按需 read_file 读取，这里只为气泡回显建立路径引用
+                guidanceAttachedFiles = FileParserService.CreateFileReferences(guidanceAttachedPaths);
+
+                // 缩略图需要解码 + 重编码，下沉线程池避免卡 UI（与普通发送路径一致）
+                var imageCandidates = guidanceAttachedPaths.Where(OcrService.IsImageFile).ToList();
+                var thumbnailResults = await Task.Run(() => imageCandidates
+                    .Select(path => (Path: path, DataUri: CreateImageThumbnailDataUri(path)))
+                    .ToList());
+                foreach (var (imagePath, dataUri) in thumbnailResults)
+                {
+                    if (string.IsNullOrWhiteSpace(dataUri))
+                    {
+                        Logger.Warn($"[AppendMessage] 引导消息图片缩略图生成失败，跳过: {Path.GetFileName(imagePath)}");
+                        continue;
+                    }
+                    guidanceImageDataUris.Add(dataUri!);
+                    guidanceImageFileNames.Add(Path.GetFileName(imagePath));
+                    guidanceImagePaths.Add(imagePath);
+                }
+
+                guidancePdfPaths = guidanceAttachedPaths.Where(IsPdfFile).ToList();
+                guidancePresentationPaths = guidanceAttachedPaths
+                    .Where(PresentationRenderService.IsPresentationFile)
+                    .ToList();
+            }
+
             lock (_lock)
             {
                 previousIndex = streamingTarget.MessageIndex;
@@ -2412,6 +2454,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     Role = "user",
                     Content = item.Text,
+                    AttachedFileNames = guidanceAttachedFileNames,
+                    AttachedFiles = guidanceAttachedFiles,
+                    AttachedImageDataUris = guidanceImageDataUris,
+                    AttachedImageFileNames = guidanceImageFileNames,
+                    AttachedImagePaths = guidanceImagePaths,
+                    AttachedPdfPaths = guidancePdfPaths,
+                    AttachedPresentationPaths = guidancePresentationPaths,
                     Timestamp = DateTime.Now,
                     AgentType = previousMessage.AgentType,
                 };
@@ -2452,7 +2501,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             PostStreamEnd(previousIndex, previousContent, previousReasoning);
             _messagesHtml.Append(ChatHtmlService.BuildUserMessageHtml(
                 item.Text,
-                messageIndex: userIndex));
+                guidanceAttachedFiles,
+                userIndex,
+                guidanceImageDataUris,
+                guidanceImageFileNames,
+                guidanceImagePaths));
             _messagesHtml.Append(ChatHtmlService.BuildAssistantMessageHtml(
                 assistantMessage,
                 assistantIndex));

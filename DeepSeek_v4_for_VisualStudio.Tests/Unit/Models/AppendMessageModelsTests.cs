@@ -35,6 +35,22 @@ public class AppendMessageModelsTests
     }
 
     [Fact]
+    public void ToggleMode_AllowsAttachedMessageToSwitchBetweenQueueAndGuidance()
+    {
+        var store = new PendingAppendMessageStore();
+        // 带附件入队：引导模式此前会因「只插纯文本」被拒绝，现在允许双向切换
+        var item = store.Add("看下这张图", "model-a", AppendMessageMode.Queue,
+            new[] { @"C:\\temp\\clip.png" });
+
+        store.ToggleMode(item.Id).Should().BeTrue();
+        item.Mode.Should().Be(AppendMessageMode.Guidance);
+        item.AttachedFilePaths.Should().ContainSingle();
+
+        store.ToggleMode(item.Id).Should().BeTrue();
+        item.Mode.Should().Be(AppendMessageMode.Queue);
+    }
+
+    [Fact]
     public void TryUpdateText_ChangesOnlySelectedPendingMessage()
     {
         var store = new PendingAppendMessageStore();

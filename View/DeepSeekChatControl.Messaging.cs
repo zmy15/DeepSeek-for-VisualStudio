@@ -846,10 +846,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (string.IsNullOrWhiteSpace(userText) && _attachedFilePaths.Count == 0)
                 return;
 
-            // 引导项只以纯文本插入当前任务上下文，带附件会丢图：强制按排队模式入队。
+            // 引导项支持携带附件：Agent 层会把附件内容一并注入当前任务上下文。
             var mode = _options?.AppendMessageMode ?? AppendMessageMode.Queue;
-            if (mode == AppendMessageMode.Guidance && _attachedFilePaths.Count > 0)
-                mode = AppendMessageMode.Queue;
 
             // 附件随消息一起入队（构造时已复制快照），派发时用这份快照，
             // 而不是届时输入区里可能已经变了的附件。
