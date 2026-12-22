@@ -149,6 +149,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>校准样本权重（EMA α 值，0.15 约等于最近 ~7 次调用的加权）</summary>
         private const double CalibrationAlpha = 0.15;
 
+        /// <summary>
+        /// 轮次折叠总结条目的内容前缀。
+        /// 既是折叠幂等判定（同轮已有该前缀条目即视为已折叠）的依据，
+        /// 也让模型能分辨这条消息是上一轮工具循环的概要而非用户原文。
+        /// </summary>
+        private const string FoldedTurnSummaryPrefix = "[本轮工具调用总结]";
+
         /// <summary>上下文压缩服务（可选注入）</summary>
         private ContextCompressorService? _compressor;
 
@@ -952,8 +959,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 当前轮次序号（最后一条真实 user 的 TurnIndex）；无真实轮次时返回 -1。
+        /// 供轮次收尾的折叠调度等外部只读消费。
         /// </summary>
-        private int CurrentTurnIndex
+        public int CurrentTurnIndex
         {
             get
             {
@@ -1218,6 +1226,211 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             return appended;
         }
+
+        #region Core API — 轮次工具循环折叠
+
+        /// <summary>
+        /// 判断指定轮次是否包含可折叠的工具循环记录（即存在 assistant 携带 ToolCalls 的条目）。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based，对应 <see cref="ContextEntry.TurnIndex"/>）。</param>
+        /// <returns>true 表示该轮存在工具循环，需要触发总结与折叠；纯文本轮返回 false。</returns>
+        public bool TurnHasToolLoop(int turnIndex)
+        {
+            if (turnIndex <= 0) return false;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || entry.TurnIndex != turnIndex)
+                    continue;
+
+                if (entry.HasToolCalls || entry.ToolCalls is { Count: > 0 })
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 判断指定轮次是否已经被折叠（该轮已存在折叠总结条目）。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>true 表示已折叠，调用方应跳过重复总结与折叠。</returns>
+        public bool IsTurnFolded(int turnIndex)
+        {
+            if (turnIndex <= 0) return false;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || entry.TurnIndex != turnIndex)
+                    continue;
+
+                // 只认「参与回放」的总结条目：折叠后被隐藏的旧记录不会带这个前缀，
+                // 且要求 Replay 可防止残留的不可见条目被误判为已折叠。
+                // 用 Contains 而非 StartsWith：Restore 时 NormalizeRestoredEntries 会把
+                // 相邻的「user 原文」与「user 总结」合并为一条，总结前缀不再位于开头；
+                // 若坚持 StartsWith，重载后 IsTurnFolded 恒为 false，
+                // 旧文件里的折叠隐藏条目就无法在下次保存时被过滤。
+                if (entry.Replay
+                    && !string.IsNullOrEmpty(entry.Content)
+                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 判断条目是否属于「已折叠轮次」中被隐藏的工具循环记录。
+        /// </summary>
+        /// <param name="entry">待判定的条目。</param>
+        /// <returns>true 表示该条目已被轮次折叠隐藏，压缩等区间操作应跳过它。</returns>
+        /// <remarks>
+        /// 以「所属轮次已存在折叠总结条目」为前提判定，而不是单看 Replay == false：
+        /// 对账补写的尾部 system 同样是 Replay == false，若不看轮次会被误伤。
+        /// 这些折叠隐藏条目只在运行期内存中保留用于对账匹配，不随 <see cref="ExportSnapshot"/> 落盘。
+        /// </remarks>
+        private bool IsFoldedTurnEntry(ContextEntry? entry)
+        {
+            if (entry == null || entry.Replay || entry.TurnIndex <= 0)
+                return false;
+
+            return IsTurnFolded(entry.TurnIndex);
+        }
+
+        /// <summary>
+        /// 获取指定轮次中需要折叠的条目索引（assistant 带 ToolCalls、tool 结果、本轮中间 assistant 输出）。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>满足折叠条件的条目在 <c>_entries</c> 中的下标集合；无工具循环时返回空集合。</returns>
+        private List<int> GetTurnToolLoopEntryIndexes(int turnIndex)
+        {
+            var result = new List<int>();
+            if (turnIndex <= 0) return result;
+
+            // 先定位该轮最后一条 assistant：它是本轮最终输出，必须保留 Replay == true。
+            int lastAssistantIndex = -1;
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                var entry = _entries[i];
+                if (entry != null
+                    && entry.TurnIndex == turnIndex
+                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal))
+                {
+                    lastAssistantIndex = i;
+                    break;
+                }
+            }
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || entry.TurnIndex != turnIndex)
+                    continue;
+                // 已经退出回放的条目不再重复收集，保证集合只包含本次真正要隐藏的记录。
+                if (!entry.Replay)
+                    continue;
+
+                bool declaresToolCalls = entry.HasToolCalls || entry.ToolCalls is { Count: > 0 };
+                bool isToolResult = string.Equals(entry.Role, "tool", StringComparison.Ordinal);
+                // 中间 assistant 输出：同一轮内除「最终 assistant」之外的 assistant 都属工具循环过程
+                bool isIntermediateAssistant = i != lastAssistantIndex
+                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal);
+
+                if (declaresToolCalls || isToolResult || isIntermediateAssistant)
+                    result.Add(i);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 把指定轮次的工具循环记录折叠为一条 AI 总结，仅作用于 API 历史回放。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <param name="summaryText">由外部 LLM 生成的本轮工具循环总结文本，必须非空白。</param>
+        /// <returns>true 表示已完成折叠；false 表示无需折叠（该轮无工具循环、已折叠、或当前正在压缩）。</returns>
+        /// <exception cref="ArgumentException"><paramref name="summaryText"/> 为 null 或空白时抛出。</exception>
+        /// <remarks>
+        /// 折叠不物理删除内存条目：把该轮的工具循环条目置 <c>Replay = false</c>（保留原文仅用于运行期
+        /// <see cref="SyncSentMessagesToHistory"/> 对账匹配命中，<see cref="ExportSnapshot"/> 导出/落盘时会过滤，
+        /// 不占会话主文件体积），并在该轮 user 原文之后插入一条
+        /// 总结条目。这样 <c>TurnIndex</c> / 条目下标 / user 计数保持不变，
+        /// <see cref="BuildApiMessagesSnapshot"/> 回放时会跳过被隐藏条目，
+        /// 跨轮请求该轮自然呈现为「user 原文 → 总结 → 最终输出」。
+        /// </remarks>
+        public bool FoldTurnToolLoop(int turnIndex, string summaryText)
+        {
+            if (string.IsNullOrWhiteSpace(summaryText))
+                throw new ArgumentException("轮次折叠的总结文本不能为空白。", nameof(summaryText));
+
+            // 压缩进行中不改写历史：与 SyncSentMessagesToHistory 的并发保护语义一致，
+            // 避免压缩正在重排 _entries 时下标漂移。
+            if (_isCompressing)
+                return false;
+
+            // 幂等：该轮已存在折叠总结条目时直接跳过，避免重复插入总结。
+            if (IsTurnFolded(turnIndex))
+                return false;
+
+            var targetIndexes = GetTurnToolLoopEntryIndexes(turnIndex);
+            if (targetIndexes.Count == 0)
+                return false;
+
+            // ── 1. 隐藏工具循环记录（退出回放，保留原文）──
+            foreach (int idx in targetIndexes)
+                _entries[idx].Replay = false;
+
+            // ── 2. 定位总结插入点：该轮 user 原文条目之后、折叠条目之前 ──
+            //     保持回放顺序恒为「user 原文 → 总结 → 最终输出」。
+            int insertIndex = -1;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry != null
+                    && entry.TurnIndex == turnIndex
+                    && string.Equals(entry.Role, "user", StringComparison.Ordinal))
+                {
+                    insertIndex = i + 1;
+                    break;
+                }
+            }
+            if (insertIndex < 0)
+            {
+                // 退化路径：该轮没有 user 原文（理论不会发生，轮次恒由 AddUserMessage 开启），
+                // 就插在首个折叠条目位置，保证总结仍落在该轮区间内而不是历史最前。
+                insertIndex = targetIndexes[0];
+            }
+
+            string content = FoldedTurnSummaryPrefix + "\n" + summaryText.Trim();
+
+            // 选择 user 角色而非 system：
+            //   ① system 会被当作结构性前缀处理，不允许在历史中段出现；
+            //   ② 该条目紧邻上一条 user 原文，发送前规则 4 会合并为同一条 user 消息，
+            //      回放语义仍为「用户输入 + 总结」，且不违反角色交替约束。
+            var summaryEntry = CreateEntry(
+                Role: "user",
+                Content: content,
+                TurnIndex: turnIndex);
+
+            // tokenDelta 传 0：紧接着用 RecalculateEstimatedTokens 整体重算，避免重复记账。
+            _history.InsertEntry(insertIndex, summaryEntry);
+
+            // ── 3. 同步派生状态 ──
+            //     插入导致条目下标整体后移，缓存边界快照的旧下标语义失效，必须清除。
+            _cacheSnapshotEntryIndex = null;
+
+            // 重算 token 估算：只统计 Replay == true 的条目，被隐藏的工具记录自动退出预算。
+            RecalculateEstimatedTokens();
+
+            Logger.Info($"[ContextManager] 第 {turnIndex} 轮工具循环已折叠：隐藏 {targetIndexes.Count} 条工具记录，插入总结 {content.Length} 字");
+            return true;
+        }
+
+        #endregion
 
         /// <summary>
         /// 判断给定文本是否为「volatile 上下文快照」（当前解决方案 + IDE/Git 等易变块）。
@@ -1815,18 +2028,30 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return;
 
             var entriesToCompress = new List<ContextEntry>();
+            // 需要从存储中移除的条目下标（= 区间内除「已折叠条目」外的全部条目）。
+            // 折叠条目跳过但原位保留，因此不能用 RemoveRange 整段删除。
+            var removeIndexes = new List<int>();
             int removedTokens = 0;
 
             for (int i = 0; i < entryStartIdx; i++)
             {
                 var entry = _entries[i];
+
+                // 已折叠轮次里的工具循环条目已由该轮总结代表，压缩时有意跳过：
+                // 既不送入摘要器（避免双重概括），也不随区间从存储移除（避免压缩把总结事实抹掉）。
+                // 它们本就是 Replay == false、不参与回放，跳过不会造成 tool_call_id 配对问题。
+                if (IsFoldedTurnEntry(entry))
+                    continue;
+
                 entriesToCompress.Add(entry);
+                removeIndexes.Add(i);
                 removedTokens += EstimateTokens(entry.Content);
                 removedTokens += EstimateMultimodalTokens(entry.MultimodalContent);
                 if (!string.IsNullOrEmpty(entry.ReasoningContent))
                     removedTokens += EstimateTokens(entry.ReasoningContent);
             }
 
+            // 过滤后若没有任何可压缩条目则提前返回，避免无意义的 LLM 调用与空白摘要。
             if (entriesToCompress.Count == 0) return;
 
             long lastCompressedEntryId = entriesToCompress.Max(e => e.EntryId);
@@ -1842,7 +2067,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 始终从会话存储中移除（无论有无 compressor）──
             //     注意：此区间内的 volatile 上下文快照（IsVolatileSnapshot）也会随之被移除，
             //     其原文由随后的摘要承载，属有意为之 —— 详见方法注释。
-            _history.RemoveRange(0, entryStartIdx, -removedTokens);
+            //     已折叠条目（IsFoldedTurnEntry）不在此列：它们被有意跳过并原位保留。
+            //     倒序逐条移除保证下标不漂移；Token 记账一次性扣减本区间累计的 removedTokens。
+            for (int k = removeIndexes.Count - 1; k >= 0; k--)
+                _history.RemoveAt(removeIndexes[k]);
+            _history.AddEstimatedTokens(-removedTokens);
             _cachedDynamicBlock = null;
 
             // ── 同步完成摘要，确保同一轮后续消息构建立即包含压缩结果 ──
@@ -2703,6 +2932,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>
         /// 导出当前会话的完整快照：存储状态（条目 / 摘要 / 游标）+ 会话级上下文配置。
         /// 快照是持久化与跨会话恢复的唯一载体，一次导出即包含全部权威状态。
+        /// <para>
+        /// 已折叠轮次中被隐藏的工具循环条目（<c>Replay=false</c>）不会进入快照：
+        /// 它们只在运行期内存中保留供 <see cref="SyncSentMessagesToHistory"/> 对账匹配，
+        /// 不随快照落盘，从而减小会话主文件体积；界面的完整过程记录由独立 UI 文件的
+        /// <c>treeDataJson</c> 承载。
+        /// </para>
         /// </summary>
         /// <param name="treeDataJson">对话分支树的序列化 JSON；由界面层传入，保证树与历史来自同一次导出。</param>
         /// <returns>可持久化的快照实例。</returns>
@@ -2728,8 +2963,34 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 Usage = _history.Usage.Clone(),
             };
 
+            // 先一次性收集已折叠轮次号，避免在导出循环里逐条调用 O(n) 的 IsTurnFolded。
+            var foldedTurns = new HashSet<int>();
             foreach (var entry in _history.Entries)
+            {
+                if (entry == null || !entry.Replay || entry.TurnIndex <= 0) continue;
+                if (!string.IsNullOrEmpty(entry.Content)
+                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+                {
+                    foldedTurns.Add(entry.TurnIndex);
+                }
+            }
+
+            foreach (var entry in _history.Entries)
+            {
+                if (entry == null) continue;
+
+                // 折叠隐藏条目只在运行期内存保留用于对账匹配，不写入快照/主文件：
+                // 主文件不再携带被折叠的完整工具调用与思考内容，体积显著减小；
+                // 条件限定在「已折叠轮次」内，保留其它非折叠 Replay=false 脚手架条目的原有行为。
+                if (!entry.Replay
+                    && entry.TurnIndex > 0
+                    && foldedTurns.Contains(entry.TurnIndex))
+                {
+                    continue;
+                }
+
                 snapshot.Entries.Add(ContextEntryDto.FromEntry(entry));
+            }
 
             foreach (var summary in _history.CompressedSummaries)
                 snapshot.CompressedSummaries.Add(summary);

@@ -158,6 +158,31 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public static string SessionTitlePromptTemplate => L["session.generateTitlePrompt"];
 
+        /// <summary>
+        /// 本轮工具调用总结 — 提示词模板（{0}=本轮工具循环的文本化记录）。
+        /// 用于把一轮内的工具调用过程整理为面向后续对话的内部过程记录，跨轮时替代完整的工具调用记录。
+        /// </summary>
+        private const string TurnToolLoopSummaryPromptTemplate =
+            "下面是一轮对话中助手与工具交互的过程记录（不含最终答复）：\n\n{0}\n\n" +
+            "请把这轮工具调用过程整理成给后续对话参考的内部工作记录，不是给用户的答复。要求：\n" +
+            "1. 以「已执行操作」「获得的关键事实/结果」「遗留事项」三部分分条列出，没有内容的部分可省略；\n" +
+            "2. 侧重保留后续对话需要的事实性信息：文件路径、函数/符号名、ID、关键参数与改动结果；\n" +
+            "3. 最终答复会另行提供给后续对话，不要重复最终答复中的结论，不要写建议、评价或客套话；\n" +
+            "4. 使用简短陈述句，总长度控制在 200-400 字；\n" +
+            "5. 直接输出记录正文，不要附加解释。";
+
+        /// <summary>
+        /// 生成「本轮工具调用总结」提示词，用于把一轮内 assistant(tool_calls) + tool 结果链整理为
+        /// 面向后续对话的内部过程记录。
+        /// </summary>
+        /// <param name="transcript">本轮工具循环的文本化记录（assistant 声明、工具名与结果摘要、中间输出）。</param>
+        /// <returns>可直接发送给模型的 user 消息内容；transcript 为空或空白时返回空串以便调用方早退。</returns>
+        public static string BuildTurnToolLoopSummaryPrompt(string transcript)
+        {
+            if (string.IsNullOrWhiteSpace(transcript)) return string.Empty;
+            return string.Format(TurnToolLoopSummaryPromptTemplate, transcript.Trim());
+        }
+
         #endregion
 
         #region Plan Agent Prompts

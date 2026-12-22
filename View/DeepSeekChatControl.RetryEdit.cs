@@ -701,6 +701,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // RunAgentWorkflowAsync 有相同的调用，ExecuteAgentHandoffAsync 此前缺失。
                 await SyncAgentResponseToTreeAndContextAsync();
 
+                // ── 轮次结束：对本轮工具循环记录做一次 AI 总结，跨轮时折叠为「总结 + 最终输出」──
+                //    与 RunAgentWorkflowAsync 收尾点保持对称；失败/超时在内部静默降级为不折叠。
+                ScheduleTurnToolLoopFold(_activeAgent, _contextManager, _contextManager.CurrentTurnIndex);
+
                 // ── 一次 Handoff 执行结束后根据需要自动记录 memory（此前该路径缺失）──
                 if (!parallelMemoryExtractionStarted)
                     TryScheduleAutoMemoryRecord();

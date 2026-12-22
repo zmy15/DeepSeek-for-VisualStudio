@@ -766,6 +766,183 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 使用当前 Agent 的补全通道发起一次不带工具的 LLM 总结调用（结果不落库）。
+        /// </summary>
+        /// <param name="agent">提供 LLM 通道的 Agent 实例（调用其 CallAiWithMessagesAsync）。</param>
+        /// <param name="transcript">本轮工具循环的文本化记录。</param>
+        /// <param name="cancellationToken">超时用取消令牌（调用方配 15 秒）。</param>
+        /// <returns>总结文本；模型返回空或调用失败时返回 null。</returns>
+        private async Task<string?> CallTurnToolLoopSummaryAsync(
+            BaseAgent agent,
+            string transcript,
+            CancellationToken cancellationToken)
+        {
+            if (agent == null || string.IsNullOrWhiteSpace(transcript)) return null;
+
+            string prompt = AiPrompts.BuildTurnToolLoopSummaryPrompt(transcript);
+            if (string.IsNullOrWhiteSpace(prompt)) return null;
+
+            string model = GetEffectiveModel();
+            if (string.IsNullOrWhiteSpace(model)) return null;
+
+            var messages = new List<ChatApiMessage>
+            {
+                new ChatApiMessage { Role = "user", Content = prompt }
+            };
+
+            try
+            {
+                string reply = await agent.CallAiWithMessagesAsync(
+                    messages,
+                    cancellationToken,
+                    maxTokens: 512,
+                    temperature: 0.3,
+                    model: model,
+                    thinkingEnabled: false,
+                    includeTools: false);
+                return string.IsNullOrWhiteSpace(reply) ? null : reply.Trim();
+            }
+            catch (OperationCanceledException)
+            {
+                // 超时属预期降级路径：放弃折叠，保留完整工具记录
+                Logger.Warn("[TurnFold] 工具循环总结调用超时，放弃本次折叠");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[TurnFold] 工具循环总结调用失败（放弃本次折叠，保留完整工具记录）: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 在轮次收尾点判定并异步执行「工具循环总结 → 折叠」，失败时静默降级为不折叠。
+        /// </summary>
+        /// <param name="agent">当前轮次的 Agent 实例（提供 LLM 通道）。</param>
+        /// <param name="manager">该会话的上下文管理器；为 null 时直接返回。</param>
+        /// <param name="turnIndex">本轮轮次序号（1-based）。</param>
+        private void ScheduleTurnToolLoopFold(
+            BaseAgent? agent,
+            ConversationContextManager? manager,
+            int turnIndex)
+        {
+            try
+            {
+                if (agent == null || manager == null || turnIndex <= 0) return;
+                // 纯文本轮不触发总结调用；已折叠轮次（幂等）直接跳过
+                if (!manager.TurnHasToolLoop(turnIndex) || manager.IsTurnFolded(turnIndex)) return;
+
+                string transcript = BuildTurnToolLoopTranscript(manager, turnIndex);
+                if (string.IsNullOrWhiteSpace(transcript)) return;
+
+                // fire-and-forget：不阻塞轮次收尾，也不把总结提示词落库
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                        string? summary = await CallTurnToolLoopSummaryAsync(agent, transcript, cts.Token).ConfigureAwait(false);
+                        if (string.IsNullOrWhiteSpace(summary)) return; // 失败降级：不折叠
+
+                        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                        if (!manager.FoldTurnToolLoop(turnIndex, summary)) return;
+
+                        // 折叠后立即更新会话快照并后台落盘；仅当 manager 仍是当前会话的上下文管理器时保存
+                        if (ReferenceEquals(_contextManager, manager))
+                            SaveCurrentSession();
+                    }
+                    catch (Exception ex)
+                    {
+                        // 任何异常都只放弃折叠，保留完整工具记录（退化为改造前行为）
+                        Logger.Warn($"[TurnFold] 轮次工具循环折叠异常（保留完整工具记录）: {ex.Message}");
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[TurnFold] 调度轮次工具循环折叠失败: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 把本轮工具循环条目拼成供总结模型使用的纯文本记录。
+        /// </summary>
+        /// <param name="manager">上下文管理器。</param>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>文本记录；无工具循环条目时返回空串。</returns>
+        private static string BuildTurnToolLoopTranscript(ConversationContextManager manager, int turnIndex)
+        {
+            if (manager == null || turnIndex <= 0) return string.Empty;
+
+            const int MaxEntryChars = 500;
+            const int MaxArgsChars = 200;
+
+            var turnEntries = manager.ExportSnapshot().Entries
+                .Where(e => e != null && e.TurnIndex == turnIndex && e.Replay)
+                .ToList();
+            if (turnEntries.Count == 0) return string.Empty;
+
+            // 定位本轮最后一条 assistant（最终输出）：其正文不转录，避免总结重复最终答复
+            int lastAssistantPos = -1;
+            for (int i = turnEntries.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(turnEntries[i].Role, "assistant", StringComparison.Ordinal))
+                {
+                    lastAssistantPos = i;
+                    break;
+                }
+            }
+
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < turnEntries.Count; i++)
+            {
+                var entry = turnEntries[i];
+                if (string.Equals(entry.Role, "assistant", StringComparison.Ordinal))
+                {
+                    if (entry.ToolCalls is { Count: > 0 })
+                    {
+                        foreach (var call in entry.ToolCalls)
+                        {
+                            string toolName = call?.Function?.Name ?? string.Empty;
+                            string args = TruncateForTranscript(call?.Function?.Arguments, MaxArgsChars);
+                            sb.Append("- 调用工具 ").Append(toolName)
+                              .Append("；参数: ").Append(args).Append('\n');
+                        }
+                    }
+                    // 中间 assistant 输出才进入转录（最终 assistant 正文不外泄进总结）
+                    if (i != lastAssistantPos && !string.IsNullOrWhiteSpace(entry.Content))
+                    {
+                        sb.Append("- 助手输出: ")
+                          .Append(TruncateForTranscript(entry.Content, MaxEntryChars))
+                          .Append('\n');
+                    }
+                }
+                else if (string.Equals(entry.Role, "tool", StringComparison.Ordinal))
+                {
+                    string toolName = string.IsNullOrWhiteSpace(entry.Name) ? "tool" : entry.Name;
+                    sb.Append("- 工具结果(").Append(toolName).Append("): ")
+                      .Append(TruncateForTranscript(entry.Content, MaxEntryChars))
+                      .Append('\n');
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
+        /// <summary>
+        /// 截断转录文本片段，超出上限时追加省略号，防止总结 prompt 过大。
+        /// </summary>
+        /// <param name="text">原始文本。</param>
+        /// <param name="maxChars">允许的最大字符数。</param>
+        /// <returns>截断后的文本；null 或空白时返回空串。</returns>
+        private static string TruncateForTranscript(string? text, int maxChars)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            string trimmed = text.Trim();
+            return trimmed.Length <= maxChars ? trimmed : trimmed.Substring(0, maxChars) + "…";
+        }
+
+        /// <summary>
         /// 使用独立 AI 请求为自定义端点生成会话标题。
         /// 官方 DeepSeek 端点不使用此路径。
         /// </summary>

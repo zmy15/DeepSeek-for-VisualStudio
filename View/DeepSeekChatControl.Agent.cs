@@ -1502,6 +1502,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Logger.Error($"[AgentFlow] SyncAgentResponseToTreeAndContextAsync 失败: {ex.Message}", ex);
             }
 
+            // ── 轮次结束：对本轮工具循环记录做一次 AI 总结，跨轮时折叠为「总结 + 最终输出」──
+            //    历史已定稿（SyncAgentResponseToTreeAndContextAsync 已调用 AddAssistantMessage），
+            //    此处以 fire-and-forget 发起；失败/超时在内部静默降级为不折叠。
+            ScheduleTurnToolLoopFold(_activeAgent, _contextManager, _contextManager.CurrentTurnIndex);
+
             // ── 上下文已无可继续压缩的新内容：等本次完整对话结束后提示切换新对话。──
             if (_activeSession?.Id == workflowSessionId
                 && _contextManager.ConsumeConversationResetNotice())
