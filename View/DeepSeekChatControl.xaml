@@ -530,6 +530,13 @@
                          BorderThickness="0"
                          Style="{StaticResource HistoryListBoxStyle}"
                          SelectionChanged="HistoryListBox_SelectionChanged"
+                         AllowDrop="True"
+                         PreviewMouseLeftButtonDown="HistoryListBox_PreviewMouseLeftButtonDown"
+                         PreviewMouseMove="HistoryListBox_PreviewMouseMove"
+                         PreviewMouseLeftButtonUp="HistoryListBox_PreviewMouseLeftButtonUp"
+                         DragOver="HistoryListBox_DragOver"
+                         DragLeave="HistoryListBox_DragLeave"
+                         Drop="HistoryListBox_Drop"
                          VirtualizingPanel.ScrollUnit="Pixel">
                     <ListBox.ItemTemplate>
                         <DataTemplate>

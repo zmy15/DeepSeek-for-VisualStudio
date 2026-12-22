@@ -1834,6 +1834,28 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
         #endregion
 
+        #region 会话拖拽改分组（把会话行拖到分组标题行上）
+
+        /// <summary>
+        /// 拖拽会话行时写入 DataObject 的自定义格式名。
+        /// 用自定义格式避免与系统文件拖放等其它拖拽数据互相干扰。
+        /// </summary>
+        private const string HistorySessionDragFormat = "DeepSeekVS.ChatControl.HistorySessionDrag";
+
+        /// <summary>按下时命中的会话 Id（候选拖拽对象）；非空表示本次按下可能变成拖拽。</summary>
+        private string? _historyDragCandidateSessionId;
+
+        /// <summary>按下时的鼠标位置（相对 HistoryListBox），用于与系统拖动阈值比较。</summary>
+        private Point _historyDragStartPoint;
+
+        /// <summary>当前拖拽悬停命中的分组标题行背景元素；null 表示无高亮。</summary>
+        private Border? _historyDropHighlightBorder;
+
+        /// <summary>高亮前的原 Background 本地值，用于拖拽离开/投放后恢复。</summary>
+        private object? _historyDropHighlightOldBackground;
+
+        #endregion
+
         #region 会话重命名（issue #151：自定义对话名称）
 
         /// <summary>
@@ -2969,6 +2991,275 @@ namespace DeepSeek_v4_for_VisualStudio.View
             }
             // 未命中可切换会话（例如点在当前会话上）时同样要关闭浮层
             HistoryPopup.IsOpen = false;
+        }
+
+        /// <summary>
+        /// 历史浮层列表按下：记录候选拖拽会话，并暂缓「按下即选中」。
+        /// </summary>
+        /// <remarks>
+        /// ListBoxItem 在按下时就会选中 → SelectionChanged 会立即切换会话并关闭浮层，
+        /// 那样就来不及拖动了。因此先置 _suppressSessionSelection 暂缓，
+        /// 等抬起时再按「未拖动」的单击语义收尾（见 PreviewMouseLeftButtonUp）。
+        /// </remarks>
+        private void HistoryListBox_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            // 上一次按下若没有配对抬起（焦点被抢走等），这里复位标志，避免永久屏蔽选择。
+            _suppressSessionSelection = false;
+            _historyDragCandidateSessionId = null;
+
+            DependencyObject? source = e.OriginalSource as DependencyObject;
+            var vm = FindHistoryItemViewModelFromSource(source);
+            if (vm == null || vm.IsGroupHeader || string.IsNullOrEmpty(vm.Id)) return;
+
+            // 点在行内按钮或编辑框上时保持原有行为，不参与拖拽：
+            // 否则会抢掉按钮点击，或在编辑框里拖选文本时误起拖。
+            if (HasInteractiveHistoryChild(source)) return;
+
+            _historyDragCandidateSessionId = vm.Id;
+            _historyDragStartPoint = e.GetPosition(HistoryListBox);
+
+            // 暂缓选中处理：真正的切换/关闭留到抬起时判断（拖动则不算点击）。
+            _suppressSessionSelection = true;
+        }
+
+        /// <summary>
+        /// 历史浮层列表移动：按下后位移超过系统拖动阈值即开始会话拖拽。
+        /// </summary>
+        private void HistoryListBox_PreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_historyDragCandidateSessionId == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed) return;
+
+            Point current = e.GetPosition(HistoryListBox);
+            if (Math.Abs(current.X - _historyDragStartPoint.X) < SystemParameters.MinimumHorizontalDragDistance
+                && Math.Abs(current.Y - _historyDragStartPoint.Y) < SystemParameters.MinimumVerticalDragDistance)
+            {
+                return;
+            }
+
+            string sessionId = _historyDragCandidateSessionId;
+            _historyDragCandidateSessionId = null;
+
+            // HistoryPopup 是 StaysOpen=False 的 Popup，OLE 拖拽期间鼠标捕获转移会让它自行关闭；
+            // 拖拽期间临时保持打开，结束后恢复。
+            HistoryPopup.StaysOpen = true;
+            try
+            {
+                DragDrop.DoDragDrop(
+                    HistoryListBox,
+                    new DataObject(HistorySessionDragFormat, sessionId),
+                    DragDropEffects.Move);
+            }
+            finally
+            {
+                HistoryPopup.StaysOpen = false;
+                // 拖拽被取消（按 Esc）或投放到别处时不会再收到 DragLeave，这里兜底清掉高亮。
+                SetHistoryDropHighlight(null);
+                // 拖拽结束后清掉按下时被选中的项：拖动不是点击，不应留下选中高亮；
+                // 同时恢复被暂缓的选中处理。
+                _suppressSessionSelection = true;
+                try { HistoryListBox.SelectedItem = null; }
+                finally { _suppressSessionSelection = false; }
+            }
+        }
+
+        /// <summary>
+        /// 历史浮层列表抬起：若未进入拖拽，则按原单击语义收尾。
+        /// </summary>
+        private void HistoryListBox_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            // 拖拽路径在 PreviewMouseMove 的 finally 里已清掉候选并自行处理；
+            // 这里只处理「按下 → 抬起」的普通单击。
+            string? sessionId = _historyDragCandidateSessionId;
+            _historyDragCandidateSessionId = null;
+
+            if (sessionId == null) return;
+
+            _suppressSessionSelection = false;
+            CompleteHistoryRowClick(sessionId);
+        }
+
+        /// <summary>
+        /// 把历史浮层里的一次普通单击（未拖动）按既有语义收尾：
+        /// 点的是别的会话就切换过去并关闭浮层，否则也关闭浮层。
+        /// </summary>
+        /// <param name="sessionId">被点击的会话 Id。</param>
+        private void CompleteHistoryRowClick(string sessionId)
+        {
+            if (_sessionsContainer != null)
+            {
+                var target = _sessionsContainer.Sessions.FirstOrDefault(s => s.Id == sessionId);
+                if (target != null && target != _activeSession)
+                {
+                    // 先关浮层再切换：SwitchToSession 前半段是连续占用 UI 线程的同步代码。
+                    HistoryPopup.IsOpen = false;
+                    SwitchToSession(target);
+                    return;
+                }
+            }
+
+            // 未命中可切换会话（例如点在当前会话上）时同样要关闭浮层。
+            HistoryPopup.IsOpen = false;
+        }
+
+        /// <summary>
+        /// 从事件源沿可视树向上找所属的列表项视图模型（会话行或分组标题行）。
+        /// </summary>
+        /// <param name="source">事件原始源，可为 null。</param>
+        /// <returns>命中的视图模型；未命中返回 null。</returns>
+        private static HistoryItemViewModel? FindHistoryItemViewModelFromSource(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null)
+            {
+                if (current is FrameworkElement fe && fe.DataContext is HistoryItemViewModel vm)
+                    return vm;
+
+                current = GetSafeParent(current);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 判断事件源到列表项容器之间是否存在按钮或编辑框等交互子元素
+        /// （此时不应作为拖拽起点）。
+        /// </summary>
+        /// <param name="source">事件原始源。</param>
+        /// <returns>遇到交互子元素返回 true。</returns>
+        private static bool HasInteractiveHistoryChild(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is System.Windows.Controls.Primitives.ButtonBase || current is TextBox)
+                    return true;
+
+                current = GetSafeParent(current);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 安全地取父元素：Visual 走可视树，非 Visual（如 Run）走逻辑树，
+        /// 避免对内容元素调用 VisualTreeHelper.GetParent 时抛异常。
+        /// </summary>
+        /// <param name="child">子元素。</param>
+        /// <returns>父元素；无父元素时返回 null。</returns>
+        private static DependencyObject? GetSafeParent(DependencyObject child)
+        {
+            return child is System.Windows.Media.Visual
+                ? System.Windows.Media.VisualTreeHelper.GetParent(child)
+                : LogicalTreeHelper.GetParent(child);
+        }
+
+        /// <summary>
+        /// 拖拽经过历史浮层列表：仅分组标题行（含「未分组」）是合法落点。
+        /// </summary>
+        private void HistoryListBox_DragOver(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+
+            // 只接收本列表发出的会话拖拽，其它外部拖拽（如文件）一律不接受。
+            if (e.Data == null || !e.Data.GetDataPresent(HistorySessionDragFormat))
+            {
+                SetHistoryDropHighlight(null);
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            var headerBorder = FindHistoryGroupHeaderBorder(e.OriginalSource as DependencyObject);
+            SetHistoryDropHighlight(headerBorder);
+            e.Effects = headerBorder != null ? DragDropEffects.Move : DragDropEffects.None;
+        }
+
+        /// <summary>拖拽离开历史浮层列表：清掉悬停高亮。</summary>
+        private void HistoryListBox_DragLeave(object sender, DragEventArgs e)
+        {
+            SetHistoryDropHighlight(null);
+        }
+
+        /// <summary>
+        /// 在历史浮层列表上放下拖拽的会话行：把该会话改到目标分组。
+        /// </summary>
+        private void HistoryListBox_Drop(object sender, DragEventArgs e)
+        {
+            e.Handled = true;
+
+            var headerBorder = FindHistoryGroupHeaderBorder(e.OriginalSource as DependencyObject);
+            SetHistoryDropHighlight(null);
+
+            if (e.Data == null
+                || e.Data.GetData(HistorySessionDragFormat) is not string sessionId
+                || string.IsNullOrEmpty(sessionId)
+                || headerBorder == null)
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            var header = headerBorder.DataContext as HistoryItemViewModel;
+            if (header == null || !header.IsGroupHeader)
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            // GroupName 为 null 表示「未分组」；规范化、写盘与列表刷新都交给现有的 SelectSessionGroup。
+            SelectSessionGroup(sessionId, header.GroupName);
+            e.Effects = DragDropEffects.Move;
+        }
+
+        /// <summary>
+        /// 从事件源向上找到命中行的分组标题行背景 Border；非分组标题行返回 null。
+        /// </summary>
+        /// <param name="source">拖拽事件的原始源。</param>
+        /// <returns>分组标题行的 Border；未命中返回 null。</returns>
+        private static Border? FindHistoryGroupHeaderBorder(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is Border border
+                    && border.DataContext is HistoryItemViewModel { IsGroupHeader: true })
+                {
+                    return border;
+                }
+
+                current = GetSafeParent(current);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 高亮当前拖拽悬停的目标分组标题行；传 null 表示清除高亮并恢复原背景。
+        /// </summary>
+        /// <param name="headerBorder">目标标题行 Border；null 表示清除。</param>
+        private void SetHistoryDropHighlight(Border? headerBorder)
+        {
+            if (ReferenceEquals(headerBorder, _historyDropHighlightBorder)) return;
+
+            // 先恢复上一个高亮目标的原背景：旧值可能是 XAML 里的本地值（Transparent），
+            // 也可能本来就没有本地值（null 时用 ClearValue 回到未设置）。
+            if (_historyDropHighlightBorder != null)
+            {
+                if (_historyDropHighlightOldBackground != null)
+                    _historyDropHighlightBorder.SetValue(Border.BackgroundProperty, _historyDropHighlightOldBackground);
+                else
+                    _historyDropHighlightBorder.ClearValue(Border.BackgroundProperty);
+            }
+
+            _historyDropHighlightBorder = headerBorder;
+            _historyDropHighlightOldBackground = null;
+
+            if (headerBorder == null) return;
+
+            object oldValue = headerBorder.ReadLocalValue(Border.BackgroundProperty);
+            if (!ReferenceEquals(oldValue, DependencyProperty.UnsetValue))
+                _historyDropHighlightOldBackground = oldValue;
+
+            // 用主题资源刷（Theme.cs 里动态注册），不写死颜色，深浅主题都能适配。
+            if (headerBorder.TryFindResource("HistoryItemSelectedBrush") is System.Windows.Media.Brush highlight)
+                headerBorder.SetValue(Border.BackgroundProperty, highlight);
         }
 
         private void DeleteHistoryItem_Click(object sender, RoutedEventArgs e)
