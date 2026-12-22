@@ -895,6 +895,24 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public bool IsUserRenamed { get; set; }
 
         /// <summary>
+        /// 会话所属分组（单选）。null 或空串表示「未分组」。
+        /// <para>
+        /// 刻意不设初始值：旧版 sessions.json 缺少本字段时反序列化为 null，自然落入「未分组」，
+        /// 因此不需要迁移脚本或版本号升级；写入前统一经
+        /// <see cref="SessionLabelRules.NormalizeGroup"/> 规范化。
+        /// </para>
+        /// </summary>
+        [DataMember]
+        public string? Group { get; set; }
+
+        /// <summary>
+        /// 会话标签（多选）。元素应已按 <see cref="SessionLabelRules.NormalizeTags"/> 规范化并去重；
+        /// null 表示没有标签（旧数据兼容），读取处统一走 <see cref="SessionLabelRules.TagsOf"/> 兜底。
+        /// </summary>
+        [DataMember]
+        public List<string>? Tags { get; set; }
+
+        /// <summary>
         /// 会话历史的唯一持久化载体：条目、压缩摘要、游标、会话级上下文配置、树与用量汇总于一处。
         /// 保存与恢复都只经由这一个字段完成，不再需要在多个字段之间保持一致。
         /// </summary>
@@ -1169,6 +1187,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
 
         [DataMember]
         public string? ActiveSessionId { get; set; }
+
+        /// <summary>
+        /// 已被显式创建过的分组名集合（包含当前没有会话的空分组）。
+        /// 供分组菜单展示与新建去重使用；旧文件缺失时为 null，读取方需自行兜底。
+        /// </summary>
+        [DataMember]
+        public List<string>? KnownGroups { get; set; }
     }
 
     // ======== 文件上传模型 ========
@@ -1426,4 +1451,224 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         [JsonPropertyName("granted_balance")]
         public string GrantedBalance { get; set; } = string.Empty;
     }
+
+    // ======== 会话标签与分组规则（纯函数，便于单测与 UI 复用） ========
+
+    /// <summary>
+    /// 会话标签与分组的规范化、匹配与分组投影规则。
+    /// <para>
+    /// 全部为无副作用的纯函数：不读写持久化、不触碰 WPF 控件，
+    /// 因此可以同时被 View 层与单元测试复用。
+    /// </para>
+    /// </summary>
+    internal static class SessionLabelRules
+    {
+        /// <summary>单个标签/分组名的最大长度，超长截断。</summary>
+        internal const int MaxLabelLength = 20;
+
+        /// <summary>单个会话最多的标签数量，超出的标签丢弃。</summary>
+        internal const int MaxTagCount = 8;
+
+        /// <summary>
+        /// 「未分组」虚拟分组在折叠状态集合里的占位键。
+        /// 真实分组名经 <see cref="NormalizeLabel"/> 规范化后不会等于该键，因而不会互相干扰。
+        /// </summary>
+        internal const string UngroupedKey = "__ungrouped__";
+
+        /// <summary>
+        /// 规范化单个标签或分组名。
+        /// </summary>
+        /// <param name="raw">用户输入或历史数据中的原始文本，可为 null。</param>
+        /// <returns>
+        /// 规范化后的文本：去除首尾空白、控制字符转空格并折叠连续空白、截断到 <see cref="MaxLabelLength"/>；
+        /// 输入为空或仅空白时返回 null（分组 null 表示未分组，标签 null 表示丢弃）。
+        /// </returns>
+        public static string? NormalizeLabel(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+
+            // 换行/制表等控制字符在单行标签里没有意义，先统一换成空格：
+            // 否则 "a\nb" 会变成一个含换行的标签，绘制到单行列表项时显示异常。
+            string cleaned = new string(raw.Select(ch => char.IsControl(ch) ? ' ' : ch).ToArray());
+
+            // 按所有空白分词后再用单空格拼接：一步完成去首尾空白与折叠内部连续空白。
+            string[] parts = cleaned.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            string label = string.Join(" ", parts);
+            if (label.Length == 0) return null;
+
+            // 截断后再 TrimEnd，避免截断点正好落在空白上留下尾随空格。
+            if (label.Length > MaxLabelLength)
+                label = label.Substring(0, MaxLabelLength).TrimEnd();
+
+            return label.Length == 0 ? null : label;
+        }
+
+        /// <summary>
+        /// 规范化分组名。与标签共用同一规则，语义差异仅由调用方区分。
+        /// </summary>
+        /// <param name="raw">原始分组名。</param>
+        /// <returns>规范化后的分组名；null 表示未分组。</returns>
+        public static string? NormalizeGroup(string? raw) => NormalizeLabel(raw);
+
+        /// <summary>
+        /// 规范化标签集合：逐项规范化、丢弃空值、忽略大小写去重并限制数量。
+        /// </summary>
+        /// <param name="raw">原始标签序列，可为 null。</param>
+        /// <returns>规范化后的新列表（永不为 null），保留首次出现的写法与顺序。</returns>
+        public static List<string> NormalizeTags(IEnumerable<string>? raw)
+        {
+            var result = new List<string>();
+            if (raw == null) return result;
+
+            foreach (string item in raw)
+            {
+                string? label = NormalizeLabel(item);
+                if (label == null) continue;
+
+                // 忽略大小写去重，保留用户第一次输入的写法，避免同一标签出现大小写变体。
+                if (result.Any(existing => string.Equals(existing, label, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                result.Add(label);
+                if (result.Count >= MaxTagCount) break;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 读取会话的标签列表，统一兜底 null（旧数据没有 Tags 字段）。
+        /// </summary>
+        /// <param name="session">目标会话，可为 null。</param>
+        /// <returns>标签只读视图；无标签时返回空数组而不是 null。</returns>
+        public static IReadOnlyList<string> TagsOf(ChatSession? session)
+        {
+            if (session?.Tags == null || session.Tags.Count == 0)
+                return Array.Empty<string>();
+            return session.Tags;
+        }
+
+        /// <summary>
+        /// 规范化筛选标签：空白输入视为「不筛选」。
+        /// </summary>
+        /// <param name="tag">界面标签 chips 传入的文本。</param>
+        /// <returns>规范化后的标签；null 表示「全部」。</returns>
+        public static string? NormalizeFilterTag(string? tag) => NormalizeLabel(tag);
+
+        /// <summary>
+        /// 判断会话是否命中给定标签筛选。
+        /// </summary>
+        /// <param name="session">待判断的会话，可为 null。</param>
+        /// <param name="tag">筛选标签；空白表示「全部标签」，任何会话都命中。</param>
+        /// <returns>命中返回 true。</returns>
+        public static bool ContainsTag(ChatSession? session, string? tag)
+        {
+            string? filter = NormalizeFilterTag(tag);
+            if (filter == null) return true;
+
+            if (session?.Tags == null) return false;
+            foreach (string existing in session.Tags)
+            {
+                if (string.Equals(existing, filter, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 把会话集合投影为历史浮层使用的扁平行列表（分组标题行 + 组内会话行）。
+        /// </summary>
+        /// <param name="sessions">全部会话；为 null 时返回空列表。</param>
+        /// <param name="currentSessionId">当前会话 Id，用于把当前会话排在所在组首位。</param>
+        /// <param name="filterTag">标签筛选；空白表示不过滤。</param>
+        /// <param name="collapsedGroups">已折叠分组的键集合（未分组用 <see cref="UngroupedKey"/>）。</param>
+        /// <returns>按展示顺序排列的扁平行列表；筛选后没有成员的组不会产出任何行。</returns>
+        public static List<SessionLabelRow> BuildRows(
+            IEnumerable<ChatSession>? sessions,
+            string? currentSessionId,
+            string? filterTag,
+            IReadOnlyCollection<string>? collapsedGroups)
+        {
+            var rows = new List<SessionLabelRow>();
+            if (sessions == null) return rows;
+
+            string? filter = NormalizeFilterTag(filterTag);
+
+            // 先过滤再分组：被筛掉的会话所在的空分组不应留下孤零零的标题行。
+            var namedGroups = new Dictionary<string, List<ChatSession>>(StringComparer.OrdinalIgnoreCase);
+            var ungrouped = new List<ChatSession>();
+
+            foreach (var session in sessions)
+            {
+                if (session == null) continue;
+                if (!ContainsTag(session, filter)) continue;
+
+                string? group = NormalizeGroup(session.Group);
+                if (group == null)
+                {
+                    ungrouped.Add(session);
+                    continue;
+                }
+
+                if (!namedGroups.TryGetValue(group, out var members))
+                {
+                    members = new List<ChatSession>();
+                    namedGroups[group] = members;
+                }
+                members.Add(session);
+            }
+
+            // 具名分组按名称升序；「未分组」固定排最后，避免用户在最上方找不到它。
+            foreach (string name in namedGroups.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+                AppendGroupRows(rows, name, namedGroups[name], currentSessionId, collapsedGroups);
+
+            if (ungrouped.Count > 0)
+                AppendGroupRows(rows, null, ungrouped, currentSessionId, collapsedGroups);
+
+            return rows;
+        }
+
+        /// <summary>
+        /// 把单个分组投影为「标题行 + （未折叠时）成员行」。
+        /// </summary>
+        /// <param name="rows">目标行列表。</param>
+        /// <param name="groupName">分组名；null 表示「未分组」虚拟分组。</param>
+        /// <param name="members">该分组内的会话，至少 1 个。</param>
+        /// <param name="currentSessionId">当前会话 Id，用于组内置顶。</param>
+        /// <param name="collapsedGroups">已折叠分组的键集合。</param>
+        private static void AppendGroupRows(
+            List<SessionLabelRow> rows,
+            string? groupName,
+            List<ChatSession> members,
+            string? currentSessionId,
+            IReadOnlyCollection<string>? collapsedGroups)
+        {
+            rows.Add(new SessionLabelRow(true, groupName, null, members.Count));
+
+            // 折叠时只留标题行。未分组用占位键记录，避免与真实分组名互相干扰。
+            string collapseKey = groupName ?? UngroupedKey;
+            if (collapsedGroups != null
+                && collapsedGroups.Any(key => string.Equals(key, collapseKey, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            // 组内：当前会话置顶，其余按最后活跃时间倒序；再以 Id 兜底，避免同一时间戳下排序抖动。
+            foreach (var session in members
+                .OrderByDescending(s => currentSessionId != null && string.Equals(s.Id, currentSessionId, StringComparison.Ordinal))
+                .ThenByDescending(s => s.LastActiveAt)
+                .ThenBy(s => s.Id, StringComparer.Ordinal))
+            {
+                rows.Add(new SessionLabelRow(false, groupName, session, 1));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 历史浮层列表的一行：分组标题行或组内会话行。
+    /// <para>
+    /// IsGroupHeader 为 true 时 Session 为 null，且 GroupName 为 null 表示「未分组」虚拟分组。
+    /// </para>
+    /// </summary>
+    internal readonly record struct SessionLabelRow(bool IsGroupHeader, string? GroupName, ChatSession? Session, int SessionCount);
 }

@@ -462,7 +462,52 @@
                     Padding="4"
                     MinWidth="300"
                     MaxHeight="380">
-                <ListBox x:Name="HistoryListBox"
+                <!-- 顶部 chips 用 Auto、列表用 * ：新增 chips 行后列表自动收缩，不会溢出浮层 -->
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- 标签筛选 chips：「全部」+ 所有现存标签。左键筛选，右键删除标签（见 TagFilterChip_*） -->
+                    <Border Grid.Row="0"
+                            BorderBrush="#3F3F3F"
+                            BorderThickness="0,0,0,1"
+                            Margin="0,0,0,4"
+                            Padding="2,0,2,4">
+                        <ItemsControl x:Name="TagFilterItemsControl">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <!-- Background=Transparent 是必需的：Grid 无填充时空白处收不到鼠标事件 -->
+                                    <Grid Background="Transparent"
+                                          Cursor="Hand"
+                                          Margin="0,0,4,4"
+                                          Tag="{Binding}"
+                                          ToolTip="{utils:I18n input.filterByTagTip}"
+                                          MouseLeftButtonDown="TagFilterChip_Click"
+                                          MouseRightButtonUp="TagFilterChip_MouseRightButtonUp">
+                                        <!-- 选中/未选中两层叠放，用显隐字符串切换，不引入值转换器 -->
+                                        <Border Background="#094771" CornerRadius="9" Padding="8,2"
+                                                Visibility="{Binding SelectedVisibility}">
+                                            <TextBlock Text="{Binding Name}" FontSize="11" Foreground="#FFFFFF" />
+                                        </Border>
+                                        <Border Background="#3C3C3C" CornerRadius="9" Padding="8,2"
+                                                Visibility="{Binding UnselectedVisibility}">
+                                            <TextBlock Text="{Binding Name}" FontSize="11" Foreground="#B0B0B0" />
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Border>
+
+                <ListBox Grid.Row="1"
+                         x:Name="HistoryListBox"
                          Background="Transparent"
                          BorderThickness="0"
                          Style="{StaticResource HistoryListBoxStyle}"
@@ -470,7 +515,61 @@
                          VirtualizingPanel.ScrollUnit="Pixel">
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid Margin="4,3">
+                            <!-- 一个模板承载两种行：分组标题行（GroupHeaderVisibility）与会话行（SessionRowVisibility），
+                                 两者互斥显隐；Background=Transparent 保证整行可命中。 -->
+                            <Grid Background="Transparent" Margin="4,3">
+                                <!-- ── 分组标题行：点击折叠/展开，右键重命名或删除分组 ── -->
+                                <Border Background="Transparent"
+                                        Cursor="Hand"
+                                        Visibility="{Binding GroupHeaderVisibility}"
+                                        MouseLeftButtonDown="HistoryGroupHeader_MouseLeftButtonDown"
+                                        MouseRightButtonUp="HistoryGroupHeader_MouseRightButtonUp">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding GroupToggleGlyphText}"
+                                                   FontSize="10"
+                                                   Foreground="#888888"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,4,0" />
+                                        <TextBlock Grid.Column="1"
+                                                   Text="{Binding GroupHeaderText}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#CCCCCC"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding SessionCountText}"
+                                                   FontSize="10"
+                                                   Foreground="#888888"
+                                                   VerticalAlignment="Center"
+                                                   Margin="6,0,0,0" />
+                                        <!-- 标题行就地重命名：右键菜单触发，Enter 提交、Esc 取消 -->
+                                        <TextBox x:Name="HistoryHeaderGroupEditor"
+                                                 Grid.Column="3"
+                                                 Text="{Binding EditingGroupText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding GroupEditorVisibility}"
+                                                 FontSize="12"
+                                                 MinWidth="100"
+                                                 MaxWidth="160"
+                                                 MaxLength="20"
+                                                 Padding="2,0"
+                                                 Margin="6,0,0,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.groupEditorPlaceholder}"
+                                                 KeyDown="HistoryHeaderGroupEditor_KeyDown"
+                                                 LostFocus="HistoryHeaderGroupEditor_LostFocus" />
+                                    </Grid>
+                                </Border>
+
+                                <!-- ── 会话行：原有两列布局原样保留，仅外层多了显隐绑定 ── -->
+                                <Grid Visibility="{Binding SessionRowVisibility}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -503,7 +602,43 @@
                                                  VerticalAlignment="Center"
                                                  KeyDown="HistoryRenameEditor_KeyDown"
                                                  LostFocus="HistoryRenameEditor_LostFocus" />
+                                        <!-- 分组就地编辑框：与标题编辑框互斥显隐 -->
+                                        <TextBox x:Name="HistoryGroupEditor"
+                                                 Text="{Binding EditingGroupText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding GroupEditorVisibility}"
+                                                 FontSize="12"
+                                                 MinWidth="100"
+                                                 MaxWidth="160"
+                                                 MaxLength="20"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.groupEditorPlaceholder}"
+                                                 KeyDown="HistoryGroupEditor_KeyDown"
+                                                 LostFocus="HistoryGroupEditor_LostFocus" />
+                                        <!-- 标签就地编辑框：逗号分隔多个标签 -->
+                                        <TextBox x:Name="HistoryTagEditor"
+                                                 Text="{Binding EditingTagsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 Visibility="{Binding TagEditorVisibility}"
+                                                 FontSize="12"
+                                                 MinWidth="140"
+                                                 MaxWidth="220"
+                                                 MaxLength="120"
+                                                 Padding="2,0"
+                                                 VerticalAlignment="Center"
+                                                 ToolTip="{utils:I18n input.tagEditorPlaceholder}"
+                                                 KeyDown="HistoryTagEditor_KeyDown"
+                                                 LostFocus="HistoryTagEditor_LostFocus" />
                                     </StackPanel>
+                                    <TextBlock Text="{Binding GroupLabelText}"
+                                               Visibility="{Binding GroupLabelVisibility}"
+                                               Foreground="#888888"
+                                               FontSize="10"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Text="{Binding TagsText}"
+                                               Visibility="{Binding TagsVisibility}"
+                                               Foreground="#4EC9B0"
+                                               FontSize="10"
+                                               TextTrimming="CharacterEllipsis" />
                                     <TextBlock Text="{Binding LastActiveText}"
                                                Foreground="#888888"
                                                FontSize="10" />
@@ -511,6 +646,29 @@
                                 <StackPanel Grid.Column="1"
                                             Orientation="Horizontal"
                                             VerticalAlignment="Center">
+                                    <!-- 编辑标签、编辑分组：与右侧既有操作按钮同一行 -->
+                                    <Button Content="&#xE8EC;"
+                                            FontFamily="{StaticResource IconFontFamily}"
+                                            FontSize="11"
+                                            Foreground="#888888"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Cursor="Hand"
+                                            Padding="4,2"
+                                            ToolTip="{utils:I18n input.editTagsTip}"
+                                            Tag="{Binding Id}"
+                                            Click="EditSessionTags_Click" />
+                                    <Button Content="&#xE8B7;"
+                                            FontFamily="{StaticResource IconFontFamily}"
+                                            FontSize="11"
+                                            Foreground="#888888"
+                                            Background="Transparent"
+                                            BorderThickness="0"
+                                            Cursor="Hand"
+                                            Padding="4,2"
+                                            ToolTip="{utils:I18n input.editGroupTip}"
+                                            Tag="{Binding Id}"
+                                            Click="EditSessionGroup_Click" />
                                     <Button Content="&#xE70F;"
                                             FontFamily="{StaticResource IconFontFamily}"
                                             FontSize="11"
@@ -550,6 +708,7 @@
                                             Tag="{Binding Id}"
                                             Click="DeleteHistoryItem_Click" />
                                 </StackPanel>
+                                </Grid>
                             </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -577,6 +736,13 @@
                                                         Property="Background"
                                                         Value="{DynamicResource HistoryItemSelectedBrush}" />
                                             </Trigger>
+                                            <!-- 分组标题行的点击只表示折叠/展开，不代表切换会话，
+                                                 因此覆盖掉选中高亮（放在最后，优先级高于 IsSelected）。 -->
+                                            <DataTrigger Binding="{Binding IsGroupHeader}" Value="True">
+                                                <Setter TargetName="HB"
+                                                        Property="Background"
+                                                        Value="Transparent" />
+                                            </DataTrigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
@@ -584,6 +750,7 @@
                         </Style>
                     </ListBox.ItemContainerStyle>
                 </ListBox>
+                </Grid>
             </Border>
         </Popup>
 
