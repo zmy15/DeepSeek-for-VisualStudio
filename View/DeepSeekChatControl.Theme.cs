@@ -558,6 +558,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
             SetResourceBrush("HistoryEditorBorderBrush",
                 isLight ? Color.FromRgb(0xD0, 0xD0, 0xD0) : Color.FromRgb(0x3F, 0x3F, 0x46));
+            // 历史浮层右键菜单（ContextMenu / MenuItem / Separator）主题画刷：
+            // 打开前由 ApplyHistoryMenuTheme 复制进 menu.Resources，确保跨 Popup 根也能解析。
+            SetResourceBrush("HistoryMenuBackgroundBrush",
+                isLight ? Color.FromRgb(0xF5, 0xF5, 0xF5) : Color.FromRgb(0x2D, 0x2D, 0x2D));
+            SetResourceBrush("HistoryMenuForegroundBrush",
+                isLight ? Color.FromRgb(0x33, 0x33, 0x33) : Color.FromRgb(0xD4, 0xD4, 0xD4));
+            SetResourceBrush("HistoryMenuBorderBrush",
+                isLight ? Color.FromRgb(0xCC, 0xCC, 0xCC) : Color.FromRgb(0x3F, 0x3F, 0x46));
+            SetResourceBrush("HistoryMenuItemHoverBrush",
+                isLight ? Color.FromRgb(0xE5, 0xF1, 0xFB) : Color.FromRgb(0x3C, 0x3C, 0x3C));
+            SetResourceBrush("HistoryMenuSeparatorBrush",
+                isLight ? Color.FromRgb(0xD0, 0xD0, 0xD0) : Color.FromRgb(0x45, 0x45, 0x45));
+            SetResourceBrush("HistoryMenuDisabledForegroundBrush",
+                isLight ? Color.FromRgb(0xA0, 0xA0, 0xA0) : Color.FromRgb(0x6D, 0x6D, 0x6D));
         }
 
         /// <summary>用新画刷替换动态资源，确保已展开的弹出层立即刷新。</summary>

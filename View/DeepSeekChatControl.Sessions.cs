@@ -2248,6 +2248,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             };
             deleteItem.Click += (_, _) => DeleteTag(tag);
             menu.Items.Add(deleteItem);
+            ApplyHistoryMenuTheme(menu);
             menu.PlacementTarget = fe;
             menu.IsOpen = true;
         }
@@ -2330,6 +2331,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             menu.Items.Add(renameItem);
             menu.Items.Add(deleteItem);
+            ApplyHistoryMenuTheme(menu);
             menu.PlacementTarget = fe;
             menu.IsOpen = true;
         }
@@ -2695,6 +2697,58 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
+        /// 给历史浮层的右键菜单套用主题样式：递归套用 <c>HistoryMenuItemStyle</c> /
+        /// <c>HistoryMenuSeparatorStyle</c>，并把主题画刷键复制进菜单自己的 Resources。
+        /// </summary>
+        /// <remarks>
+        /// ContextMenu 挂在独立 Popup 根上，样式里的 DynamicResource 走不到 UserControl.Resources，
+        /// 因此先把画刷复制到 <see cref="ContextMenu.Resources"/>，主菜单与子菜单才能命中当前主题色。
+        /// </remarks>
+        /// <param name="menu">刚创建、已加入全部菜单项的右键菜单。</param>
+        private void ApplyHistoryMenuTheme(ContextMenu menu)
+        {
+            if (menu == null) return;
+
+            string[] brushKeys =
+            {
+                "HistoryMenuBackgroundBrush",
+                "HistoryMenuForegroundBrush",
+                "HistoryMenuBorderBrush",
+                "HistoryMenuItemHoverBrush",
+                "HistoryMenuSeparatorBrush",
+                "HistoryMenuDisabledForegroundBrush",
+            };
+            foreach (string key in brushKeys)
+            {
+                if (TryFindResource(key) is System.Windows.Media.Brush brush) menu.Resources[key] = brush;
+            }
+
+            if (TryFindResource("HistoryContextMenuStyle") is Style menuStyle) menu.Style = menuStyle;
+
+            var itemStyle = TryFindResource("HistoryMenuItemStyle") as Style;
+            var separatorStyle = TryFindResource("HistoryMenuSeparatorStyle") as Style;
+
+            ApplyToItems(menu.Items);
+
+            void ApplyToItems(ItemCollection items)
+            {
+                foreach (object item in items)
+                {
+                    if (item is MenuItem menuItem)
+                    {
+                        if (itemStyle != null) menuItem.Style = itemStyle;
+                        // 子菜单（编辑标签 / 编辑分组）内部项同样处理，勾选与悬停色才能对上。
+                        if (menuItem.Items.Count > 0) ApplyToItems(menuItem.Items);
+                    }
+                    else if (item is Separator separator && separatorStyle != null)
+                    {
+                        separator.Style = separatorStyle;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// 会话行「⋯」更多操作按钮 → 弹出溢出菜单：编辑标签、编辑分组，
         /// 以及仅在开发者设置开启时才出现的「导出会话评测」。
         /// </summary>
@@ -2812,6 +2866,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 menu.Items.Add(exportItem);
             }
 
+            ApplyHistoryMenuTheme(menu);
             menu.PlacementTarget = fe;
             menu.IsOpen = true;
         }
@@ -2979,6 +3034,83 @@ namespace DeepSeek_v4_for_VisualStudio.View
             item.IsEditing = false;
             item.IsGroupEditing = false;
             item.IsTagEditing = false;
+        }
+
+        /// <summary>
+        /// 浮层内任意按下：若点不在当前就地编辑框里，则先提交编辑再让本次点击继续。
+        /// </summary>
+        /// <remarks>
+        /// 就地编辑框只挂了 LostFocus 提交，但 WPF 里点 Border / TextBlock / 透明 Grid 这类
+        /// 不可聚焦元素不会移走键盘焦点，LostFocus 根本不触发——之前只有 Enter 才能确认。
+        /// </remarks>
+        /// <param name="sender">浮层根边框。</param>
+        /// <param name="e">鼠标事件参数。</param>
+        private void HistoryPopupBorder_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            CommitActiveHistoryEdit(e.OriginalSource as DependencyObject);
+        }
+
+        /// <summary>
+        /// 浮层关闭（例如点击浮层外部）：兜底提交仍处于编辑态的就地编辑，避免丢失输入。
+        /// </summary>
+        /// <param name="sender">历史浮层。</param>
+        /// <param name="e">事件参数。</param>
+        private void HistoryPopup_Closed(object sender, EventArgs e)
+        {
+            CommitActiveHistoryEdit(null);
+        }
+
+        /// <summary>
+        /// 提交当前处于就地编辑态的历史列表项（同一时刻至多只有一个编辑态）。
+        /// </summary>
+        /// <param name="source">本次点击的原始事件源；为 null 表示浮层已关闭（无需排除任何区域）。</param>
+        private void CommitActiveHistoryEdit(DependencyObject? source)
+        {
+            // 点在编辑框自身内部（移动光标、拖选文字）时不提交。
+            if (source != null && IsInsideTextBox(source)) return;
+
+            if (HistoryListBox?.ItemsSource is not IEnumerable<HistoryItemViewModel> items) return;
+
+            foreach (var item in items)
+            {
+                if (item.IsGroupEditing)
+                {
+                    // 分组标题行的编辑框提交到分组重命名，会话行提交到会话分组编辑。
+                    if (item.IsGroupHeader)
+                        CommitGroupRename(item.GroupName ?? string.Empty, item.EditingGroupText);
+                    else
+                        CommitHistoryGroupEdit(item);
+                    return;
+                }
+
+                if (item.IsTagEditing)
+                {
+                    CommitHistoryTagsEdit(item);
+                    return;
+                }
+
+                if (item.IsEditing)
+                {
+                    CommitHistoryRename(item, item.EditingTitle);
+                    return;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 判断事件源是否落在某个 <see cref="TextBox"/> 内部（即编辑框自身区域）。
+        /// </summary>
+        /// <param name="source">事件原始源。</param>
+        /// <returns>位于 TextBox 内部返回 true。</returns>
+        private static bool IsInsideTextBox(DependencyObject? source)
+        {
+            var current = source;
+            while (current != null && current is not ListBoxItem)
+            {
+                if (current is TextBox) return true;
+                current = GetSafeParent(current);
+            }
+            return false;
         }
 
         /// <summary>按会话 Id 从当前历史浮层列表项中查找视图模型。</summary>
