@@ -1180,6 +1180,44 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 构建子任务共享前缀：完整 API 历史，但不含任何子任务尾部提示。
+        /// <para>
+        /// 供多个并发子任务复用同一份上下文（只构建一次），各自再追加不同的尾部提示，
+        /// 从而命中同一 Prefix Cache 并避免重复构建长历史。
+        /// </para>
+        /// <para>与 <see cref="BuildApiMessages"/> 等价，同样不写历史、不落库。</para>
+        /// </summary>
+        /// <returns>新的消息列表（[稳定 system][动态块][完整历史]）；不修改内部历史条目。</returns>
+        public List<ChatApiMessage> BuildSubTaskSharedPrefix()
+        {
+            return BuildApiMessages();
+        }
+
+        /// <summary>
+        /// 基于共享前缀深拷贝后追加子任务尾部 [user][system]，语义与
+        /// <see cref="BuildApiMessagesWithSubTaskPrompt"/> 的尾部签名保持一致。
+        /// <para>
+        /// 深拷贝保证并发子任务之间互不干扰：各自持有独立的消息对象，
+        /// 修改一方的尾部不会影响另一方或原始前缀。
+        /// </para>
+        /// </summary>
+        /// <param name="prefix">共享前缀消息（由 <see cref="BuildSubTaskSharedPrefix"/> 构建）。</param>
+        /// <param name="userPrompt">追加到尾部的 user 提示。</param>
+        /// <param name="systemPrompt">放到最末的 system 指令。</param>
+        /// <returns>新的消息列表；不修改 <paramref name="prefix"/> 中的任何对象。</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="prefix"/> 为 null。</exception>
+        public List<ChatApiMessage> BuildSubTaskMessagesFromPrefix(
+            List<ChatApiMessage> prefix, string userPrompt, string systemPrompt)
+        {
+            if (prefix == null)
+                throw new ArgumentNullException(nameof(prefix));
+
+            var messages = ChatMessageCloner.CloneAll(prefix);
+            AppendSubTaskTail(messages, userPrompt ?? string.Empty, systemPrompt ?? string.Empty);
+            return messages;
+        }
+
+        /// <summary>
         /// 将「本次实际发出的消息列表」与内部历史对账，把**主流程**脱节消息补写进 <c>_entries</c>。
         ///
         /// ── 不变量 ──
