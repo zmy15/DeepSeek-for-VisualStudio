@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using System.Threading.Tasks;
 
@@ -471,7 +472,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             var index = new SessionIndex
             {
                 SolutionPath = container.SolutionPath ?? "(unsaved)",
-                LastSaved = container.LastSaved,
+                // 刻意不写 LastSaved：该值每次保存都被刷新为 DateTime.Now，
+                // 会让索引内容每次必变，导致 AddIfChanged 的内容哈希去重失效（无意义写盘）。
                 ActiveSessionId = container.ActiveSessionId,
                 KnownGroups = container.KnownGroups,
             };
@@ -1438,7 +1440,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             /// <summary>该索引所属的解决方案路径（未保存解决方案为 "(unsaved)"）。</summary>
             public string SolutionPath { get; set; } = "(unsaved)";
 
-            /// <summary>最后一次保存时间。</summary>
+            /// <summary>
+            /// 最后一次保存时间。
+            /// <para>
+            /// 仅保留字段以兼容旧索引文件结构；标记 <see cref="JsonIgnoreAttribute"/> 使其不参与序列化，
+            /// 因为该值每次保存都会刷新，写入索引会让内容哈希每次都不同、去重失效。
+            /// </para>
+            /// </summary>
+            [JsonIgnore]
             public DateTime LastSaved { get; set; }
 
             /// <summary>当前激活会话的 Id。</summary>
