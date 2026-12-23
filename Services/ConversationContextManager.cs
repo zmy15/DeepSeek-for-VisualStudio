@@ -928,7 +928,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 && !hasMultimodal
                 && _entries.Count > 0
                 && string.Equals(_entries[_entries.Count - 1].Role, "user", StringComparison.Ordinal)
-                && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 })
+                && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 }
+                && _entries[_entries.Count - 1].Kind != ContextEntryKind.TurnInjection)
             {
                 var lastUserEntry = _entries[_entries.Count - 1];
                 lastUserEntry.Content = string.IsNullOrWhiteSpace(lastUserEntry.Content)
@@ -1468,7 +1469,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 //    任一方含多模态时保持独立：视觉块需要字节级去重，此处不重复实现一套合并逻辑。
                 bool mergeableRole = string.Equals(msg.Role, "user", StringComparison.Ordinal)
                     || string.Equals(msg.Role, "assistant", StringComparison.Ordinal);
+                // TurnInjection user（步骤清单、步骤提示等）必须保持独立：它们在同一步骤首轮请求中
+                // 就是两条相邻 user，合并后会让下一步从历史重建时在合并位置改变前缀，导致缓存全断。
+                ContextEntryKind? incomingKind = null;
+                bool keepInjectedUsersSeparate = false;
                 if (mergeableRole
+                    && string.Equals(msg.Role, "user", StringComparison.Ordinal)
+                    && _entries.Count > 0)
+                {
+                    incomingKind = ResolveEntryKind(
+                        msg.Role,
+                        msg.Content,
+                        msg.MultimodalContent,
+                        isVolatile);
+                    keepInjectedUsersSeparate =
+                        _entries[_entries.Count - 1].Kind == ContextEntryKind.TurnInjection
+                        || incomingKind == ContextEntryKind.TurnInjection;
+                }
+                if (mergeableRole
+                    && !keepInjectedUsersSeparate
                     && _entries.Count > 0
                     && string.Equals(_entries[_entries.Count - 1].Role, msg.Role, StringComparison.Ordinal)
                     && msg.MultimodalContent is not { Count: > 0 }
@@ -1477,7 +1496,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     var lastSameRoleEntry = _entries[_entries.Count - 1];
                     lastSameRoleEntry.Kind = MergeEntryKind(
                         lastSameRoleEntry.Kind,
-                        ResolveEntryKind(msg.Role, msg.Content, msg.MultimodalContent, isVolatile));
+                        incomingKind ?? ResolveEntryKind(msg.Role, msg.Content, msg.MultimodalContent, isVolatile));
 
                     if (!string.IsNullOrWhiteSpace(msg.Content))
                     {
@@ -3855,9 +3874,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 旧数据入口的一次性结构规范化 ──
             //    发送前的规范化管道已不再处理这四类问题（改由写入不变量与写时合并保证），
             //    但持久化数据可能是旧版本写下的，必须在这里补齐，否则打开旧会话后首个请求即 400。
-            NormalizeRestoredEntries(entries);
             // 旧快照不携带 Kind：按内容一次性补标，此后读取侧判定不再解释内容。
             ResolveRestoredEntryKinds(entries);
+            NormalizeRestoredEntries(entries);
 
             _history.ReplaceEntries(entries);
             _history.ReplaceSummaries(snapshot.CompressedSummaries);
@@ -3944,6 +3963,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         && string.Equals(previous.Role, "assistant", StringComparison.Ordinal));
                 if (!sameMergeableRole)
                     continue;
+
+                // 步骤清单与当前任务目标是独立的轮内注入 user，恢复时不得再次合并，
+                // 否则旧会话步进后会在该位置改变请求前缀、打断 Prefix Cache。
+                if (string.Equals(current.Role, "user", StringComparison.Ordinal)
+                    && (current.Kind == ContextEntryKind.TurnInjection
+                        || previous.Kind == ContextEntryKind.TurnInjection))
+                {
+                    continue;
+                }
 
                 // 视觉块需要字节级去重，复用发送侧的同一实现，避免两套合并语义
                 if (current.MultimodalContent is { Count: > 0 } || previous.MultimodalContent is { Count: > 0 })
