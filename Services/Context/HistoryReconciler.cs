@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using DeepSeek_v4_for_VisualStudio.Models;
 using DeepSeek_v4_for_VisualStudio.Services;
+using DeepSeek_v4_for_VisualStudio.Services.Providers.Normalization.Rules;
 
 namespace DeepSeek_v4_for_VisualStudio.Services.Context
 {
@@ -11,11 +12,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
     /// <para>
     /// 职责：在 <c>_entries</c> 的指定区间内，为一条已发送消息找到对应历史条目。
     /// 匹配键由三段组成——角色、工具标识（tool 的 <c>tool_call_id</c> 或 assistant 的
-    /// <c>tool_calls</c> id 集合）、内容（逐字符 Ordinal 相等）。
+    /// <c>tool_calls</c> id 集合）、内容（逐字符 Ordinal 相等；合并 user 可按分隔段匹配）。
     /// </para>
     /// <para>
-    /// 单调游标：调用方传入 <paramref name="fromIndex"/>，命中后从命中位置之后继续，
-    /// 因此对账整体是 O(n) 的单向扫描，不做全局搜索、不回退。
+    /// 单调游标：调用方传入 <paramref name="fromIndex"/>，完整命中后从命中位置之后继续；
+    /// 合并 user 条目按原始段命中时游标停在该条目上，直到后续消息完成消化。
+    /// 因此对账整体仍是 O(n) 的单向扫描，不做全局搜索、不回退。
     /// 「允许跳过区间内更早的条目」是有意保留的：乱序/并发写入的历史（工具结果先于
     /// assistant 落库）也能正确对齐，代价是跳过即放弃该次匹配机会。
     /// </para>
@@ -34,13 +36,20 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         /// <param name="entryLimit">扫描上界（不含）；调用方必须传 <c>_entries.Count</c>，
         /// 不能用缓存快照下标，否则快照之后写入的条目会匹配不到而被重复补写。</param>
         /// <param name="entries">内部历史条目集合。</param>
+        /// <param name="matchedWholeEntry">
+        /// 命中是否消费了整条历史条目。合并 user 条目可由发送列表中的多条原始消息分别命中，
+        /// 此时为 <c>false</c>，调用方必须保留游标直到该条目的所有原始段都已匹配。
+        /// </param>
         /// <returns>命中条目下标；未命中返回 -1。</returns>
         public static int TryMatch(
             ChatApiMessage msg,
             int fromIndex,
             int entryLimit,
-            IReadOnlyList<ConversationContextManager.ContextEntry> entries)
+            IReadOnlyList<ConversationContextManager.ContextEntry> entries,
+            out bool matchedWholeEntry)
         {
+            matchedWholeEntry = true;
+
             if (msg == null || entries == null || string.IsNullOrEmpty(msg.Role))
                 return -1;
 
@@ -67,13 +76,50 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
                         continue;
                 }
 
-                if (!string.Equals(entry.Content ?? string.Empty, msg.Content ?? string.Empty, StringComparison.Ordinal))
-                    continue;
+                if (string.Equals(entry.Content ?? string.Empty, msg.Content ?? string.Empty, StringComparison.Ordinal))
+                    return i;
 
-                return i;
+                // 写时合并会把连续 user 存成 "A\n\n---\n\nB"，而实际请求仍可能逐条发送 A、B。
+                // 必须识别合并前的完整段并保留游标，否则后续 assistant/tool 会因游标跳到末尾
+                // 而全部失配并重复补写，最终把旧工具结果排到重复声明之后。
+                if (string.Equals(entry.Role, "user", StringComparison.Ordinal)
+                    && IsMergedUserSegment(entry.Content, msg.Content))
+                {
+                    matchedWholeEntry = false;
+                    return i;
+                }
+
+                continue;
             }
 
             return -1;
+        }
+
+        /// <summary>
+        /// 判断发送消息是否等于合并 user 条目中的一个原始段。
+        /// </summary>
+        private static bool IsMergedUserSegment(string? entryContent, string? messageContent)
+        {
+            if (string.IsNullOrEmpty(entryContent) || string.IsNullOrEmpty(messageContent))
+                return false;
+
+            if (entryContent.IndexOf(
+                    ConsecutiveSameRoleMergeRule.MergeSeparator,
+                    StringComparison.Ordinal) < 0)
+            {
+                return false;
+            }
+
+            string[] segments = entryContent.Split(
+                new[] { ConsecutiveSameRoleMergeRule.MergeSeparator },
+                StringSplitOptions.None);
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (string.Equals(segments[i], messageContent, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
