@@ -118,6 +118,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         private static readonly Dictionary<string, string> _pendingWrites = new(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// 上次成功写入磁盘的各文件内容哈希（key = 大小写不敏感绝对路径，value = 序列化 JSON 的 SHA256）。
+        /// 仅存定长哈希，不缓存 JSON 全文，避免序列化文本常驻内存使内存占用翻倍；
+        /// 供增量写盘判定「内容是否真的变化」：未变化的文件直接跳过 I/O。
+        /// </summary>
+        private static readonly Dictionary<string, byte[]> _lastWrittenHashes = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>保护 <see cref="_lastWrittenHashes"/> 的同步锁。</summary>
+        private static readonly object _lastWrittenLock = new();
+
         /// <summary>后台写盘合并窗口：等短时间内的连续保存请求稳定后再一次落盘。</summary>
         private static readonly TimeSpan BackgroundWriteDebounce = TimeSpan.FromMilliseconds(700);
 
@@ -129,50 +139,42 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         #endregion
 
+        #region 按需加载状态
+
+        /// <summary>保护已加载会话集合的同步锁。</summary>
+        private static readonly object _loadedSessionLock = new();
+
         /// <summary>
-        /// 根据解决方案路径计算持久化文件路径。
-        /// 使用 SHA256 哈希（取前16位）避免路径中的非法字符。
+        /// 已按需加载的会话键集合（键 = 项目目录 + "|" + 会话 Id）。
+        /// 用于 <see cref="LoadSessionInto"/> 的幂等判定，避免同一会话重复读盘。
         /// </summary>
+        private static readonly HashSet<string> _loadedSessionIds = new(StringComparer.OrdinalIgnoreCase);
+
+        #endregion
+
+        /// <summary>
+        /// 返回指定解决方案的会话存储目录路径（不含文件名）。
+        /// <para>
+        /// 目录结构：&lt;conversations&gt;\&lt;ProjectKey&gt;\index.json + 每会话一对
+        /// &lt;id&gt;.json / &lt;id&gt;.ui.json。
+        /// </para>
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白对应未保存解决方案。</param>
+        /// <returns>该解决方案的会话目录绝对路径。</returns>
         public static string GetStoragePath(string? solutionPath)
-        {
-            Directory.CreateDirectory(BaseDir);
-            return StoragePaths.ProjectFilePath(BaseDir, solutionPath);
-        }
+            => StoragePaths.ProjectDirectory(BaseDir, solutionPath);
 
         /// <summary>
-        /// 由主文件路径派生对应的 UI 文件路径（<c>&lt;hash&gt;.json</c> → <c>&lt;hash&gt;.ui.json</c>）。
+        /// 旧版单文件布局的 UI 文件路径（&lt;hash&gt;.json → &lt;hash&gt;.ui.json）。
+        /// <para>
+        /// 仅用于旧格式兼容路径；新目录结构下各会话的 UI 文件路径由
+        /// <see cref="StoragePaths.SessionUiFilePath"/> 按会话 Id 派生。
+        /// </para>
         /// </summary>
-        /// <param name="solutionPath">解决方案路径（与主文件同目录、同哈希规则）。</param>
-        /// <returns>UI 文件的绝对路径。</returns>
+        /// <param name="solutionPath">解决方案路径（与旧主文件同目录、同哈希规则）。</param>
+        /// <returns>旧版 UI 文件的绝对路径。</returns>
         internal static string GetUiStoragePath(string? solutionPath)
-        {
-            string mainPath = GetStoragePath(solutionPath);
-            return Path.ChangeExtension(mainPath, ".ui.json");
-        }
-
-        /// <summary>
-        /// 从会话集合中提取界面树写入 UI 容器。
-        /// </summary>
-        /// <param name="sessions">待持久化的会话集合。</param>
-        /// <returns>UI 文件内容；无任何 treeDataJson 时返回 null，表示无界面树数据。</returns>
-        private static UiContainer? BuildUiContainer(IEnumerable<ChatSession>? sessions)
-        {
-            if (sessions == null) return null;
-
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var session in sessions)
-            {
-                if (session == null || string.IsNullOrEmpty(session.Id)) continue;
-
-                // EffectiveTreeDataJson 同时兼容新快照字段与旧 ChatSession.TreeDataJson。
-                string? treeJson = session.EffectiveTreeDataJson;
-                if (string.IsNullOrWhiteSpace(treeJson)) continue;
-
-                map[session.Id] = treeJson!;
-            }
-
-            return map.Count == 0 ? null : new UiContainer { Sessions = map };
-        }
+            => GetLegacyUiStoragePath(solutionPath);
 
         /// <summary>
         /// 把 UI 文件中的 treeDataJson 按会话 Id 回填到已加载的会话；
@@ -198,16 +200,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     if (!ui.Sessions.TryGetValue(session.Id, out string? treeJson)) continue;
                     if (string.IsNullOrWhiteSpace(treeJson)) continue;
 
-                    if (session.History != null)
-                    {
-                        session.History.TreeDataJson = treeJson;
-                    }
-                    else
-                    {
-                        // 旧格式会话（History 尚未惰性迁移）：回填到旧字段，
-                        // 保持 EffectiveTreeDataJson 与 UpgradeLegacyHistory 语义不变。
-                        session.TreeDataJson = treeJson;
-                    }
+                    MergeUiTreeJson(session, treeJson);
                     merged++;
                 }
 
@@ -221,78 +214,580 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
         }
 
-        #region Public Methods - Session Level
+        /// <summary>
+        /// 把单个会话的界面树 JSON 回填到会话对象（供 UI 文件合并使用，语义与旧批量合并一致）。
+        /// </summary>
+        /// <param name="session">目标会话。</param>
+        /// <param name="treeJson">界面消息树 JSON；空白时不做任何事。</param>
+        private static void MergeUiTreeJson(ChatSession session, string? treeJson)
+        {
+            if (session == null || string.IsNullOrWhiteSpace(treeJson)) return;
+
+            if (session.History != null)
+            {
+                session.History.TreeDataJson = treeJson;
+            }
+            else
+            {
+                // 旧格式会话（History 尚未惰性迁移）：回填到旧字段，
+                // 保持 EffectiveTreeDataJson 与 UpgradeLegacyHistory 语义不变。
+                session.TreeDataJson = treeJson;
+            }
+        }
 
         /// <summary>
-        /// 加载指定解决方案的所有会话。如果文件不存在或为空，返回空容器。
-        /// 自动兼容旧版单对话格式（自动迁移到多会话格式）。
+        /// 按会话 Id 读取单会话 UI 文件并回填界面树；
+        /// UI 文件不存在或缺失条目时保持主文件内旧字段值（合体格式兼容）。
         /// </summary>
-        public static SessionsContainer LoadSessions(string? solutionPath)
+        /// <param name="projectDirectory">该解决方案的会话目录。</param>
+        /// <param name="session">已加载的会话（会被就地回填 <c>TreeDataJson</c>）。</param>
+        private static void MergeSingleSessionUiData(string projectDirectory, ChatSession session)
         {
-            var filePath = GetStoragePath(solutionPath);
-            bool isUnsaved = string.IsNullOrWhiteSpace(solutionPath);
-
             try
             {
-                if (!File.Exists(filePath))
-                {
-                    Logger.Info($"会话文件不存在，创建空容器: {Path.GetFileName(filePath)}");
-                    return new SessionsContainer { SolutionPath = solutionPath ?? "(unsaved)" };
-                }
+                string uiPath = StoragePaths.SessionUiFilePath(projectDirectory, session.Id);
+                if (!File.Exists(uiPath)) return;
 
-                var json = File.ReadAllText(filePath, Encoding.UTF8);
+                string json = File.ReadAllText(uiPath, Encoding.UTF8);
+                var ui = JsonSerializer.Deserialize<UiContainer>(json, JsonOptions);
+                if (ui?.Sessions == null || ui.Sessions.Count == 0) return;
 
-                var container = JsonSerializer.Deserialize<SessionsContainer>(json, JsonOptions);
-                if (container != null)
-                {
-                    container.SolutionPath = solutionPath ?? "(unsaved)";
+                if (!ui.Sessions.TryGetValue(session.Id, out string? treeJson)) return;
 
-                    // ── 界面消息树独立 UI 文件：先回填到会话对象，再执行空会话清理 ──
-                    //     清理判定 IsUnusedEmptySession 依赖此时已填充的 TreeDataJson，顺序不可颠倒。
-                    MergeUiData(GetUiStoragePath(solutionPath), container.Sessions);
-
-                    // ── 清理 _unsaved.json 中从未使用过的冗余空会话 ──
-                    int originalCount = container.Sessions.Count;
-                    if (isUnsaved && originalCount > 1)
-                    {
-                        container.Sessions = container.Sessions
-                            .Where(s => !IsUnusedEmptySession(s))
-                            .ToList();
-
-                        if (container.Sessions.Count == 0)
-                        {
-                            container.Sessions.Add(new ChatSession
-                            {
-                                Id = Guid.NewGuid().ToString("N"),
-                                // 标题留空，展示层回退为本地化文案；避免把语言写进持久化数据
-                                Title = string.Empty,
-                                CreatedAt = DateTime.Now,
-                                LastActiveAt = DateTime.Now,
-                            });
-                        }
-
-                        if (container.Sessions.All(s => s.Id != container.ActiveSessionId))
-                        {
-                            container.ActiveSessionId = container.Sessions[0].Id;
-                        }
-
-                        int removed = originalCount - container.Sessions.Count;
-                        if (removed > 0)
-                            Logger.Info($"[清理] 已移除 {removed} 个冗余空会话 ← {Path.GetFileName(filePath)}");
-                    }
-
-                    MigrateLegacyDefaultTitles(container);
-                    Logger.Info($"已加载 {container.Sessions.Count} 个会话 ← {Path.GetFileName(filePath)}");
-                    return container;
-                }
-
-                return new SessionsContainer { SolutionPath = solutionPath ?? "(unsaved)" };
+                MergeUiTreeJson(session, treeJson);
             }
             catch (Exception ex)
             {
-                Logger.Error($"加载会话失败: {Path.GetFileName(filePath)}", ex);
+                // UI 文件损坏或不可读时保持主文件内旧 treeDataJson（若有），不阻断会话加载
+                Logger.Warn($"[会话] 读取会话 UI 文件失败，回退主文件内的 treeDataJson: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 旧版单文件存储的主文件路径（&lt;hash&gt;.json）。迁移逻辑专用，新结构下已不再写入此文件。
+        /// </summary>
+        private static string GetLegacyStoragePath(string? solutionPath)
+            => StoragePaths.ProjectFilePath(BaseDir, solutionPath);
+
+        /// <summary>
+        /// 旧版单文件存储的 UI 文件路径（&lt;hash&gt;.ui.json）。迁移逻辑专用。
+        /// </summary>
+        private static string GetLegacyUiStoragePath(string? solutionPath)
+            => Path.ChangeExtension(GetLegacyStoragePath(solutionPath), ".ui.json");
+
+        /// <summary>
+        /// 检测并执行旧版单文件存储到目录结构的迁移。
+        /// 仅当旧主文件存在且新目录尚无 index.json 时执行。
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白表示未保存解决方案。</param>
+        /// <param name="migratedContainer">
+        /// 迁移（或从旧文件回退）成功时输出的容器，调用方可直接使用，避免重复读盘；
+        /// 无需迁移或彻底失败时为 null。
+        /// </param>
+        /// <returns>true 表示已从旧文件得到可用容器（迁移成功或回退成功）；false 表示未发生迁移。</returns>
+        private static bool TryMigrateLegacySingleFile(string? solutionPath, out SessionsContainer? migratedContainer)
+        {
+            migratedContainer = null;
+
+            // ── 廉价判定：绝大多数情况下旧文件不存在或已迁移完成，这里不分配任何对象 ──
+            string legacyMain = GetLegacyStoragePath(solutionPath);
+            if (!File.Exists(legacyMain)) return false;
+
+            string projectDir = StoragePaths.ProjectDirectory(BaseDir, solutionPath);
+            // index.json 是「新结构已建立」的完成标记：存在即视为已迁移完成，不重复迁移
+            if (File.Exists(StoragePaths.IndexFilePath(projectDir))) return false;
+
+            string legacyUi = GetLegacyUiStoragePath(solutionPath);
+
+            try
+            {
+                var json = File.ReadAllText(legacyMain, Encoding.UTF8);
+                var container = JsonSerializer.Deserialize<SessionsContainer>(json, JsonOptions);
+                if (container?.Sessions == null)
+                {
+                    Logger.Warn($"[会话] 旧会话文件内容为空，跳过迁移: {Path.GetFileName(legacyMain)}");
+                    return false;
+                }
+
+                bool isUnsaved = string.IsNullOrWhiteSpace(solutionPath);
+                container.SolutionPath = solutionPath ?? "(unsaved)";
+
+                // ── 内存还原：顺序必须与 LoadSessions 保持一致 ──
+                // MergeUiData 必须先于空会话清理：否则「只有界面树、History 为空」的旧会话
+                // 会被 IsUnusedEmptySession 误判成未使用的空壳而丢弃。
+                MergeUiData(legacyUi, container.Sessions);
+                CleanupUnusedEmptySessions(container, isUnsaved, legacyMain);
+                MigrateLegacyDefaultTitles(container);
+
+                // ── 写新目录结构：index.json 最后落盘，中途失败时它不存在，下次仍会重试迁移 ──
+                if (!WriteContainerToDirectory(projectDir, container))
+                {
+                    // 写盘失败：旧文件保持原状；把内存结果回退给本次加载，用户不至于看到空会话列表
+                    migratedContainer = container;
+                    return true;
+                }
+
+                // ── 收尾：旧文件改名 .bak 保留（可人工回滚），改名失败不影响迁移结果 ──
+                TryBackupLegacyFile(legacyMain);
+                TryBackupLegacyFile(legacyUi);
+
+                migratedContainer = container;
+                Logger.Info($"[会话] 已把旧单文件存储迁移为目录结构 ← {Path.GetFileName(legacyMain)}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"迁移旧会话文件失败: {Path.GetFileName(legacyMain)}", ex);
+                migratedContainer = null;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 清理未保存解决方案容器中从未使用过的冗余空会话，必要时补建一个空会话并修正活跃会话 Id。
+        /// </summary>
+        /// <param name="container">待清理的会话容器。</param>
+        /// <param name="isUnsaved">是否为未保存解决方案（只有它才做空会话清理）。</param>
+        /// <param name="fileLabel">日志中用于标识来源文件的路径。</param>
+        private static void CleanupUnusedEmptySessions(SessionsContainer container, bool isUnsaved, string fileLabel)
+        {
+            int originalCount = container.Sessions.Count;
+            if (!isUnsaved || originalCount <= 1) return;
+
+            container.Sessions = container.Sessions
+                .Where(s => !IsUnusedEmptySession(s))
+                .ToList();
+
+            if (container.Sessions.Count == 0)
+            {
+                container.Sessions.Add(new ChatSession
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    // 标题留空，展示层回退为本地化文案；避免把语言写进持久化数据
+                    Title = string.Empty,
+                    CreatedAt = DateTime.Now,
+                    LastActiveAt = DateTime.Now,
+                });
+            }
+
+            if (container.Sessions.All(s => s.Id != container.ActiveSessionId))
+            {
+                container.ActiveSessionId = container.Sessions[0].Id;
+            }
+
+            int removed = originalCount - container.Sessions.Count;
+            if (removed > 0)
+                Logger.Info($"[清理] 已移除 {removed} 个冗余空会话 ← {Path.GetFileName(fileLabel)}");
+        }
+
+        /// <summary>
+        /// 把一个会话容器按目录结构整体写出（迁移专用）：每会话一对文件 + index.json。
+        /// index.json 最后写出，作为「目录结构已建立完成」的标记。
+        /// </summary>
+        /// <param name="projectDirectory">该解决方案的会话目录。</param>
+        /// <param name="container">待写出的会话容器。</param>
+        /// <returns>全部文件是否都写盘成功。</returns>
+        private static bool WriteContainerToDirectory(string projectDirectory, SessionsContainer container)
+        {
+            if (container?.Sessions == null || container.Sessions.Count == 0)
+            {
+                Logger.Warn($"[会话] 拒绝写出空会话容器，避免覆盖历史: {Path.GetFileName(projectDirectory)}");
+                return false;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(projectDirectory);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[会话] 创建会话目录失败: {projectDirectory}", ex);
+                return false;
+            }
+
+            foreach (var session in container.Sessions)
+            {
+                if (session == null || string.IsNullOrWhiteSpace(session.Id)) continue;
+
+                // 旧格式会话必须先升级为快照再写盘：WriteJsonOptions 会剥离 apiHistory 等旧字段，
+                // 若不升级，迁移落盘后旧历史会随旧字段一起消失。
+                if (session.History == null)
+                    session.History = session.UpgradeLegacyHistory();
+
+                string sessionJson;
+                string uiJson;
+                try
+                {
+                    sessionJson = JsonSerializer.Serialize(session, WriteJsonOptions);
+                    uiJson = JsonSerializer.Serialize(BuildSessionUiContainer(session), WriteJsonOptions);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"[会话] 序列化会话失败: {session.Id}", ex);
+                    return false;
+                }
+
+                if (!WriteJsonAtomically(StoragePaths.SessionFilePath(projectDirectory, session.Id), sessionJson))
+                    return false;
+                if (!WriteJsonAtomically(StoragePaths.SessionUiFilePath(projectDirectory, session.Id), uiJson))
+                    return false;
+            }
+
+            try
+            {
+                string indexJson = JsonSerializer.Serialize(BuildSessionIndex(container), WriteJsonOptions);
+                return WriteJsonAtomically(StoragePaths.IndexFilePath(projectDirectory), indexJson);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[会话] 序列化索引失败: {Path.GetFileName(projectDirectory)}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 构造单会话的 UI 容器；该会话无界面树时返回空容器，
+        /// 与整体 UI 文件「空容器覆盖残留」的语义保持一致。
+        /// </summary>
+        /// <param name="session">待序列化的会话。</param>
+        /// <returns>该会话专属的 UI 容器。</returns>
+        private static UiContainer BuildSessionUiContainer(ChatSession session)
+        {
+            var ui = new UiContainer();
+            string? treeJson = session.EffectiveTreeDataJson;
+            if (!string.IsNullOrWhiteSpace(treeJson) && !string.IsNullOrEmpty(session.Id))
+                ui.Sessions[session.Id] = treeJson!;
+            return ui;
+        }
+
+        /// <summary>
+        /// 从容器构造 index.json 的内容：容器级元信息 + 会话轻量元数据
+        /// （供按需加载时在不读取会话文件的前提下渲染会话列表）。
+        /// </summary>
+        /// <param name="container">会话容器。</param>
+        /// <returns>索引对象。</returns>
+        private static SessionIndex BuildSessionIndex(SessionsContainer container)
+        {
+            var index = new SessionIndex
+            {
+                SolutionPath = container.SolutionPath ?? "(unsaved)",
+                LastSaved = container.LastSaved,
+                ActiveSessionId = container.ActiveSessionId,
+                KnownGroups = container.KnownGroups,
+            };
+
+            foreach (var session in container.Sessions)
+            {
+                if (session == null || string.IsNullOrWhiteSpace(session.Id)) continue;
+
+                index.SessionIds.Add(session.Id);
+                index.Entries.Add(new SessionIndexEntry
+                {
+                    Id = session.Id,
+                    Title = session.Title ?? string.Empty,
+                    CreatedAt = session.CreatedAt,
+                    LastActiveAt = session.LastActiveAt,
+                });
+            }
+
+            return index;
+        }
+
+        /// <summary>
+        /// 把旧单文件改名为 .bak 备份（保留原数据可人工回滚）。失败只记日志，不影响迁移结果。
+        /// </summary>
+        /// <param name="filePath">旧文件路径。</param>
+        private static void TryBackupLegacyFile(string filePath)
+        {
+            try
+            {
+                if (!File.Exists(filePath)) return;
+
+                string backupPath = StoragePaths.LegacyBackupPath(filePath);
+                // 覆盖式移动：替换上一次迁移可能遗留的备份，避免堆积多份
+                if (File.Exists(backupPath)) File.Delete(backupPath);
+                File.Move(filePath, backupPath);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[会话] 旧会话文件改名备份失败（不影响迁移结果）: {Path.GetFileName(filePath)} — {ex.Message}");
+            }
+        }
+
+        #region Public Methods - Session Level
+
+        /// <summary>
+        /// 加载指定解决方案的会话列表（只读索引、按需加载）。
+        /// <para>
+        /// 只读取 <c>index.json</c> 并按其中的轻量元数据构造壳会话（History 为 null），
+        /// 不读取任何会话文件；各会话的完整内容由 <see cref="LoadSessionInto"/> 在打开时读取。
+        /// </para>
+        /// <para>旧版单文件存储会在首次加载时自动迁移为目录结构。</para>
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白表示未保存解决方案。</param>
+        /// <returns>会话容器，其中会话为仅含元数据的壳对象。</returns>
+        public static SessionsContainer LoadSessions(string? solutionPath)
+        {
+            try
+            {
+                // 旧单文件迁移优先：命中后直接得到完整容器（迁移成功或写盘失败时的内存回退）
+                if (TryMigrateLegacySingleFile(solutionPath, out var migratedContainer) && migratedContainer != null)
+                    return migratedContainer;
+
+                string projectDir = GetStoragePath(solutionPath);
+                string indexPath = StoragePaths.IndexFilePath(projectDir);
+
+                if (!File.Exists(indexPath))
+                {
+                    Logger.Info($"会话索引不存在，创建空容器: {Path.GetFileName(projectDir)}");
+                    return new SessionsContainer { SolutionPath = solutionPath ?? "(unsaved)" };
+                }
+
+                var index = ReadIndex(indexPath);
+                if (index == null)
+                    return new SessionsContainer { SolutionPath = solutionPath ?? "(unsaved)" };
+
+                var container = new SessionsContainer
+                {
+                    SolutionPath = solutionPath ?? "(unsaved)",
+                    LastSaved = index.LastSaved,
+                    ActiveSessionId = index.ActiveSessionId,
+                    KnownGroups = index.KnownGroups,
+                    Sessions = BuildShellSessions(projectDir, index),
+                };
+
+                // 仅基于索引中的标题元数据做旧默认标题修正，不读取会话文件
+                MigrateLegacyDefaultTitles(container);
+
+                Logger.Info($"已加载 {container.Sessions.Count} 个会话壳（按需加载） ← {Path.GetFileName(projectDir)}");
+                return container;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"加载会话索引失败: {Path.GetFileName(GetStoragePath(solutionPath))}", ex);
                 return new SessionsContainer { SolutionPath = solutionPath ?? "(unsaved)" };
             }
+        }
+
+        /// <summary>
+        /// 读取索引文件；缺失或损坏时返回 null（读取失败只记日志，不抛异常）。
+        /// </summary>
+        /// <param name="indexPath">index.json 的完整路径。</param>
+        /// <returns>索引对象；读取失败时为 null。</returns>
+        private static SessionIndex? ReadIndex(string indexPath)
+        {
+            try
+            {
+                string json = File.ReadAllText(indexPath, Encoding.UTF8);
+                var index = JsonSerializer.Deserialize<SessionIndex>(json, JsonOptions);
+                if (index == null)
+                {
+                    Logger.Warn($"[会话] 索引文件内容为空: {Path.GetFileName(indexPath)}");
+                    return null;
+                }
+                return index;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[会话] 读取索引失败: {Path.GetFileName(indexPath)} — {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 按索引条目构造壳会话列表（不读取会话文件）。
+        /// 索引条目缺失时依次退回 SessionIds 与目录内会话文件名，保证历史数据不丢失。
+        /// </summary>
+        /// <param name="projectDirectory">该解决方案的会话目录。</param>
+        /// <param name="index">已读取的索引。</param>
+        /// <returns>壳会话列表，顺序即界面会话顺序。</returns>
+        private static List<ChatSession> BuildShellSessions(string projectDirectory, SessionIndex index)
+        {
+            var sessions = new List<ChatSession>();
+
+            if (index.Entries is { Count: > 0 })
+            {
+                foreach (var entry in index.Entries)
+                {
+                    if (entry == null || string.IsNullOrWhiteSpace(entry.Id)) continue;
+                    sessions.Add(new ChatSession
+                    {
+                        Id = entry.Id,
+                        Title = entry.Title ?? string.Empty,
+                        CreatedAt = entry.CreatedAt,
+                        LastActiveAt = entry.LastActiveAt,
+                    });
+                }
+                return sessions;
+            }
+
+            // 兼容只有 SessionIds 的索引：标题留空占位，进入会话后由会话文件内容补正
+            if (index.SessionIds is { Count: > 0 })
+            {
+                foreach (var id in index.SessionIds)
+                {
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    sessions.Add(new ChatSession { Id = id, Title = string.Empty });
+                }
+                return sessions;
+            }
+
+            // 索引条目与 SessionIds 皆空：退回按目录内会话文件补建壳（下次保存时补正索引）
+            try
+            {
+                if (!Directory.Exists(projectDirectory)) return sessions;
+
+                foreach (var file in Directory.EnumerateFiles(projectDirectory, "*" + StoragePaths.SessionFileExtension))
+                {
+                    string fileName = Path.GetFileName(file);
+                    if (string.Equals(fileName, StoragePaths.IndexFileName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (fileName.EndsWith(StoragePaths.SessionUiFileExtension, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string id = Path.GetFileNameWithoutExtension(file);
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    sessions.Add(new ChatSession { Id = id, Title = string.Empty });
+                }
+
+                sessions.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[会话] 枚举会话文件失败: {ex.Message}");
+            }
+
+            return sessions;
+        }
+
+        /// <summary>
+        /// 按需加载指定会话的完整内容并原地填充到来自 <see cref="LoadSessions"/> 的壳会话对象。
+        /// <para>
+        /// 幂等：已加载且历史已在内存中时直接返回，不重复读盘；文件缺失或读取失败时保持壳状态。
+        /// </para>
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白表示未保存解决方案。</param>
+        /// <param name="session">来自 <see cref="LoadSessions"/> 的壳会话对象；对象引用与 Id 保持不变。</param>
+        /// <param name="container">
+        /// 该会话所属的容器（可选）。传入时，若会话属于未保存解决方案的「从未使用过的空会话」，
+        /// 会从容器中移除该空会话，保持与旧版加载一致的清理行为。
+        /// </param>
+        public static void LoadSessionInto(string? solutionPath, ChatSession session, SessionsContainer? container = null)
+        {
+            if (session == null || string.IsNullOrEmpty(session.Id)) return;
+
+            string projectDir = GetStoragePath(solutionPath);
+            string loadedKey = BuildLoadedSessionKey(projectDir, session.Id);
+
+            lock (_loadedSessionLock)
+            {
+                // 幂等：已加载过且历史已在内存中，直接返回，避免重复读盘
+                if (_loadedSessionIds.Contains(loadedKey) && session.History != null) return;
+            }
+
+            try
+            {
+                string sessionPath = StoragePaths.SessionFilePath(projectDir, session.Id);
+                if (!File.Exists(sessionPath))
+                {
+                    // 文件缺失：可能是尚未落盘的新会话，保持壳状态且不登记已加载（下次仍可重试）
+                    Logger.Warn($"[会话] 会话文件不存在，保持壳状态: {session.Id}");
+                    return;
+                }
+
+                string json = File.ReadAllText(sessionPath, Encoding.UTF8);
+                var loaded = JsonSerializer.Deserialize<ChatSession>(json, JsonOptions);
+                if (loaded == null)
+                {
+                    Logger.Warn($"[会话] 会话文件内容为空，保持壳状态: {session.Id}");
+                    return;
+                }
+
+                // 原地填充：保留壳对象引用与 Id，避免界面已持有的引用失效
+                ApplyLoadedSession(session, loaded);
+
+                // 旧格式兼容：History 尚未惰性迁移时，从旧字段生成快照
+                if (session.History == null)
+                    session.History = session.UpgradeLegacyHistory();
+
+                // 界面树回填必须在空会话清理之前：
+                // 否则「只有界面树、History 为空」的会话会被误判成未使用过的空壳
+                MergeSingleSessionUiData(projectDir, session);
+
+                // 后处理：未保存解决方案的冗余空会话清理 + 单会话标题修正
+                CleanupUnusedSessionAfterLoad(solutionPath, session, container);
+                MigrateLegacyDefaultTitle(session);
+
+                lock (_loadedSessionLock)
+                {
+                    _loadedSessionIds.Add(loadedKey);
+                }
+
+                Logger.Info($"[会话] 已按需加载会话 {session.Id} ← {Path.GetFileName(sessionPath)}");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[会话] 加载会话失败，保持壳状态: {session.Id} — {ex.Message}");
+            }
+        }
+
+        /// <summary>构造按需加载幂等键：项目目录 + 会话 Id。</summary>
+        /// <param name="projectDirectory">该解决方案的会话目录。</param>
+        /// <param name="sessionId">会话 Id。</param>
+        /// <returns>用于已加载集合的键。</returns>
+        private static string BuildLoadedSessionKey(string projectDirectory, string sessionId)
+            => projectDirectory + "|" + sessionId;
+
+        /// <summary>
+        /// 把从会话文件读到的内容原地写回壳对象，保留壳对象原本的 Id 与引用。
+        /// </summary>
+        /// <param name="target">壳会话对象（被就地修改）。</param>
+        /// <param name="loaded">从会话文件反序列化得到的会话内容。</param>
+        private static void ApplyLoadedSession(ChatSession target, ChatSession loaded)
+        {
+            target.Title = loaded.Title ?? string.Empty;
+            target.IsUserRenamed = loaded.IsUserRenamed;
+            target.Group = loaded.Group;
+            target.Tags = loaded.Tags;
+            target.History = loaded.History;
+            target.ApiHistory = loaded.ApiHistory ?? new List<ChatApiMessage>();
+            target.CompressedSummaries = loaded.CompressedSummaries ?? new List<CompressedTurnSummary>();
+            target.EvaluationTelemetry = loaded.EvaluationTelemetry;
+            target.CreatedAt = loaded.CreatedAt;
+            target.LastActiveAt = loaded.LastActiveAt;
+            target.TreeDataJson = loaded.TreeDataJson;
+            target.ActiveRun = loaded.ActiveRun;
+        }
+
+        /// <summary>
+        /// 按需加载完成后的清理：未保存解决方案中从未使用过的空会话从容器移除。
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；仅未保存解决方案参与清理。</param>
+        /// <param name="session">刚完成加载的会话。</param>
+        /// <param name="container">该会话所属的容器（可为 null）。</param>
+        private static void CleanupUnusedSessionAfterLoad(string? solutionPath, ChatSession session, SessionsContainer? container)
+        {
+            if (container?.Sessions == null || container.Sessions.Count <= 1) return;
+            if (!string.IsNullOrWhiteSpace(solutionPath)) return;
+            if (!IsUnusedEmptySession(session)) return;
+
+            container.Sessions.Remove(session);
+            if (container.Sessions.Count == 0)
+            {
+                container.Sessions.Add(new ChatSession
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    // 标题留空，展示层回退为本地化文案；避免把语言写进持久化数据
+                    Title = string.Empty,
+                    CreatedAt = DateTime.Now,
+                    LastActiveAt = DateTime.Now,
+                });
+            }
+
+            if (container.Sessions.All(s => s.Id != container.ActiveSessionId))
+            {
+                container.ActiveSessionId = container.Sessions[0].Id;
+            }
+
+            Logger.Info("[清理] 已移除 1 个从未使用过的空会话（按需加载后清理）");
         }
 
         /// <summary>
@@ -306,18 +801,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (container == null) return;
 
-            var filePath = GetStoragePath(solutionPath);
             container.LastSaved = DateTime.Now;
             container.SolutionPath = solutionPath ?? "(unsaved)";
 
-            if (!TrySerializeContainer(container, filePath, out string json))
+            if (!TryBuildDirtyFiles(solutionPath, container, out var dirtyFiles, out string projectDir))
                 return;
 
-            WriteJsonAtomically(filePath, json);
+            try
+            {
+                Directory.CreateDirectory(projectDir);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[会话] 创建会话目录失败: {projectDir}", ex);
+                return;
+            }
 
-            // ── UI 文件（界面显示消息树）独立落盘：主文件已通过 WriteJsonOptions 剔除 treeDataJson ──
-            if (TrySerializeUiContainer(container, out string uiJson))
-                WriteJsonAtomically(GetUiStoragePath(solutionPath), uiJson);
+            // 只写内容变化过的文件：未加载的壳会话已被 TryBuildDirtyFiles 过滤，不会覆盖磁盘历史
+            foreach (var file in dirtyFiles)
+                WriteJsonAtomically(file.Key, file.Value);
         }
 
         /// <summary>
@@ -342,25 +844,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (container == null) return;
 
-            var filePath = GetStoragePath(solutionPath);
             container.LastSaved = DateTime.Now;
             container.SolutionPath = solutionPath ?? "(unsaved)";
 
-            if (!TrySerializeContainer(container, filePath, out string json))
+            if (!TryBuildDirtyFiles(solutionPath, container, out var dirtyFiles, out _))
                 return;
 
-            // ── UI 文件（界面显示消息树）也走同一后台队列 ──
-            //     队列以文件路径为键，按文件合并 + 统一 debounce；FlushBackgroundWrites 会一并刷写。
-            bool hasUiJson = TrySerializeUiContainer(container, out string uiJson);
-            string uiPath = GetUiStoragePath(solutionPath);
+            if (dirtyFiles.Count == 0) return;
 
             bool needStartLoop;
             lock (_pendingWriteLock)
             {
                 // 覆盖旧值即为合并：同一文件只有最后一个状态有意义
-                _pendingWrites[filePath] = json;
-                if (hasUiJson)
-                    _pendingWrites[uiPath] = uiJson;
+                foreach (var file in dirtyFiles)
+                    _pendingWrites[file.Key] = file.Value;
+
                 _writeGeneration++;
                 needStartLoop = !_writeLoopRunning;
                 if (needStartLoop)
@@ -446,60 +944,116 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 校验容器并序列化为 JSON。
+        /// 把容器序列化为一组待写文件（路径 → JSON），过滤掉未加载会话与内容未变化的文件。
         /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白表示未保存解决方案。</param>
         /// <param name="container">待保存的会话容器。</param>
-        /// <param name="filePath">存储文件路径，仅用于日志与错误提示。</param>
-        /// <param name="json">序列化结果；返回 false 时为空字符串。</param>
-        /// <returns>序列化是否成功。</returns>
-        private static bool TrySerializeContainer(SessionsContainer container, string filePath, out string json)
+        /// <param name="dirtyFiles">内容确实发生变化、需要写盘的文件列表（路径 → 序列化 JSON）。</param>
+        /// <param name="projectDir">该解决方案的会话目录。</param>
+        /// <returns>序列化是否成功；空容器保护触发时返回 false。</returns>
+        private static bool TryBuildDirtyFiles(string? solutionPath, SessionsContainer container,
+            out List<KeyValuePair<string, string>> dirtyFiles, out string projectDir)
         {
-            json = string.Empty;
+            dirtyFiles = new List<KeyValuePair<string, string>>();
+            projectDir = GetStoragePath(solutionPath);
 
             // 空容器通常是「加载失败后沿用了旧活跃会话」等状态错误。
             // 绝不能用它覆盖已有历史文件；正常保存前必须先把活跃会话登记进容器。
-            if (container.Sessions == null || container.Sessions.Count == 0)
+            if (container?.Sessions == null || container.Sessions.Count == 0)
             {
-                Logger.Warn($"[会话] 拒绝保存空会话容器，避免覆盖历史: {Path.GetFileName(filePath)}");
+                Logger.Warn($"[会话] 拒绝保存空会话容器，避免覆盖历史: {Path.GetFileName(projectDir)}");
                 return false;
             }
 
             try
             {
-                // 写盘用 WriteJsonOptions：屏蔽 ChatSession 的已废弃旧字段；
-                // 读盘（LoadSessions）仍用 JsonOptions，保证旧文件兼容读取。
-                json = JsonSerializer.Serialize(container, WriteJsonOptions);
-                Logger.Debug($"[会话] 已序列化 {container.Sessions.Count} 个会话，{json.Length:N0} 字符");
+                // index.json：容器级元信息 + 会话轻量元数据（含会话顺序）
+                string indexJson = JsonSerializer.Serialize(BuildSessionIndex(container), WriteJsonOptions);
+                AddIfChanged(StoragePaths.IndexFilePath(projectDir), indexJson, dirtyFiles);
+
+                foreach (var session in container.Sessions)
+                {
+                    if (session == null || string.IsNullOrWhiteSpace(session.Id))
+                    {
+                        Logger.Warn("[会话] 跳过 Id 为空的会话条目，避免写出无名会话文件");
+                        continue;
+                    }
+
+                    string sessionPath = StoragePaths.SessionFilePath(projectDir, session.Id);
+                    string loadedKey = BuildLoadedSessionKey(projectDir, session.Id);
+
+                    // 未加载守卫：未在本进程按需加载过的壳会话不得重写磁盘上的会话文件，
+                    // 否则会用空 History 覆盖既有历史；其元数据仍随 index.json 更新。
+                    bool isLoaded;
+                    lock (_loadedSessionLock)
+                    {
+                        isLoaded = _loadedSessionIds.Contains(loadedKey);
+                    }
+
+                    if (!isLoaded && File.Exists(sessionPath))
+                        continue;
+
+                    string sessionJson = JsonSerializer.Serialize(session, WriteJsonOptions);
+                    AddIfChanged(sessionPath, sessionJson, dirtyFiles);
+
+                    // UI 文件：该会话无界面树时写空 UiContainer，保持「空容器覆盖残留」语义
+                    string uiJson = JsonSerializer.Serialize(BuildSessionUiContainer(session), WriteJsonOptions);
+                    AddIfChanged(StoragePaths.SessionUiFilePath(projectDir, session.Id), uiJson, dirtyFiles);
+                }
+
                 return true;
             }
             catch (Exception ex)
             {
-                Logger.Error($"[会话] 序列化失败: {Path.GetFileName(filePath)}", ex);
+                Logger.Error($"[会话] 序列化失败: {Path.GetFileName(projectDir)}", ex);
                 return false;
             }
         }
 
         /// <summary>
-        /// 序列化 UI 文件内容（界面消息树）。无任何界面树时写出空容器，
-        /// 以覆盖可能残留的旧 UI 文件，避免已删除会话的界面树被重新读回。
+        /// 把候选文件加入待写集合：内容哈希与上次成功写盘一致时跳过（内容未变化则不写）。
         /// </summary>
-        /// <param name="container">待保存的会话容器。</param>
-        /// <param name="uiJson">序列化结果；失败时为空字符串。</param>
-        /// <returns>序列化是否成功。</returns>
-        private static bool TrySerializeUiContainer(SessionsContainer container, out string uiJson)
+        /// <param name="filePath">目标文件绝对路径。</param>
+        /// <param name="json">候选序列化内容。</param>
+        /// <param name="target">待写文件集合。</param>
+        private static void AddIfChanged(string filePath, string json, List<KeyValuePair<string, string>> target)
         {
-            uiJson = string.Empty;
-            try
+            byte[] hash = ComputeContentHash(json);
+            lock (_lastWrittenLock)
             {
-                var ui = BuildUiContainer(container.Sessions) ?? new UiContainer();
-                uiJson = JsonSerializer.Serialize(ui, WriteJsonOptions);
-                return true;
+                if (_lastWrittenHashes.TryGetValue(filePath, out byte[]? previous)
+                    && previous != null && HashesEqual(previous, hash))
+                {
+                    return;
+                }
             }
-            catch (Exception ex)
+
+            target.Add(new KeyValuePair<string, string>(filePath, json));
+        }
+
+        /// <summary>计算字符串内容的 SHA256 哈希（用于增量写盘的「内容是否变化」判定）。</summary>
+        /// <param name="content">待计算的内容。</param>
+        /// <returns>SHA256 哈希字节数组。</returns>
+        private static byte[] ComputeContentHash(string content)
+        {
+            using var sha = SHA256.Create();
+            return sha.ComputeHash(Encoding.UTF8.GetBytes(content));
+        }
+
+        /// <summary>比较两个内容哈希是否相同。</summary>
+        /// <param name="left">哈希 A。</param>
+        /// <param name="right">哈希 B。</param>
+        /// <returns>长度与内容都一致时返回 true。</returns>
+        private static bool HashesEqual(byte[]? left, byte[]? right)
+        {
+            if (ReferenceEquals(left, right)) return true;
+            if (left == null || right == null || left.Length != right.Length) return false;
+
+            for (int i = 0; i < left.Length; i++)
             {
-                Logger.Error($"[会话] UI 文件序列化失败: {ex.Message}", ex);
-                return false;
+                if (left[i] != right[i]) return false;
             }
+            return true;
         }
 
         /// <summary>
@@ -516,6 +1070,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             try
             {
+                // 目录可能尚未创建（或刚被删除），写盘前确保目录存在：临时文件与目标文件都依赖它
+                string? directory = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrEmpty(directory))
+                    Directory.CreateDirectory(directory);
+
                 string tempPath = filePath + ".tmp";
                 File.WriteAllText(tempPath, json, Utf8NoBom);
 
@@ -529,6 +1088,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 }
 
                 Logger.Info($"会话已保存 → {Path.GetFileName(filePath)} ({json.Length:N0} 字符)");
+                // 记录已写盘内容的哈希，供后续增量写盘比对（只存定长哈希，不驻留 JSON 全文）
+                byte[] hash = ComputeContentHash(json);
+                lock (_lastWrittenLock)
+                {
+                    _lastWrittenHashes[filePath] = hash;
+                }
                 return true;
             }
             catch (Exception ex)
@@ -551,11 +1116,39 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 删除指定会话文件（整个项目的所有会话）。
+        /// 删除指定解决方案的全部会话存储（整个项目目录）。
+        /// <para>
+        /// 同时清理内存中的增量哈希缓存、已加载会话标记与该目录挂起的后台写盘请求，
+        /// 避免删除后又被后台队列重新写回。
+        /// </para>
         /// </summary>
         public static void DeleteAllSessions(string? solutionPath)
         {
-            var filePath = GetStoragePath(solutionPath);
+            string projectDir = GetStoragePath(solutionPath);
+            try
+            {
+                if (Directory.Exists(projectDir))
+                {
+                    Directory.Delete(projectDir, recursive: true);
+                    Logger.Info($"会话目录已删除: {Path.GetFileName(projectDir)}");
+                }
+
+                // 兼容旧版单文件布局：一并删除遗留的主文件与 UI 文件（迁移后的 .bak 备份保留）
+                TryDeleteFile(GetLegacyStoragePath(solutionPath));
+                TryDeleteFile(GetLegacyUiStoragePath(solutionPath));
+
+                ClearInMemoryStateForDirectory(projectDir);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(LocalizationService.Instance["session.deleteFailed"], ex);
+            }
+        }
+
+        /// <summary>删除单个文件（不存在时忽略）。</summary>
+        /// <param name="filePath">待删除文件路径。</param>
+        private static void TryDeleteFile(string filePath)
+        {
             try
             {
                 if (File.Exists(filePath))
@@ -563,18 +1156,52 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     File.Delete(filePath);
                     Logger.Info($"会话文件已删除: {Path.GetFileName(filePath)}");
                 }
-
-                // 同步删除对应的 UI 文件（界面显示消息树），保持双文件成对清理。
-                var uiPath = GetUiStoragePath(solutionPath);
-                if (File.Exists(uiPath))
-                {
-                    File.Delete(uiPath);
-                    Logger.Info($"会话 UI 文件已删除: {Path.GetFileName(uiPath)}");
-                }
             }
             catch (Exception ex)
             {
-                Logger.Error(LocalizationService.Instance["session.deleteFailed"], ex);
+                Logger.Warn($"[会话] 删除文件失败: {Path.GetFileName(filePath)} — {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 清理属于指定会话目录的内存状态：增量哈希缓存、已加载会话标记与挂起的后台写盘请求。
+        /// </summary>
+        /// <param name="projectDirectory">被删除的会话目录。</param>
+        private static void ClearInMemoryStateForDirectory(string projectDirectory)
+        {
+            string directoryPrefix = projectDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+
+            lock (_lastWrittenLock)
+            {
+                foreach (var key in _lastWrittenHashes.Keys
+                    .Where(k => k.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList())
+                {
+                    _lastWrittenHashes.Remove(key);
+                }
+            }
+
+            lock (_pendingWriteLock)
+            {
+                // 删除后若不清掉挂起写盘，后台循环会把刚删掉的文件重新写回来
+                foreach (var key in _pendingWrites.Keys
+                    .Where(k => k.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList())
+                {
+                    _pendingWrites.Remove(key);
+                }
+            }
+
+            string loadedPrefix = BuildLoadedSessionKey(projectDirectory, string.Empty);
+            lock (_loadedSessionLock)
+            {
+                foreach (var key in _loadedSessionIds
+                    .Where(k => k.StartsWith(loadedPrefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList())
+                {
+                    _loadedSessionIds.Remove(key);
+                }
             }
         }
 
@@ -592,27 +1219,37 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (container?.Sessions == null) return;
 
-            var legacyDefaults = GetLegacyDefaultTitleValues();
-            if (legacyDefaults.Count == 0) return;
-
             int migrated = 0;
             foreach (var session in container.Sessions)
             {
-                if (session == null || string.IsNullOrWhiteSpace(session.Title)) continue;
-
-                // 用户手动命名过的会话跳过：改名后的文本可能就是「新对话」/「New Conversation」，
-                // 只按文本判等会把用户的自定义名称误判成旧版默认标题并抹掉（issue #151）。
-                if (session.IsUserRenamed) continue;
-
-                // 仅当标题恰为某语言的「新对话」时才还原，用户自定义标题不受影响
-                if (!legacyDefaults.Contains(session.Title.Trim())) continue;
-
-                session.Title = string.Empty;
-                migrated++;
+                if (MigrateLegacyDefaultTitle(session)) migrated++;
             }
 
             if (migrated > 0)
                 Logger.Info($"[清理] 已将 {migrated} 个旧版默认标题迁移为空标题（与语言解耦）");
+        }
+
+        /// <summary>
+        /// 把单个会话上遗留的本地化「新对话」默认标题还原为空标题。
+        /// </summary>
+        /// <param name="session">待检查的会话。</param>
+        /// <returns>是否发生了标题迁移。</returns>
+        private static bool MigrateLegacyDefaultTitle(ChatSession? session)
+        {
+            if (session == null || string.IsNullOrWhiteSpace(session.Title)) return false;
+
+            // 用户手动命名过的会话跳过：改名后的文本可能就是「新对话」/「New Conversation」，
+            // 只按文本判等会把用户的自定义名称误判成旧版默认标题并抹掉（issue #151）。
+            if (session.IsUserRenamed) return false;
+
+            var legacyDefaults = GetLegacyDefaultTitleValues();
+            if (legacyDefaults.Count == 0) return false;
+
+            // 仅当标题恰为某语言的「新对话」时才还原，用户自定义标题不受影响
+            if (!legacyDefaults.Contains(session.Title.Trim())) return false;
+
+            session.Title = string.Empty;
+            return true;
         }
 
         /// <summary>缓存的所有语言「新对话」文案，用于识别旧版写入的默认标题。</summary>
@@ -788,6 +1425,51 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <c>reasoning_content</c>。该字段在后续请求中仍需逐条原样回传，
         /// 不应因持久化加载而被裁剪。
         /// </summary>
+        #endregion
+
+        #region 目录结构索引模型
+
+        /// <summary>
+        /// 会话目录索引文件（index.json）的模型：保存容器级元信息与会话顺序，
+        /// 充当「目录结构已建立完成」的迁移完成标记，同时为按需加载提供会话列表所需的轻量元数据。
+        /// </summary>
+        internal sealed class SessionIndex
+        {
+            /// <summary>该索引所属的解决方案路径（未保存解决方案为 "(unsaved)"）。</summary>
+            public string SolutionPath { get; set; } = "(unsaved)";
+
+            /// <summary>最后一次保存时间。</summary>
+            public DateTime LastSaved { get; set; }
+
+            /// <summary>当前激活会话的 Id。</summary>
+            public string? ActiveSessionId { get; set; }
+
+            /// <summary>已知会话分组列表。</summary>
+            public List<string>? KnownGroups { get; set; }
+
+            /// <summary>会话 Id 顺序列表（兼容旧索引；新写盘以 <see cref="Entries"/> 为准并同步填充）。</summary>
+            public List<string> SessionIds { get; set; } = new();
+
+            /// <summary>会话轻量元数据条目，顺序即界面中的会话排列顺序（按需加载的列表数据源）。</summary>
+            public List<SessionIndexEntry> Entries { get; set; } = new();
+        }
+
+        /// <summary>索引中的单会话轻量元数据，供不读取会话文件时渲染会话列表。</summary>
+        internal sealed class SessionIndexEntry
+        {
+            /// <summary>会话 Id，对应 &lt;id&gt;.json 与 &lt;id&gt;.ui.json 的文件名主体。</summary>
+            public string Id { get; set; } = string.Empty;
+
+            /// <summary>会话标题（空串表示展示层回退为本地化默认标题）。</summary>
+            public string Title { get; set; } = string.Empty;
+
+            /// <summary>会话创建时间。</summary>
+            public DateTime CreatedAt { get; set; }
+
+            /// <summary>会话最后活跃时间。</summary>
+            public DateTime LastActiveAt { get; set; }
+        }
+
         #endregion
 
         #region UI 文件（界面消息树）独立落盘

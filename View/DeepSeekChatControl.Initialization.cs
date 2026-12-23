@@ -1340,6 +1340,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 旧会话会成为“容器外的幽灵会话”，后续每次保存都写成 0 个会话并覆盖磁盘历史。
             _activeSession = ResolveActiveSession(_sessionsContainer);
 
+            // ── 按需加载：只读取活跃会话自己的会话文件（原地填充，引用不变）──
+            // LoadSessions 只读 index.json 构造壳会话，这里补齐活跃会话的 History 与界面树。
+            if (_activeSession != null)
+            {
+                ChatPersistenceService.LoadSessionInto(_solutionPath, _activeSession);
+            }
+
             // 如果没有会话，创建默认会话
             if (_activeSession == null)
             {
@@ -1356,8 +1363,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _contextManager.Clear();
             ClearEditTransientState();
 
-            // 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）
-            var activeSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+            // 统一快照：LoadSessionInto 已做旧格式惰性迁移，这里直接取 History；
+            // 仍为 null（空会话）时给一个空快照兜底，后续恢复逻辑无需判空。
+            var activeSnapshot = _activeSession.History ?? new SessionHistorySnapshot();
 
             // 新快照有条目，或存在有效树数据，都算「有数据」。
             // 注意不能再直接读旧字段：改造后保存只写 History，旧字段恒为空。
