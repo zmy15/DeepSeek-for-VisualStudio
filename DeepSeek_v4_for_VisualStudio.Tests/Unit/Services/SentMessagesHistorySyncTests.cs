@@ -16,6 +16,14 @@ public class SentMessagesHistorySyncTests
 {
     private static ChatApiMessage Msg(string role, string? content) => new() { Role = role, Content = content };
 
+    private static ToolCall Call(string id, string name = "read_file")
+        => new()
+        {
+            Id = id,
+            Type = "function",
+            Function = new ToolCallFunction { Name = name, Arguments = "{}" },
+        };
+
     /// <summary>
     /// 构造一次真实形状的请求：真实的结构性前缀（稳定 system + 动态块）+ 给定正文。
     /// 必须用 manager 自己产出的前缀，否则对账的结构性跳过逻辑无法识别。
@@ -193,6 +201,104 @@ public class SentMessagesHistorySyncTests
         rebuiltTool.MultimodalContent.Should().NotBeNull();
         rebuiltTool.MultimodalContent.Should().HaveCount(2);
         rebuiltTool.MultimodalContent![1].ImageUrl!.Url.Should().Be("data:image/png;base64,CCCC");
+    }
+
+    /// <summary>
+    /// 回归：连续注入的步骤清单与任务目标会被写时合并成一条历史 user，
+    /// 下一轮请求仍按两条独立 user 发送。对账必须识别合并条目里的每个原始段，
+    /// 否则整段历史会被重复补写，并把后补的 tool 结果排到声明之前，最终触发 HTTP 400。
+    /// </summary>
+    [Fact]
+    public void Sync_MergedInjectedUsersFollowedByToolRounds_DoesNotDuplicateOrMisorderHistory()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage(
+            "移交编辑",
+            null,
+            new List<ToolCall> { Call("call_handoff", "request_handoff") });
+        mgr.AddToolResult("call_handoff", "request_handoff", "HANDOFF_REQUESTED");
+
+        // 模拟 Edit 首步请求：连续两条注入 user，以及每次请求都会重新生成的尾部 system。
+        var sent = mgr.BuildApiMessages();
+        sent.Add(Msg("user", "步骤清单 1/2"));
+        sent.Add(Msg("user", "[当前任务目标] 步骤 1/2"));
+        sent.Add(Msg("system", "Edit 模式尾部指令"));
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(2,
+            "步骤清单首次落库，任务目标与上一条 user 写时合并，尾部 system 只登记");
+
+        // 第一轮工具调用：assistant 与两条 tool 结果插入尾部 system 之前。
+        var round1Calls = new List<ToolCall> { Call("call_r1_a"), Call("call_r1_b") };
+        mgr.AddAssistantMessage("第一轮工具调用", null, round1Calls);
+        mgr.AddToolResult("call_r1_a", "read_file", "r1-a");
+        mgr.AddToolResult("call_r1_b", "read_file", "r1-b");
+
+        var round1Messages = new List<ChatApiMessage>
+        {
+            new() { Role = "assistant", Content = "第一轮工具调用", ToolCalls = round1Calls },
+            new() { Role = "tool", ToolCallId = "call_r1_a", Name = "read_file", Content = "r1-a" },
+            new() { Role = "tool", ToolCallId = "call_r1_b", Name = "read_file", Content = "r1-b" },
+        };
+        sent.InsertRange(sent.Count - 1, round1Messages);
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0,
+            "已落库的 assistant/tool 必须通过合并 user 段继续向前匹配，不能整段重复补写");
+
+        // 第二轮工具调用继续追加，验证游标没有因上一轮失配而永久跳到列表末尾。
+        var round2Calls = new List<ToolCall> { Call("call_r2_a"), Call("call_r2_b") };
+        mgr.AddAssistantMessage("第二轮工具调用", null, round2Calls);
+        mgr.AddToolResult("call_r2_a", "read_file", "r2-a");
+        mgr.AddToolResult("call_r2_b", "read_file", "r2-b");
+
+        var round2Messages = new List<ChatApiMessage>
+        {
+            new() { Role = "assistant", Content = "第二轮工具调用", ToolCalls = round2Calls },
+            new() { Role = "tool", ToolCallId = "call_r2_a", Name = "read_file", Content = "r2-a" },
+            new() { Role = "tool", ToolCallId = "call_r2_b", Name = "read_file", Content = "r2-b" },
+        };
+        sent.InsertRange(sent.Count - 1, round2Messages);
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0,
+            "后续工具轮次也不得因前一次失配而重复进入历史");
+
+        var rebuilt = mgr.BuildApiMessages();
+        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("步骤清单 1/2")).Should().Be(1);
+        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("[当前任务目标] 步骤 1/2")).Should().Be(1);
+        rebuilt.Count(m => m.Content == "第一轮工具调用").Should().Be(1);
+        rebuilt.Count(m => m.Content == "第二轮工具调用").Should().Be(1);
+        rebuilt.FindAll(m => m.Role == "tool").Select(m => m.ToolCallId)
+            .Should().Equal("call_handoff", "call_r1_a", "call_r1_b", "call_r2_a", "call_r2_b");
+    }
+
+    /// <summary>
+    /// 历史写入侧不变量：即使对账收到一段错序 tool 结果，也不能把它补写进历史，
+    /// 否则下一次从历史重建请求时会再次形成“tool 无前置 assistant(tool_calls)”的 HTTP 400。
+    /// </summary>
+    [Fact]
+    public void Sync_DoesNotAppendToolResultAfterConversationContinues()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage(
+            null,
+            null,
+            new List<ToolCall> { Call("call_r1", "read_file") });
+
+        var sent = mgr.BuildApiMessages();
+        sent.Add(Msg("user", "对话继续"));
+        sent.Add(new ChatApiMessage
+        {
+            Role = "tool",
+            ToolCallId = "call_r1",
+            Name = "read_file",
+            Content = "迟到的旧工具结果",
+        });
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(1,
+            "中间 user 可正常补写，但之后的迟到 tool 必须被拒绝");
+        mgr.GetFullContext().Should().NotContain(m =>
+            m.Role == "tool" && m.Content == "迟到的旧工具结果");
     }
 
     [Fact]

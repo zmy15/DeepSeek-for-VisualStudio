@@ -1325,7 +1325,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     continue;
 
                 // ── 在条目中寻找匹配（限界内、顺序前移）──
-                int matched = FindMatchingEntryIndex(msg, cursor, entryLimit);
+                int matched = FindMatchingEntryIndex(
+                    msg,
+                    cursor,
+                    entryLimit,
+                    out bool matchedWholeEntry);
                 if (matched >= 0)
                 {
                     // 兼容旧历史：此前工具结果只落文本，实际请求却携带了图片块。
@@ -1339,7 +1343,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         multimodalUpgraded++;
                     }
 
-                    cursor = matched + 1;
+                    cursor = matchedWholeEntry ? matched + 1 : matched;
+                    continue;
+                }
+
+                // tool 结果写入历史前必须确实属于当前紧邻的 assistant(tool_calls) 声明链。
+                // 对账失配时宁可拒绝补写，也不能把旧工具结果追加到 user/重复声明之后。
+                if (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
+                    && !HasActiveToolCallDeclaration(msg.ToolCallId))
+                {
+                    Logger.Warn(
+                        $"[ContextManager] 对账拒绝补写错序 tool 消息: tool_call_id={msg.ToolCallId ?? "<null>"}");
                     continue;
                 }
 
@@ -1909,15 +1923,56 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 在 <c>_entries</c> 的 <paramref name="fromIndex"/>~<paramref name="entryLimit"/> 区间内
-        /// 顺序查找与 <paramref name="msg"/> 内容一致的条目，返回下标；未找到返回 -1。
+        /// 顺序查找与 <paramref name="msg"/> 对应的条目，返回下标；未找到返回 -1。
         ///
-        /// 匹配规则：角色一致 + 内容一致；assistant 还需 tool_calls 的 id 集合一致；
-        /// tool 还需 tool_call_id 一致。允许跳过区间内更早的条目，
-        /// 使乱序/并发写入的历史也能正确对齐。
+        /// 匹配规则：角色一致 + 内容一致，合并 user 允许按原始分隔段匹配；
+        /// assistant 还需 tool_calls 的 id 集合一致，tool 还需 tool_call_id 一致。
+        /// <paramref name="matchedWholeEntry"/> 为 false 时调用方不得推进游标。
         /// </summary>
-        private int FindMatchingEntryIndex(ChatApiMessage msg, int fromIndex, int entryLimit)
+        private int FindMatchingEntryIndex(
+            ChatApiMessage msg,
+            int fromIndex,
+            int entryLimit,
+            out bool matchedWholeEntry)
         {
-            return HistoryReconciler.TryMatch(msg, fromIndex, entryLimit, _entries);
+            return HistoryReconciler.TryMatch(
+                msg,
+                fromIndex,
+                entryLimit,
+                _entries,
+                out matchedWholeEntry);
+        }
+
+        /// <summary>
+        /// 判断 tool_call_id 是否属于当前紧邻的 assistant(tool_calls) 声明链。
+        /// 非重放条目不进入 API 历史，扫描时跳过；遇到 tool 继续向前，
+        /// 遇到第一条可重放的 assistant 时只认其声明的 ID，遇到其他角色即判定为孤立。
+        /// </summary>
+        private bool HasActiveToolCallDeclaration(string? toolCallId)
+        {
+            if (string.IsNullOrEmpty(toolCallId))
+                return false;
+
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                var entry = _entries[i];
+                if (entry == null || !entry.Replay)
+                    continue;
+
+                if (string.Equals(entry.Role, "tool", StringComparison.Ordinal))
+                    continue;
+
+                if (!string.Equals(entry.Role, "assistant", StringComparison.Ordinal)
+                    || entry.ToolCalls == null)
+                {
+                    return false;
+                }
+
+                return entry.ToolCalls.Any(tc =>
+                    string.Equals(tc.Id, toolCallId, StringComparison.Ordinal));
+            }
+
+            return false;
         }
 
         /// <summary>
