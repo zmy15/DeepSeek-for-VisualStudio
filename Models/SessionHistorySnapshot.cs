@@ -221,6 +221,13 @@ namespace DeepSeek_v4_for_VisualStudio.Models
         public bool Replay { get; set; } = true;
 
         /// <summary>
+        /// 同一用户轮次内需要跨折叠保留的阶段最终输出（例如 Plan 调整后的最终计划）。
+        /// 后续 Edit 增量折叠同一轮次时，该类 assistant 输出不能被当作中间过程隐藏。
+        /// </summary>
+        [DataMember]
+        public bool PreserveOnFold { get; set; }
+
+        /// <summary>
         /// 由运行时条目构造 DTO。
         /// </summary>
         /// <param name="entry">运行时条目实例，不能为 null。</param>
@@ -246,6 +253,7 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 TurnIndex = entry.TurnIndex,
                 IsVolatileSnapshot = entry.IsVolatileSnapshot,
                 Replay = entry.Replay,
+                PreserveOnFold = entry.PreserveOnFold,
             };
         }
 
@@ -269,6 +277,7 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 TurnIndex = TurnIndex,
                 IsVolatileSnapshot = IsVolatileSnapshot,
                 Replay = Replay,
+                PreserveOnFold = PreserveOnFold,
             };
         }
 

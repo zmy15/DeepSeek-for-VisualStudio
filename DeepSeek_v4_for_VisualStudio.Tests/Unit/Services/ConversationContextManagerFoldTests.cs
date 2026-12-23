@@ -462,4 +462,70 @@ public class ConversationContextManagerFoldTests
         manager.TurnHasToolLoop(toolTurn).Should().BeTrue();
         manager.GetTurnIndexesPendingFold().Should().Equal(toolTurn);
     }
+
+    /// <summary>
+    /// Plan 调整阶段的工具过程应先折叠成摘要，同时保留 Plan 最终输出；
+    /// 点击“开始执行”后 Edit 在同一轮继续追加工具记录并增量折叠时，
+    /// 持久化保存的 PreserveOnFold 标记仍须保证 Plan 最终输出不被当成中间过程隐藏。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_PlanAdjustment_KeepsSummaryAndPlanFinalOutputAcrossEditFold()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("调整计划：加载哪个读哪个");
+        int turnIndex = manager.CurrentTurnIndex;
+
+        // 外层 Ask 判断计划调整时的工具过程。
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_grep", "grep_search", "{\"query\":\"LoadSessions(\"}"),
+        });
+        manager.AddToolResult("call_grep", "grep_search", "找到 15 处匹配");
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_handoff", "request_handoff", """{"targetAgent":"Plan"}"""),
+        });
+        manager.AddToolResult("call_handoff", "request_handoff", "HANDOFF_REQUESTED");
+
+        // Plan 隔离调整完成后的最终输出：进入 Edit 后仍要作为阶段结果保留。
+        const string planOutput = "## 调整后的实现计划\n1. 按需加载会话文件";
+        manager.AddAssistantMessage(planOutput, reasoningContent: null, toolCalls: null, preserveOnFold: true);
+
+        manager.FoldTurnToolLoop(turnIndex, "已确认 LoadSessions 调用范围并完成计划增量调整。").Should().BeTrue();
+
+        var afterPlanFold = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        afterPlanFold.Should().HaveCount(3);
+        afterPlanFold[0].Role.Should().Be("user");
+        afterPlanFold[1].Content.Should().StartWith("[本轮工具调用总结]");
+        afterPlanFold[2].Role.Should().Be("assistant");
+        afterPlanFold[2].Content.Should().Be(planOutput);
+        afterPlanFold.Should().NotContain(m => m.Role == "tool");
+
+        // 模拟切换会话后点击“开始执行”：标记必须随快照恢复。
+        var restored = new ConversationContextManager();
+        restored.Restore(manager.ExportSnapshot());
+
+        restored.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_edit", "read_file", """{"filePath":"StoragePaths.cs"}"""),
+        });
+        restored.AddToolResult("call_edit", "read_file", "文件内容");
+        restored.AddAssistantMessage("Edit 已按调整后的计划完成修改。");
+
+        restored.FoldTurnToolLoop(turnIndex, "Edit 已读取实现并完成持久化调整。").Should().BeTrue();
+
+        var finalHistory = restored.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        finalHistory.Should().ContainSingle(m => m.Role == "assistant" && m.Content == planOutput);
+        finalHistory.Should().ContainSingle(m => m.Role == "assistant" && m.Content == "Edit 已按调整后的计划完成修改。");
+        finalHistory.Should().NotContain(m => m.Role == "tool");
+        finalHistory.Should().NotContain(m => m.ToolCalls != null && m.ToolCalls.Count > 0);
+        finalHistory[0].Role.Should().Be("user");
+        finalHistory[0].Content.Should().Contain("调整计划：加载哪个读哪个");
+        finalHistory.Count(m => m.Role == "user" && m.Content != null
+            && m.Content.Contains("[本轮工具调用总结]", StringComparison.Ordinal))
+            .Should().Be(1);
+        finalHistory.Single(m => m.Role == "user" && m.Content != null
+                && m.Content.Contains("[本轮工具调用总结]", StringComparison.Ordinal))
+            .Content.Should().Contain("Edit 已读取实现并完成持久化调整");
+    }
 }

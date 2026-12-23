@@ -530,7 +530,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
             bool Replay = true,
-            ContextEntryKind Kind = ContextEntryKind.Unknown)
+            ContextEntryKind Kind = ContextEntryKind.Unknown,
+            bool PreserveOnFold = false)
         {
             return new ContextEntry
             {
@@ -549,6 +550,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex = TurnIndex,
                 IsVolatileSnapshot = IsVolatileSnapshot,
                 Replay = Replay,
+                PreserveOnFold = PreserveOnFold,
                 // 未显式指定时在写入侧推断一次：读取侧的折叠/注入判定只消费 Kind，
                 // 不再反复解释内容（哨兵字符串与 UI 文案都会随版本变化）。
                 Kind = Kind != ContextEntryKind.Unknown
@@ -579,6 +581,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="IsVolatileSnapshot">是否为易变上下文快照。</param>
         /// <param name="Replay">是否参与历史重放。</param>
         /// <param name="Kind">条目结构标记；未知时由写入侧按角色与内容推断。</param>
+        /// <param name="PreserveOnFold">同一轮次后续折叠时是否保留该阶段最终输出。</param>
         /// <returns>条目合法并已构造时返回 <c>true</c>；被不变量拒绝时返回 <c>false</c>。</returns>
         private bool TryCreateEntry(out ContextEntry? Entry,
             string Role,
@@ -592,7 +595,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
             bool Replay = true,
-            ContextEntryKind Kind = ContextEntryKind.Unknown)
+            ContextEntryKind Kind = ContextEntryKind.Unknown,
+            bool PreserveOnFold = false)
         {
             Entry = null;
 
@@ -624,7 +628,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex: TurnIndex,
                 IsVolatileSnapshot: IsVolatileSnapshot,
                 Replay: Replay,
-                Kind: Kind);
+                Kind: Kind,
+                PreserveOnFold: PreserveOnFold);
 
             return true;
         }
@@ -961,7 +966,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="content">回复内容</param>
         /// <param name="reasoningContent">思维链内容（思考模式下）</param>
         /// <param name="toolCalls">工具调用列表（可为 null）</param>
+        /// <param name="preserveOnFold">
+        /// 同一用户轮次后续再次折叠时是否保留该 assistant 输出。
+        /// 用于保留 Plan 调整/规划的最终输出，避免进入 Edit 执行后被当作中间过程隐藏。
+        /// </param>
         public void AddAssistantMessage(string? content, string? reasoningContent = null, List<ToolCall>? toolCalls = null)
+            => AddAssistantMessage(content, reasoningContent, toolCalls, preserveOnFold: false);
+
+        /// <inheritdoc cref="AddAssistantMessage(string?, string?, List{ToolCall}?)"/>
+        public void AddAssistantMessage(
+            string? content,
+            string? reasoningContent,
+            List<ToolCall>? toolCalls,
+            bool preserveOnFold)
         {
             // 不裁剪：官方要求思考模式下后续请求继续回传历史 reasoning_content。
             // 落库/落内存时截断会违反该要求，仅做超限告警，便于观察实际体量。
@@ -996,10 +1013,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         if (!string.IsNullOrWhiteSpace(content)
                             && string.Equals(last.Content, content, StringComparison.Ordinal))
                         {
+                            last.PreserveOnFold = last.PreserveOnFold || preserveOnFold;
                             if (!string.IsNullOrWhiteSpace(reasoningContent))
                                 last.ReasoningContent = reasoningContent;
                             return;
                         }
+
+                        last.PreserveOnFold = last.PreserveOnFold || preserveOnFold;
 
                         // 合并文本内容到前条 assistant
                         if (!string.IsNullOrWhiteSpace(content))
@@ -1034,7 +1054,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 ReasoningContent: reasoningContent,
                 ToolCalls: toolCalls,
                 HasToolCalls: toolCalls != null && toolCalls.Count > 0,
-                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount))
+                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount,
+                PreserveOnFold: preserveOnFold))
             {
                 // 空壳 assistant 不落库：这正是发送前规则 2 原本要清理的消息
                 return;
@@ -1705,9 +1726,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
                 bool declaresToolCalls = entry.HasToolCalls || entry.ToolCalls is { Count: > 0 };
                 bool isToolResult = string.Equals(entry.Role, "tool", StringComparison.Ordinal);
-                // 中间 assistant 输出：同一轮内除「最终 assistant」之外的 assistant 都属工具循环过程
+                // 中间 assistant 输出：同一轮内除「最终 assistant」之外的 assistant 都属工具循环过程。
+                // PreserveOnFold 标记的是前序 Agent 阶段的最终输出（如 Plan 调整后的计划），
+                // 后续 Edit 在同一轮继续执行并再次折叠时不能把它当中间过程隐藏。
                 bool isIntermediateAssistant = i != lastAssistantIndex
-                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal);
+                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal)
+                    && !entry.PreserveOnFold;
 
                 // 同轮注入提示（步骤清单、步骤提示、身份边界提示、总结指令等）也必须退出回放：
                 // 它们是 Agent 内部临时指令，只在本轮运行期有效。不隐藏则折叠后的该轮仍残留
@@ -3966,6 +3990,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 保留更宽松的语义：任一方参与重放 / 是易变快照，则合并后仍保留该属性
                 previous.Replay = previous.Replay || current.Replay;
                 previous.IsVolatileSnapshot = previous.IsVolatileSnapshot || current.IsVolatileSnapshot;
+                previous.PreserveOnFold = previous.PreserveOnFold || current.PreserveOnFold;
                 // 结构标记同样合并：「原文 + 总结」合并后仍须被识别为折叠总结，
                 // 「原文 + 注入」合并后仍须被识别为真实用户输入。
                 previous.Kind = MergeEntryKind(previous.Kind, current.Kind);
@@ -4176,6 +4201,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             /// 重放会与重新生成的那份重复，反而破坏前缀。
             /// </summary>
             public bool Replay { get; set; } = true;
+
+            /// <summary>
+            /// 同一用户轮次后续再次折叠时是否保留该 assistant 输出。
+            /// 例如 Ask 判断调整计划后，Plan 的最终计划必须保留到 Edit 执行阶段。
+            /// </summary>
+            public bool PreserveOnFold { get; set; }
 
             /// <summary>
             /// 是否为 Agent 内部阶段提示词（如 Plan 的发现/对齐/设计提示词）。

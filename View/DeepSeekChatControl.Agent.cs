@@ -1975,18 +1975,17 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 if (agent == null || manager == null || turnIndex <= 0) return;
 
                 // ── 判定两路子任务是否需要执行（全部在调用线程完成，避免后台线程读 _entries 竞态）──
-                //     整轮尚未结束（存在待继续 Handoff）时不折叠，等链尾那次收尾再做；
+                //     ShowContinueOn 只表示等待用户点击执行，当前规划/调整阶段已经完整结束，
+                //     必须先折叠，否则外层 Ask 的查询过程会一直原样带入后续 Edit 请求。
+                //     Plan 最终输出通过 PreserveOnFold 保留，后续点击执行的增量折叠不会隐藏它；
                 //     待折轮次取「全部仍含工具循环的轮次」而不只当前 turnIndex：
                 //     用户在任务执行中追加引导会开启新轮次，旧轮次若只按当前轮折叠就会永久残留整段工具记录。
                 var foldTargets = new List<(int TurnIndex, string Transcript)>();
-                if (_pendingHandoff == null)
+                foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
                 {
-                    foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
-                    {
-                        string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
-                        if (!string.IsNullOrWhiteSpace(transcript))
-                            foldTargets.Add((pendingTurn, transcript));
-                    }
+                    string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
+                    if (!string.IsNullOrWhiteSpace(transcript))
+                        foldTargets.Add((pendingTurn, transcript));
                 }
                 bool runFold = foldTargets.Count > 0;
 
@@ -2524,10 +2523,21 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     string reasoning = agentResponseMsg.ReasoningContent;
                     if (!string.IsNullOrWhiteSpace(content) || !string.IsNullOrWhiteSpace(reasoning))
                     {
+                        // Plan→Edit 需要用户点击“开始执行”：先标记 Plan 最终计划为阶段输出。
+                        // 本回合立即折叠时它作为最后 assistant 保留；点击后 Edit 增量折叠同一轮，
+                        // 该标记保证 Plan 最终输出不会被当作中间工具过程隐藏。
+                        bool preservePlanOutput =
+                            _activeAgent?.Definition.Type == AgentType.Plan
+                            && _pendingHandoff?.ShowContinueOn == true
+                            && _pendingHandoff.TargetAgent == AgentType.Edit;
                         _contextManager.AddAssistantMessage(
-                            string.IsNullOrWhiteSpace(content) ? null : content);
+                            string.IsNullOrWhiteSpace(content) ? null : content,
+                            reasoningContent: null,
+                            toolCalls: null,
+                            preserveOnFold: preservePlanOutput);
                         Logger.Info($"[Agent→Context] Agent 响应已添加到上下文 " +
-                            $"(contentLen={content.Length}, displayReasoningChars={reasoning?.Length ?? 0}, apiReasoningWritten=false)");
+                            $"(contentLen={content.Length}, displayReasoningChars={reasoning?.Length ?? 0}, " +
+                            $"apiReasoningWritten=false, preserveOnFold={preservePlanOutput})");
                     }
                 }
 
