@@ -30,7 +30,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
         private async Task<SkillDiscoveryResult> DiscoverSkillsForCurrentSolutionAsync(bool forceRefresh = false)
         {
             _skillService ??= SkillService.Instance;
-            _skillDiscoveryResult = await _skillService.DiscoverSkillsAsync(_solutionPath, forceRefresh);
+            string? solutionPath = _solutionPath;
+            var skillService = _skillService;
+            // SkillService 内部主要是同步目录枚举与文件读取；显式切线程池，避免启动扫描阻塞 UI。
+            _skillDiscoveryResult = await Task.Run(
+                () => skillService.DiscoverSkillsAsync(solutionPath, forceRefresh)).ConfigureAwait(true);
             if (forceRefresh)
                 RefreshSkillContextIfInitialized();
             return _skillDiscoveryResult;
