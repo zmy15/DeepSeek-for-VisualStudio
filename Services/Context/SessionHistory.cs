@@ -47,6 +47,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
                 throw new System.ArgumentNullException(nameof(entry));
 
             _entries.Add(entry);
+            Version++;
             EstimatedTokens += tokenDelta;
         }
 
@@ -65,6 +66,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
                 throw new System.ArgumentNullException(nameof(entry));
 
             _entries.Insert(index, entry);
+            Version++;
             EstimatedTokens += tokenDelta;
         }
 
@@ -83,6 +85,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
                 return;
 
             _entries.RemoveRange(index, count);
+            Version++;
             EstimatedTokens += tokenDelta;
         }
 
@@ -94,6 +97,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         internal void RemoveAt(int index, int tokenDelta = 0)
         {
             _entries.RemoveAt(index);
+            Version++;
             EstimatedTokens += tokenDelta;
         }
 
@@ -105,6 +109,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         internal void ClearEntries()
         {
             _entries.Clear();
+            Version++;
             EstimatedTokens = 0;
         }
 
@@ -115,11 +120,71 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         /// <param name="delta">增量；追加内容为正，截断内容为负。</param>
         internal void AddEstimatedTokens(int delta) => EstimatedTokens += delta;
 
+        /// <summary>
+        /// 开启或关闭指定条目的历史重放，并同步完成 Token 记账。
+        /// </summary>
+        /// <param name="index">目标条目下标（0 基）。</param>
+        /// <param name="replay">true 表示参与重放；false 表示退出重放（折叠隐藏、对账脚手架等）。</param>
+        /// <param name="tokenDelta">
+        /// Token 增量：退出重放时传该条目估算值的相反数，重新进入重放时传正值。
+        /// 传 0 表示调用方随后会用整体重算覆盖本值。
+        /// </param>
+        /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="index"/> 越界。</exception>
+        /// <remarks>
+        /// Replay 决定条目是否进入请求序列，改变它必须同步预算：
+        /// 退出重放却不扣减会让使用率虚高、提前触发压缩；漏加则低估、压缩迟迟不触发。
+        /// </remarks>
+        internal void SetReplayEnabled(int index, bool replay, int tokenDelta = 0)
+        {
+            if (index < 0 || index >= _entries.Count)
+                throw new System.ArgumentOutOfRangeException(nameof(index));
+
+            var entry = _entries[index];
+            // 已是目标状态时不再记账：同一条目被重复处理时会传入相同增量，不去重会重复扣减
+            if (entry.Replay == replay)
+                return;
+
+            entry.Replay = replay;
+            Version++;
+            EstimatedTokens += tokenDelta;
+        }
+
+        /// <summary>
+        /// 改写指定条目的文本内容，并同步完成 Token 记账。
+        /// </summary>
+        /// <param name="index">目标条目下标（0 基）。</param>
+        /// <param name="content">新的文本内容。</param>
+        /// <param name="tokenDelta">
+        /// 本次改写带来的 Token 增量（新内容估算值 - 旧内容估算值）。
+        /// 传 0 表示调用方随后会用整体重算覆盖本值。
+        /// </param>
+        /// <exception cref="System.ArgumentOutOfRangeException"><paramref name="index"/> 越界。</exception>
+        /// <remarks>
+        /// 用于「条目内容被改写、列表结构不变」的场景（如增量折叠把新总结并入既有总结条目）：
+        /// 内容变长会改变预算，绕过本方法直接写 <c>Content</c> 会留下错误的估算值。
+        /// </remarks>
+        internal void UpdateEntryContent(int index, string? content, int tokenDelta = 0)
+        {
+            if (index < 0 || index >= _entries.Count)
+                throw new System.ArgumentOutOfRangeException(nameof(index));
+
+            _entries[index].Content = content;
+            Version++;
+            EstimatedTokens += tokenDelta;
+        }
+
         /// <summary>全部压缩摘要的只读视图。</summary>
         internal IReadOnlyList<CompressedTurnSummary> CompressedSummaries => _summaries;
 
         /// <summary>条目总数。</summary>
         internal int EntryCount => _entries.Count;
+
+        /// <summary>
+        /// 条目集合的写入版本号：结构或内容一旦变化就自增。
+        /// 供调用方的派生索引（如已折叠轮次表）判断缓存是否失效，
+        /// 避免为了确认失效而逐条扫描整个历史。
+        /// </summary>
+        internal int Version { get; private set; }
 
         /// <summary>下一个待分配的条目 ID，单调递增。</summary>
         internal long NextEntryId { get; set; }
@@ -186,6 +251,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         internal void ReplaceEntries(IEnumerable<ConversationContextManager.ContextEntry>? entries)
         {
             _entries.Clear();
+            Version++;
             if (entries != null)
                 _entries.AddRange(entries);
         }
@@ -201,6 +267,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Context
         {
             _entries.Clear();
             _summaries.Clear();
+            Version++;
             NextEntryId = 0;
             LastCompressedEntryId = 0;
             CurrentTurnIndex = 0;

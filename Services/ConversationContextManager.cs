@@ -159,8 +159,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <summary>上下文压缩服务（可选注入）</summary>
         private ContextCompressorService? _compressor;
 
-        /// <summary>压缩标记：是否正在压缩中</summary>
+        /// <summary>压缩标记：是否正在压缩中（供 UI 与状态查询用；互斥由 <see cref="_compressionGate"/> 保证）</summary>
         private bool _isCompressing;
+
+        /// <summary>
+        /// 压缩临界区互斥闸门：压缩会移除并重排 _entries，期间不允许折叠等其它写入。
+        /// 用信号量而不是布尔标记：布尔标记只能让调用方放弃，折叠总结会被静默丢弃，
+        /// 调用方也无法区分「无需折叠」与「稍后重试」。
+        /// </summary>
+        private readonly SemaphoreSlim _compressionGate = new(1, 1);
+
+        /// <summary>当前持有压缩闸门的线程 ID；0 表示无人持有。用于避免同线程重入自死锁。</summary>
+        private int _compressionGateOwnerThreadId;
+
+        /// <summary>折叠等待压缩闸门释放的最长毫秒数；超时则本次折叠放弃并记录告警。</summary>
+        private const int CompressionGateWaitTimeoutMs = 30_000;
 
         /// <summary>
         /// 压缩状态变化事件：参数为“是否正在压缩”和当前上下文使用率（0~100）。
@@ -188,6 +201,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         //     目标 Agent 可调用 BuildApiMessagesUpToSnapshot() 仅包含边界前的历史，
         //     使前缀缓存跨 Agent 切换时仍能命中。
         //     null = 未设置快照（正常会话模式）。
+
+        /// <summary>
+        /// 已折叠轮次的快速索引：Key = 轮次序号，Value = 该轮折叠总结条目的下标。
+        /// 由 <see cref="GetFoldedTurnIndexMap"/> 惰性构建，跟随 <see cref="SessionHistory.Version"/> 失效。
+        /// </summary>
+        private Dictionary<int, int>? _foldedTurnIndexMap;
+
+        /// <summary>上述索引构建时对应的 <see cref="SessionHistory.Version"/>；不一致即视为失效</summary>
+        private int _foldedTurnIndexMapVersion = -1;
 
         /// <summary>缓存边界快照：应在 Handoff 前由源 Agent 设置</summary>
         private int? _cacheSnapshotEntryIndex;
@@ -225,6 +247,32 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             Logger.Info($"[ContextManager]  缓存边界快照已清除: was at entry {_cacheSnapshotEntryIndex}");
             _cacheSnapshotEntryIndex = null;
             _cachedDynamicBlock = null;
+        }
+
+        /// <summary>
+        /// 当变化发生在缓存边界快照覆盖的前缀区间内时失效该快照；否则保留。
+        /// </summary>
+        /// <param name="earliestChangedIndex">
+        /// 本次变化受影响的最早条目下标（条目被隐藏、内容被改写、或被插入的位置）。
+        /// </param>
+        /// <remarks>
+        /// <see cref="_cacheSnapshotEntryIndex"/> 的语义是「前 N 条构成冻结前缀」
+        /// （见 <see cref="BuildApiMessagesSnapshot"/> 的 entryLimit）。
+        /// 只有变化落在 [0, N) 内，前缀内容或下标重排才会改变 → 必须清空；
+        /// 落在 N 及之后（尾部追加新轮次、尾部改写）时前 N 条逐字节不变，
+        /// 前缀缓存仍能命中，因此保留 —— 无条件清空会白丢本可复用的缓存延续点。
+        /// </remarks>
+        private void InvalidateCacheSnapshotIfPrefixAffected(int earliestChangedIndex)
+        {
+            if (!_cacheSnapshotEntryIndex.HasValue)
+                return;
+
+            // 变化全在边界之后：冻结前缀未受影响，保留快照以继续复用缓存
+            if (earliestChangedIndex >= _cacheSnapshotEntryIndex.Value)
+                return;
+
+            Logger.Info($"[ContextManager] 缓存边界内条目发生变化 (earliest={earliestChangedIndex}, boundary={_cacheSnapshotEntryIndex})，清除缓存边界快照");
+            _cacheSnapshotEntryIndex = null;
         }
 
         /// <summary>获取当前对话轮次数（一个真实用户轮次 = 一轮）</summary>
@@ -481,7 +529,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string? Name = null,
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
-            bool Replay = true)
+            bool Replay = true,
+            ContextEntryKind Kind = ContextEntryKind.Unknown)
         {
             return new ContextEntry
             {
@@ -500,6 +549,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex = TurnIndex,
                 IsVolatileSnapshot = IsVolatileSnapshot,
                 Replay = Replay,
+                // 未显式指定时在写入侧推断一次：读取侧的折叠/注入判定只消费 Kind，
+                // 不再反复解释内容（哨兵字符串与 UI 文案都会随版本变化）。
+                Kind = Kind != ContextEntryKind.Unknown
+                    ? Kind
+                    : ResolveEntryKind(Role, Content, MultimodalContent, IsVolatileSnapshot),
             };
         }
 
@@ -524,6 +578,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="TurnIndex">归属轮次。</param>
         /// <param name="IsVolatileSnapshot">是否为易变上下文快照。</param>
         /// <param name="Replay">是否参与历史重放。</param>
+        /// <param name="Kind">条目结构标记；未知时由写入侧按角色与内容推断。</param>
         /// <returns>条目合法并已构造时返回 <c>true</c>；被不变量拒绝时返回 <c>false</c>。</returns>
         private bool TryCreateEntry(out ContextEntry? Entry,
             string Role,
@@ -536,7 +591,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string? Name = null,
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
-            bool Replay = true)
+            bool Replay = true,
+            ContextEntryKind Kind = ContextEntryKind.Unknown)
         {
             Entry = null;
 
@@ -567,9 +623,119 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 Name: Name,
                 TurnIndex: TurnIndex,
                 IsVolatileSnapshot: IsVolatileSnapshot,
-                Replay: Replay);
+                Replay: Replay,
+                Kind: Kind);
 
             return true;
+        }
+
+        /// <summary>
+        /// 在写入时一次性推断条目的结构角色标记。
+        /// </summary>
+        /// <param name="Role">消息角色。</param>
+        /// <param name="Content">文本内容。</param>
+        /// <param name="MultimodalContent">多模态内容块（内容为空时取首个文本块）。</param>
+        /// <param name="IsVolatileSnapshot">调用方是否已声明该条目为易变快照。</param>
+        /// <returns>该条目应带的结构标记；无法归类（如无文本的空壳条目）时返回 <see cref="ContextEntryKind.Unknown"/>。</returns>
+        /// <remarks>
+        /// 判定集中在这一处，读取侧只消费结果。原先注入/折叠判定散落在读取路径上，
+        /// 每条请求都要重新解释内容，且依赖「本轮用户需求」这类本地化文案 ——
+        /// 文案一改或资源缺失，判定就静默失效，折叠后的回放里会残留轮内注入。
+        /// </remarks>
+        private ContextEntryKind ResolveEntryKind(
+            string Role,
+            string? Content,
+            List<ChatContentPart>? MultimodalContent,
+            bool IsVolatileSnapshot)
+        {
+            if (IsVolatileSnapshot)
+                return ContextEntryKind.VolatileSnapshot;
+
+            if (string.Equals(Role, "assistant", StringComparison.Ordinal))
+                return ContextEntryKind.Assistant;
+
+            if (string.Equals(Role, "tool", StringComparison.Ordinal))
+                return ContextEntryKind.ToolResult;
+
+            if (string.Equals(Role, "system", StringComparison.Ordinal))
+            {
+                // volatile 快照除显式声明外还会以内容形态出现（对账补写的易变块），
+                // 这类必须与「轮内注入」区分：它要在历史里占位以保护前缀缓存。
+                return IsVolatileSnapshotContent(Content)
+                    ? ContextEntryKind.VolatileSnapshot
+                    : ContextEntryKind.SystemPrompt;
+            }
+
+            if (string.Equals(Role, "user", StringComparison.Ordinal))
+            {
+                string? text = Content;
+                if (string.IsNullOrEmpty(text) && MultimodalContent is { Count: > 0 })
+                    text = MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
+
+                // 空壳条目由回放构建时统一跳过，不归类
+                if (string.IsNullOrWhiteSpace(text))
+                    return ContextEntryKind.Unknown;
+
+                // 折叠总结条目本身不是注入：增量折叠时它已存在且参与回放，必须保留
+                if (text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+                    return ContextEntryKind.FoldedTurnSummary;
+
+                // 真实用户原文在落库时就带「本轮用户需求」前缀（AddUserMessage 写入），
+                // 无前缀者只能是 Agent 注入的步骤清单/步骤提示/总结指令等。
+                string prefix = LocalizationService.Instance["system.agent.currentUserQuestionPrefix"];
+                if (string.IsNullOrWhiteSpace(prefix))
+                    return ContextEntryKind.UserInput;
+
+                return text!.Trim().StartsWith(prefix, StringComparison.Ordinal)
+                    ? ContextEntryKind.UserInput
+                    : ContextEntryKind.TurnInjection;
+            }
+
+            return ContextEntryKind.Unknown;
+        }
+
+        /// <summary>
+        /// 判断条目是否为折叠轮次的总结条目。
+        /// </summary>
+        /// <param name="entry">待判定的条目。</param>
+        /// <returns>true 表示该条目是折叠总结。</returns>
+        private static bool IsFoldedSummaryEntry(ContextEntry entry)
+        {
+            if (entry.Kind == ContextEntryKind.FoldedTurnSummary)
+                return true;
+
+            if (entry.Kind != ContextEntryKind.Unknown)
+                return false;
+
+            // 未标 Kind 的历史条目（旧快照刚恢复、尚未补标）退化为内容判定。
+            // 用 Contains 而非 StartsWith：恢复时相邻 user 会被合并成一条，
+            // 总结前缀不再位于开头；若坚持 StartsWith，该轮会被判成未折叠。
+            return !string.IsNullOrEmpty(entry.Content)
+                && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// 合并相邻同角色条目的结构标记：取语义更保守的一侧。
+        /// </summary>
+        /// <param name="first">前一条目的标记。</param>
+        /// <param name="second">被并入条目的标记。</param>
+        /// <returns>合并后的标记。</returns>
+        /// <remarks>
+        /// 「原文 + 总结」合并后必须仍被识别为折叠总结（回放保留且按总结对待）；
+        /// 「原文 + 注入」合并后必须仍被识别为真实用户输入 —— 与原 StartsWith 判定的结果一致。
+        /// </remarks>
+        private static ContextEntryKind MergeEntryKind(ContextEntryKind first, ContextEntryKind second)
+        {
+            if (first == second) return first;
+            if (first == ContextEntryKind.FoldedTurnSummary || second == ContextEntryKind.FoldedTurnSummary)
+                return ContextEntryKind.FoldedTurnSummary;
+            if (first == ContextEntryKind.VolatileSnapshot || second == ContextEntryKind.VolatileSnapshot)
+                return ContextEntryKind.VolatileSnapshot;
+            if (first == ContextEntryKind.UserInput || second == ContextEntryKind.UserInput)
+                return ContextEntryKind.UserInput;
+            if (first == ContextEntryKind.TurnInjection || second == ContextEntryKind.TurnInjection)
+                return ContextEntryKind.TurnInjection;
+            return first != ContextEntryKind.Unknown ? first : second;
         }
 
         /// <summary>
@@ -751,6 +917,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 lastUserEntry.Content = string.IsNullOrWhiteSpace(lastUserEntry.Content)
                     ? content
                     : lastUserEntry.Content + ConsecutiveSameRoleMergeRule.MergeSeparator + content;
+                // 合并后仍须是「真实用户输入」：上一条可能是注入型提示，被并入后不应再被折叠隐藏
+                lastUserEntry.Kind = MergeEntryKind(lastUserEntry.Kind, ContextEntryKind.UserInput);
 
                 _history.AddEstimatedTokens(EstimateTokens(content));
                 _cachedDynamicBlock = BuildDynamicContextBlock();
@@ -765,7 +933,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     Role: "user",
                     Content: content,
                     MultimodalContent: normalizedMultimodalContent,
-                    TurnIndex: _currentTurnIndex),
+                    TurnIndex: _currentTurnIndex,
+                    // 真实用户输入由本方法统一落库，无需按内容前缀反推
+                    Kind: ContextEntryKind.UserInput),
                 EstimateTokens(content) + EstimateMultimodalTokens(multimodalContent));
 
             // ──  v1.1.11：冻结动态上下文块，确保同轮次内后续API调用
@@ -1220,6 +1390,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 })
                 {
                     var lastSameRoleEntry = _entries[_entries.Count - 1];
+                    lastSameRoleEntry.Kind = MergeEntryKind(
+                        lastSameRoleEntry.Kind,
+                        ResolveEntryKind(msg.Role, msg.Content, msg.MultimodalContent, isVolatile));
 
                     if (!string.IsNullOrWhiteSpace(msg.Content))
                     {
@@ -1322,6 +1495,42 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 取得「已折叠轮次 → 折叠总结条目下标」的映射，按需构建并随历史写入版本失效。
+        /// </summary>
+        /// <returns>映射实例（只读消费，调用方不得修改）。</returns>
+        /// <remarks>
+        /// 折叠判定原本每次调用都要全表扫描，而压缩路径在循环里逐条调用
+        /// （<see cref="IsFoldedTurnEntry"/>），长会话下退化成 O(n²)。
+        /// 映射每个历史版本只重建一次；同一轮取首条命中，
+        /// 与原先 <see cref="FindFoldedTurnSummaryIndex"/> 的返回语义保持一致。
+        /// </remarks>
+        private Dictionary<int, int> GetFoldedTurnIndexMap()
+        {
+            int version = _history.Version;
+            if (_foldedTurnIndexMap != null && _foldedTurnIndexMapVersion == version)
+                return _foldedTurnIndexMap;
+
+            var map = new Dictionary<int, int>();
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || !entry.Replay || entry.TurnIndex <= 0)
+                    continue;
+
+                if (!IsFoldedSummaryEntry(entry))
+                    continue;
+
+                // 同一轮只取首条命中：与原 FindFoldedTurnSummaryIndex 的首个匹配语义一致
+                if (!map.ContainsKey(entry.TurnIndex))
+                    map[entry.TurnIndex] = i;
+            }
+
+            _foldedTurnIndexMap = map;
+            _foldedTurnIndexMapVersion = version;
+            return map;
+        }
+
+        /// <summary>
         /// 查找指定轮次折叠总结条目在 <c>_entries</c> 中的下标。
         /// </summary>
         /// <param name="turnIndex">轮次序号（1-based）。</param>
@@ -1331,21 +1540,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (turnIndex <= 0)
                 return -1;
 
-            for (int i = 0; i < _entries.Count; i++)
-            {
-                var entry = _entries[i];
-                if (entry == null || entry.TurnIndex != turnIndex || !entry.Replay)
-                    continue;
-
-                // 与 IsTurnFolded 保持同一判定：只认参与回放的总结条目
-                if (!string.IsNullOrEmpty(entry.Content)
-                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
-                {
-                    return i;
-                }
-            }
-
-            return -1;
+            return GetFoldedTurnIndexMap().TryGetValue(turnIndex, out int index) ? index : -1;
         }
 
         /// <summary>
@@ -1357,27 +1552,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (turnIndex <= 0) return false;
 
-            for (int i = 0; i < _entries.Count; i++)
-            {
-                var entry = _entries[i];
-                if (entry == null || entry.TurnIndex != turnIndex)
-                    continue;
-
-                // 只认「参与回放」的总结条目：折叠后被隐藏的旧记录不会带这个前缀，
-                // 且要求 Replay 可防止残留的不可见条目被误判为已折叠。
-                // 用 Contains 而非 StartsWith：Restore 时 NormalizeRestoredEntries 会把
-                // 相邻的「user 原文」与「user 总结」合并为一条，总结前缀不再位于开头；
-                // 若坚持 StartsWith，重载后 IsTurnFolded 恒为 false，
-                // 旧文件里的折叠隐藏条目就无法在下次保存时被过滤。
-                if (entry.Replay
-                    && !string.IsNullOrEmpty(entry.Content)
-                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            // 只认「参与回放」的总结条目（由 GetFoldedTurnIndexMap 统一过滤）：
+            // 折叠后被隐藏的旧记录不带总结标记，且要求 Replay 可防止残留的不可见条目被误判为已折叠。
+            return GetFoldedTurnIndexMap().ContainsKey(turnIndex);
         }
 
         /// <summary>
@@ -1388,7 +1565,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <remarks>
         /// 以「所属轮次已存在折叠总结条目」为前提判定，而不是单看 Replay == false：
         /// 对账补写的尾部 system 同样是 Replay == false，若不看轮次会被误伤。
-        /// 这些折叠隐藏条目只在运行期内存中保留用于对账匹配，不随 <see cref="ExportSnapshot"/> 落盘。
+        /// 这些折叠隐藏条目只在运行期内存中保留用于对账匹配，不随 <see cref="ExportSnapshot"/> 落盘 ——
+        /// 因此不会跨会话累积（导出即过滤，恢复后不再存在）。
+        /// 运行期也不做主动清理：<see cref="SyncSentMessagesToHistory"/> 的顺序匹配依赖它们留在原位，
+        /// 删掉会让后续对账把同一段内容当作脱节消息再补写一份，并使已记录的下标（如缓存快照）整体漂移。
         /// </remarks>
         private bool IsFoldedTurnEntry(ContextEntry? entry)
         {
@@ -1455,7 +1635,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <returns>true 表示是注入型提示条目，折叠时应退出回放。</returns>
         private bool IsTurnInjectionEntry(ContextEntry entry)
         {
-            // ── 注入型 user 提示：不带「本轮用户需求」前缀 ──
+            // ── 结构标记优先 ──
+            //     注入与否在写入时已一次性确定（ResolveEntryKind），读取侧不再解释内容：
+            //     UI 文案或哨兵字符串随版本变化时，基于内容的判定会静默失效。
+            if (entry.Kind == ContextEntryKind.TurnInjection)
+                return true;
+
+            if (entry.Kind == ContextEntryKind.FoldedTurnSummary
+                || entry.Kind == ContextEntryKind.UserInput
+                || entry.Kind == ContextEntryKind.VolatileSnapshot)
+                return false;
+
+            // ── 以下为 Kind 未补标的历史数据退化路径（语义与旧实现一致）──
+            //     注入型 user 提示：不带「本轮用户需求」前缀
             //     真实用户原文在落库时就带该前缀（AddUserMessage 写入），无前缀者只能是
             //     Agent 注入的步骤清单/步骤提示/总结指令等。
             if (string.Equals(entry.Role, "user", StringComparison.Ordinal))
@@ -1498,7 +1690,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="turnIndex">轮次序号（1-based）。</param>
         /// <param name="summaryText">由外部 LLM 生成的本轮工具循环总结文本，必须非空白。</param>
         /// <returns>
-        /// true 表示已完成折叠；false 表示无需折叠（该轮无可折叠条目、或当前正在压缩）。
+        /// true 表示已完成折叠；false 表示无需折叠（该轮无可折叠条目）或等待压缩超时（已记录告警）。
         /// </returns>
         /// <exception cref="ArgumentException"><paramref name="summaryText"/> 为 null 或空白时抛出。</exception>
         /// <remarks>
@@ -1515,11 +1707,43 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (string.IsNullOrWhiteSpace(summaryText))
                 throw new ArgumentException("轮次折叠的总结文本不能为空白。", nameof(summaryText));
 
-            // 压缩进行中不改写历史：与 SyncSentMessagesToHistory 的并发保护语义一致，
-            // 避免压缩正在重排 _entries 时下标漂移。
-            if (_isCompressing)
+            // ── 与压缩互斥：压缩会重排 _entries 下标，折叠必须等压缩结束再动 ──
+            //     旧实现遇压缩中直接 return false，调用方无法区分「无需折叠」与「稍后重试」，
+            //     折叠总结被静默丢弃；改为等闸门释放后继续，超时才放弃并告警。
+            //     同线程重入要单独挡：SemaphoreSlim 不可重入，同线程 Wait 会自死锁。
+            if (_compressionGateOwnerThreadId == Environment.CurrentManagedThreadId)
+            {
+                Logger.Warn($"[ContextManager] 当前线程正持有压缩闸门，第 {turnIndex} 轮折叠本次跳过以免自死锁");
                 return false;
+            }
 
+            if (!_compressionGate.Wait(CompressionGateWaitTimeoutMs))
+            {
+                Logger.Warn($"[ContextManager] 压缩长时间未结束，第 {turnIndex} 轮折叠本次放弃（总结未写入历史）");
+                return false;
+            }
+
+            _compressionGateOwnerThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                return FoldTurnToolLoopCore(turnIndex, summaryText);
+            }
+            finally
+            {
+                _compressionGateOwnerThreadId = 0;
+                _compressionGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// <see cref="FoldTurnToolLoop"/> 的核心实现。
+        /// </summary>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <param name="summaryText">本轮工具循环总结文本，必须非空白。</param>
+        /// <returns>true 表示已完成折叠；false 表示该轮无可折叠条目。</returns>
+        /// <remarks>调用方必须已持有 <see cref="_compressionGate"/>。</remarks>
+        private bool FoldTurnToolLoopCore(int turnIndex, string summaryText)
+        {
             // ── 增量折叠：已折叠轮次仍可再次折叠 ──
             //     Handoff 链的后续阶段（如 Edit 步骤）会在同一 TurnIndex 继续追加工具循环与
             //     注入条目（BeginAgentTurn 只换 UI turn id，不调用 AddUserMessage）。
@@ -1533,19 +1757,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return false;
 
             // ── 1. 隐藏工具循环记录（退出回放，保留原文）──
+            //     退出重放的条目不再进入请求序列，必须同步从预算中扣除；
+            //     记账与修改绑在 SessionHistory 的同一次调用内，
+            //     绕过封装直接写字段会漏记，导致 token 预算永久偏高、压缩迟迟不触发。
+            // 本次折叠中最早受影响的条目下标（隐藏条目与后续改写/插入位置的最小者），
+            // 用于判断是否落在缓存边界快照内（见 InvalidateCacheSnapshotIfPrefixAffected）。
+            int earliestAffectedIndex = int.MaxValue;
             foreach (int idx in targetIndexes)
-                _entries[idx].Replay = false;
+            {
+                _history.SetReplayEnabled(idx, false, -EstimateEntryTokens(_entries[idx]));
+                if (idx < earliestAffectedIndex)
+                    earliestAffectedIndex = idx;
+            }
 
             if (existingSummaryIndex >= 0)
             {
                 var existingSummary = _entries[existingSummaryIndex];
                 string incrementSection = FoldedTurnSummaryPrefix + "\n" + summaryText.Trim();
-                existingSummary.Content = string.IsNullOrWhiteSpace(existingSummary.Content)
+                string mergedContent = string.IsNullOrWhiteSpace(existingSummary.Content)
                     ? incrementSection
                     : existingSummary.Content + "\n\n" + incrementSection;
 
-                _cacheSnapshotEntryIndex = null;
-                RecalculateEstimatedTokens();
+                // 内容变长会改变预算：增量随改写一起记账，不再依赖事后整体重算兜底
+                int contentDelta = EstimateTokens(mergedContent) - EstimateTokens(existingSummary.Content);
+                _history.UpdateEntryContent(existingSummaryIndex, mergedContent, contentDelta);
+
+                // 内容改写落在边界内才失效快照；边界之后的尾部改写不影响冻结前缀
+                InvalidateCacheSnapshotIfPrefixAffected(Math.Min(earliestAffectedIndex, existingSummaryIndex));
 
                 Logger.Info($"[ContextManager] 第 {turnIndex} 轮已增量折叠：隐藏 {targetIndexes.Count} 条新增记录，并入总结 {incrementSection.Length} 字");
                 return true;
@@ -1586,17 +1824,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             var summaryEntry = CreateEntry(
                 Role: "user",
                 Content: content,
-                TurnIndex: turnIndex);
+                TurnIndex: turnIndex,
+                Kind: ContextEntryKind.FoldedTurnSummary);
 
-            // tokenDelta 传 0：紧接着用 RecalculateEstimatedTokens 整体重算，避免重复记账。
-            _history.InsertEntry(insertIndex, summaryEntry);
+            // 插入的总结条目要占预算：增量随插入一起记账（被隐藏的条目已在上面按条扣除）。
+            _history.InsertEntry(insertIndex, summaryEntry, EstimateTokens(content));
 
             // ── 3. 同步派生状态 ──
-            //     插入导致条目下标整体后移，缓存边界快照的旧下标语义失效，必须清除。
-            _cacheSnapshotEntryIndex = null;
-
-            // 重算 token 估算：只统计 Replay == true 的条目，被隐藏的工具记录自动退出预算。
-            RecalculateEstimatedTokens();
+            //     插入使该位置之后的条目下标整体后移：只有插入点（或更早的隐藏条目）落在
+            //     缓存边界之内才会破坏冻结前缀，落在边界之后时前 N 条逐字节不变，快照仍可复用。
+            InvalidateCacheSnapshotIfPrefixAffected(Math.Min(earliestAffectedIndex, insertIndex));
 
             Logger.Info($"[ContextManager] 第 {turnIndex} 轮工具循环已折叠：隐藏 {targetIndexes.Count} 条工具记录，插入总结 {content.Length} 字");
             return true;
@@ -1868,8 +2105,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 获取当前上下文条目的真实数量。
         /// </summary>
         /// <remarks>
-        /// 该值专用于需要「<c>_entries</c> 索引」的场景（如 Plan 的历史窗口锚点）。
-        /// 不要用 <see cref="GetFullContext"/> 返回列表的长度代替：后者可能是压缩或投影后的视图，
+        /// 该值专用于需要「<c>_entries</c> 索引」的场景（如 Plan 的历史窗口锚点），属「存储坐标系」。
+        /// 不要用 <see cref="GetFullContext"/> / <see cref="GetConversationHistory"/> 返回列表的长度代替：
+        /// 它们返回的是「回放视图」（已按 <c>Replay == true</c> 过滤，折叠隐藏条目与对账脚手架被剔除），
         /// 与 <c>_entries</c> 不是同一坐标系，用它做索引下限会导致窗口起点越界。
         /// </remarks>
         /// <returns>内部条目列表的当前条数；上下文为空时返回 0。</returns>
@@ -2227,7 +2465,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 Role: "system",
                 Content: snapshot,
                 TurnIndex: turnIndex,
-                IsVolatileSnapshot: true);
+                IsVolatileSnapshot: true,
+                Kind: ContextEntryKind.VolatileSnapshot);
 
             _history.InsertEntry(lastUserIndex, snapshotEntry, EstimateTokens(snapshot));
             return true;
@@ -2325,6 +2564,40 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (entryStartIdx <= 0)
                 return;
 
+            // ── 与折叠互斥：压缩会移除并重排 _entries（下标漂移），期间不允许其它写入 ──
+            if (!_compressionGate.Wait(CompressionGateWaitTimeoutMs))
+            {
+                Logger.Warn("[ContextCompression] 等待压缩闸门超时，本次跳过压缩");
+                return;
+            }
+
+            _compressionGateOwnerThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                CompressEntriesBeforeCore(entryStartIdx, compressionPrefix, targetSummaryTokens);
+            }
+            finally
+            {
+                _compressionGateOwnerThreadId = 0;
+                _compressionGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// <see cref="CompressEntriesBefore"/> 的核心实现。
+        /// </summary>
+        /// <param name="entryStartIdx">压缩边界：下标小于该值的条目都会被移出存储。</param>
+        /// <param name="compressionPrefix">压缩请求复用的完整消息前缀；可为 null。</param>
+        /// <param name="targetSummaryTokens">摘要的目标 Token 预算。</param>
+        /// <remarks>
+        /// 调用方必须已持有 <see cref="_compressionGate"/>：本方法移除条目并追加摘要，
+        /// 与折叠等历史写入互斥，否则下标会漂移。
+        /// </remarks>
+        private void CompressEntriesBeforeCore(
+            int entryStartIdx,
+            IReadOnlyList<ChatApiMessage>? compressionPrefix,
+            int targetSummaryTokens)
+        {
             var entriesToCompress = new List<ContextEntry>();
             // 需要从存储中移除的条目下标（= 区间内除「已折叠条目」外的全部条目）。
             // 折叠条目跳过但原位保留，因此不能用 RemoveRange 整段删除。
@@ -2379,7 +2652,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 RaiseCompressionStateChanged(true);
                 try
                 {
-                    var summary = System.Threading.Tasks.Task.Run(() =>
+                    var summary = WaitCompressionTask(() =>
                         _compressor.CompressTurnsAsync(
                             entriesToCompress,
                             fromTurn,
@@ -2387,7 +2660,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                             compressionPrefix,
                             CancellationToken.None,
                             targetSummaryTokens,
-                            _history.CompressedSummaries.Count > 0)).GetAwaiter().GetResult();
+                            _history.CompressedSummaries.Count > 0));
 
                     // 摘要的唯一写入点是会话存储；压缩器只负责产出。
                     _history.AppendSummary(summary);
@@ -2411,6 +2684,49 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 $"(第 {fromTurn}-{toTurn} 轮, {removedTokens} tokens)，" +
                 $"保留最近 {TurnCount} 轮" +
                 (_compressor == null ? " (无压缩器，直接丢弃)" : ""));
+        }
+
+        /// <summary>
+        /// 在同步调用链上等待压缩摘要任务完成。
+        /// </summary>
+        /// <param name="factory">创建摘要任务的委托；只应被调用一次。</param>
+        /// <returns>摘要任务的返回值。</returns>
+        /// <remarks>
+        /// 请求构建链路是同步 API（<see cref="BuildApiMessagesSnapshot"/> 等），无法整体改为 async，
+        /// 因此摘要生成处必须同步等待。直接在 UI 线程 <c>GetAwaiter().GetResult()</c> 会阻塞消息泵：
+        /// 若异步续体需要回到该线程就会死锁。
+        /// VS 宿主内改用 JoinableTaskFactory.Run —— 它把同步等待变成可泵消息的等待；
+        /// 无 VS 宿主（单元测试 / 工具进程）时 JoinableTaskFactory 不可用，退回线程池执行：
+        /// 线程池线程没有 SynchronizationContext，内部 await 的续体不会排队回调用线程，
+        /// 因此等待不会形成死锁。
+        /// </remarks>
+        private static CompressedTurnSummary WaitCompressionTask(
+            Func<System.Threading.Tasks.Task<CompressedTurnSummary>> factory)
+        {
+            Microsoft.VisualStudio.Threading.JoinableTaskFactory? jtf = null;
+            try
+            {
+                jtf = Microsoft.VisualStudio.Shell.ThreadHelper.JoinableTaskFactory;
+            }
+            catch (Exception ex)
+            {
+                // 非 VS 宿主：ThreadHelper 未初始化，取不到 JTF，退回线程池
+                Logger.Info($"[ContextCompression] JoinableTaskFactory 不可用，压缩改在线程池执行: {ex.GetType().Name}");
+            }
+
+            if (jtf != null)
+            {
+                // 请求构建链路整体是同步 API（BuildApiMessagesSnapshot 等），无法在本方法内换成 await；
+                // 这里是「必须同步」的边界调用（与项目内其他 ThreadHelper.JoinableTaskFactory.Run 用法一致）。
+                return jtf.Run(factory);
+            }
+
+            // 此分支仅在无 VS 宿主的进程里走到（单元测试 / 工具进程）：
+            // Task.Run 的目标线程没有 SynchronizationContext，内部 await 的续体不会排队回调用线程，
+            // 同步等待不会形成经典死锁，因此无需 VSTHRD002 限制。
+#pragma warning disable VSTHRD002
+            return System.Threading.Tasks.Task.Run(factory).GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
         }
 
         private void RaiseCompressionStateChanged(bool isCompressing)
@@ -3148,6 +3464,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <remarks>
         /// 排除 <c>Replay == false</c> 的对账补写条目（子任务提示等脚手架），
         /// 使 UI 展示与轮次语义保持一致；这类内容仍保留在 <c>_entries</c> 中可追溯。
+        /// <para>
+        /// 返回的是「回放视图」，与 <c>_entries</c> 不是同一套下标坐标系：
+        /// 本列表下标不可回代 <c>_entries</c>，需要条目总数时请用 <see cref="GetEntryCount"/>。
+        /// </para>
         /// </remarks>
         public List<ChatApiMessage> GetConversationHistory()
         {
@@ -3172,6 +3492,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// 它们由请求构建器在每次请求时按需重新生成，语义不会丢失；
         /// 若写入持久化，恢复时无法区分其「不重放」属性，会被当成历史重放，反而污染后续请求。
         /// 这类内容在本次会话内仍完整保留在 <c>_entries</c> 中，可经 <see cref="GetDebugSummary"/> 追溯。
+        /// <para>
+        /// 返回的是「回放视图」，与 <c>_entries</c> 不是同一套下标坐标系：
+        /// 本列表长度小于 <see cref="GetEntryCount"/>（隐藏条目已剔除），
+        /// 不可用本列表下标回代 <c>_entries</c>。
+        /// </para>
         /// </remarks>
         public List<ChatApiMessage> GetFullContext()
         {
@@ -3266,11 +3591,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             foreach (var entry in _history.Entries)
             {
                 if (entry == null || !entry.Replay || entry.TurnIndex <= 0) continue;
-                if (!string.IsNullOrEmpty(entry.Content)
-                    && entry.Content!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
-                {
+                if (IsFoldedSummaryEntry(entry))
                     foldedTurns.Add(entry.TurnIndex);
-                }
             }
 
             foreach (var entry in _history.Entries)
@@ -3316,6 +3638,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             //    发送前的规范化管道已不再处理这四类问题（改由写入不变量与写时合并保证），
             //    但持久化数据可能是旧版本写下的，必须在这里补齐，否则打开旧会话后首个请求即 400。
             NormalizeRestoredEntries(entries);
+            // 旧快照不携带 Kind：按内容一次性补标，此后读取侧判定不再解释内容。
+            ResolveRestoredEntryKinds(entries);
 
             _history.ReplaceEntries(entries);
             _history.ReplaceSummaries(snapshot.CompressedSummaries);
@@ -3448,6 +3772,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 保留更宽松的语义：任一方参与重放 / 是易变快照，则合并后仍保留该属性
                 previous.Replay = previous.Replay || current.Replay;
                 previous.IsVolatileSnapshot = previous.IsVolatileSnapshot || current.IsVolatileSnapshot;
+                // 结构标记同样合并：「原文 + 总结」合并后仍须被识别为折叠总结，
+                // 「原文 + 注入」合并后仍须被识别为真实用户输入。
+                previous.Kind = MergeEntryKind(previous.Kind, current.Kind);
 
                 entries.RemoveAt(i);
                 mergedCount++;
@@ -3458,6 +3785,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 Logger.Info(
                     $"[ContextManager] 旧数据规范化：移除 {removed} 条无效条目、" +
                     $"补 {backfilled} 条 reasoning_content、合并 {mergedCount} 组相邻同角色");
+            }
+        }
+
+        /// <summary>
+        /// 为从持久化数据恢复的条目补写结构标记。
+        /// </summary>
+        /// <param name="entries">已规范化的恢复条目，就地补标。</param>
+        /// <remarks>
+        /// 老快照的 DTO 不携带 Kind，只能按角色与内容推断一次；补齐之后，
+        /// 折叠/注入等读取侧判定只读标记，不再依赖可能随版本变化的内容特征。
+        /// </remarks>
+        private void ResolveRestoredEntryKinds(List<ContextEntry> entries)
+        {
+            foreach (var entry in entries)
+            {
+                if (entry == null || entry.Kind != ContextEntryKind.Unknown)
+                    continue;
+
+                entry.Kind = ResolveEntryKind(entry.Role, entry.Content, entry.MultimodalContent, entry.IsVolatileSnapshot);
             }
         }
 
@@ -3644,6 +3990,36 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             /// 因此需要独立标记，供 UI 历史、标题生成与压缩统计按需排除。
             /// </summary>
             public bool IsInternalStagePrompt { get; set; }
+
+            /// <summary>
+            /// 条目的结构角色标记，在写入时一次性确定。
+            /// 折叠/注入/易变快照等判定只读本字段，不再解释内容 ——
+            /// 内容哨兵字符串与本地化 UI 文案都可能随版本变化，判定会静默失效。
+            /// </summary>
+            public ContextEntryKind Kind { get; set; }
+        }
+
+        /// <summary>
+        /// 上下文条目的结构角色标记。
+        /// </summary>
+        internal enum ContextEntryKind
+        {
+            /// <summary>未归类：空壳条目或尚未补标的历史数据</summary>
+            Unknown = 0,
+            /// <summary>Agent 轮内注入的 user 提示（步骤清单、步骤提示、总结指令等）</summary>
+            TurnInjection = 1,
+            /// <summary>真实用户输入（落库时带「本轮用户需求」前缀）</summary>
+            UserInput = 2,
+            /// <summary>折叠轮次生成并插入历史的 AI 总结条目</summary>
+            FoldedTurnSummary = 3,
+            /// <summary>固化到历史中的易变上下文快照（解决方案 / IDE / Git 易变块）</summary>
+            VolatileSnapshot = 4,
+            /// <summary>普通 system 提示（身份边界提示、路由边界等）</summary>
+            SystemPrompt = 5,
+            /// <summary>assistant 输出</summary>
+            Assistant = 6,
+            /// <summary>工具调用结果</summary>
+            ToolResult = 7,
         }
 
         #endregion
