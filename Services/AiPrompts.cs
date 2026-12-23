@@ -158,6 +158,42 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public static string SessionTitlePromptTemplate => L["session.generateTitlePrompt"];
 
+        /// <summary>
+        /// 本轮工具调用总结 — 子任务 user 提示词模板。
+        /// 追加在完整对话上下文末尾，只陈述整理要求；待整理的工具交互记录由上下文本身携带，
+        /// 从而让请求前缀与主对话保持一致以命中 Prefix Cache。
+        /// </summary>
+        private const string TurnToolLoopSummaryUserPromptTemplate =
+            "请整理从最新一条[本轮用户需求]开始，到当前对话末尾之间助手与工具交互的过程记录。要求：\n" +
+            "1. 以「已执行操作」「获得的关键事实/结果」「遗留事项」三部分分条列出，没有内容的部分可省略；\n" +
+            "2. 侧重保留后续对话需要的事实性信息：文件路径、函数/符号名、ID、关键参数与改动结果；\n" +
+            "3. 不要重复最终答复的结论，不要写建议、评价或客套话；\n" +
+            "4. 使用简短陈述句，直接输出记录正文，不要附加解释。";
+
+        /// <summary>
+        /// 本轮工具调用总结 — 子任务 user 提示词。
+        /// 与记忆提取同构：作为请求尾部 [user] 消息追加在原上下文之后，不进入对话历史。
+        /// </summary>
+        public static string TurnToolLoopSummaryUserPrompt => TurnToolLoopSummaryUserPromptTemplate;
+
+        /// <summary>
+        /// 本轮工具调用总结 — 子任务 system 指令。
+        /// 作为请求尾部 [system] 消息注入，仅约束子任务角色、整理范围与输出形态。
+        /// </summary>
+        public static string TurnToolLoopSummarySystemPrompt => TurnToolLoopSummarySystemPromptText;
+
+        /// <summary>
+        /// 本轮工具调用总结 — 子任务 system 指令正文。
+        /// 明确「只整理从最新一条用户需求到对话末尾的工具交互」，避免模型误把更早轮次或最终答复纳入记录。
+        /// </summary>
+        private const string TurnToolLoopSummarySystemPromptText =
+            "你是内部会话记录整理助手，只输出供后续对话参考的内部工作记录，不是给用户的答复。\n" +
+            "你将看到完整对话上下文（含系统提示、历史轮次与工具调用记录）：\n" +
+            "- 只整理从最新一条[本轮用户需求]开始到当前对话末尾的助手与工具交互过程，不要重述更早轮次；\n" +
+            "- 这份记录将替代原始工具调用记录插入会话历史，务必保留后续对话需要的事实：文件路径、函数/符号名、ID、关键参数与改动结果；\n" +
+            "- 不要重复最终答复的结论，不要写建议、评价或客套话；\n" +
+            "- 直接输出记录正文，不要附加解释，也不要用代码块包裹。";
+
         #endregion
 
         #region Plan Agent Prompts

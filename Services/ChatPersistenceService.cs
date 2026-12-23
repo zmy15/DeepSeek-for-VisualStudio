@@ -55,7 +55,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 TypeInfoResolver = new DefaultJsonTypeInfoResolver
                 {
-                    Modifiers = { RemoveLegacyChatSessionProperties },
+                    Modifiers = { RemoveLegacyChatSessionProperties, RemoveHistoryTreeDataJsonProperty },
                 },
             };
             return options;
@@ -82,6 +82,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     properties.RemoveAt(i);
                 }
+            }
+        }
+
+        /// <summary>
+        /// 从 <see cref="SessionHistorySnapshot"/> 的写盘元数据中移除 <c>treeDataJson</c> 字段：
+        /// 界面显示消息树改由独立 UI 文件承载，主文件不再写出。
+        /// <para>
+        /// 读取仍用 <see cref="JsonOptions"/>（不剔除），旧合体格式文件因此仍可正常读取。
+        /// </para>
+        /// </summary>
+        private static void RemoveHistoryTreeDataJsonProperty(JsonTypeInfo typeInfo)
+        {
+            if (typeInfo.Type != typeof(SessionHistorySnapshot)) return;
+
+            var properties = typeInfo.Properties;
+            for (int i = properties.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(properties[i].Name, "treeDataJson", StringComparison.OrdinalIgnoreCase))
+                    properties.RemoveAt(i);
             }
         }
 
@@ -120,6 +139,88 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             return StoragePaths.ProjectFilePath(BaseDir, solutionPath);
         }
 
+        /// <summary>
+        /// 由主文件路径派生对应的 UI 文件路径（<c>&lt;hash&gt;.json</c> → <c>&lt;hash&gt;.ui.json</c>）。
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径（与主文件同目录、同哈希规则）。</param>
+        /// <returns>UI 文件的绝对路径。</returns>
+        internal static string GetUiStoragePath(string? solutionPath)
+        {
+            string mainPath = GetStoragePath(solutionPath);
+            return Path.ChangeExtension(mainPath, ".ui.json");
+        }
+
+        /// <summary>
+        /// 从会话集合中提取界面树写入 UI 容器。
+        /// </summary>
+        /// <param name="sessions">待持久化的会话集合。</param>
+        /// <returns>UI 文件内容；无任何 treeDataJson 时返回 null，表示无界面树数据。</returns>
+        private static UiContainer? BuildUiContainer(IEnumerable<ChatSession>? sessions)
+        {
+            if (sessions == null) return null;
+
+            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var session in sessions)
+            {
+                if (session == null || string.IsNullOrEmpty(session.Id)) continue;
+
+                // EffectiveTreeDataJson 同时兼容新快照字段与旧 ChatSession.TreeDataJson。
+                string? treeJson = session.EffectiveTreeDataJson;
+                if (string.IsNullOrWhiteSpace(treeJson)) continue;
+
+                map[session.Id] = treeJson!;
+            }
+
+            return map.Count == 0 ? null : new UiContainer { Sessions = map };
+        }
+
+        /// <summary>
+        /// 把 UI 文件中的 treeDataJson 按会话 Id 回填到已加载的会话；
+        /// UI 文件不存在或缺失该会话条目时，保持主文件内旧字段值（合体格式兼容）。
+        /// </summary>
+        /// <param name="uiPath">UI 文件路径。</param>
+        /// <param name="sessions">已从主文件加载的会话集合。</param>
+        private static void MergeUiData(string uiPath, List<ChatSession>? sessions)
+        {
+            if (sessions == null || sessions.Count == 0) return;
+            if (!File.Exists(uiPath)) return;
+
+            try
+            {
+                string json = File.ReadAllText(uiPath, Encoding.UTF8);
+                var ui = JsonSerializer.Deserialize<UiContainer>(json, JsonOptions);
+                if (ui?.Sessions == null || ui.Sessions.Count == 0) return;
+
+                int merged = 0;
+                foreach (var session in sessions)
+                {
+                    if (session == null || string.IsNullOrEmpty(session.Id)) continue;
+                    if (!ui.Sessions.TryGetValue(session.Id, out string? treeJson)) continue;
+                    if (string.IsNullOrWhiteSpace(treeJson)) continue;
+
+                    if (session.History != null)
+                    {
+                        session.History.TreeDataJson = treeJson;
+                    }
+                    else
+                    {
+                        // 旧格式会话（History 尚未惰性迁移）：回填到旧字段，
+                        // 保持 EffectiveTreeDataJson 与 UpgradeLegacyHistory 语义不变。
+                        session.TreeDataJson = treeJson;
+                    }
+                    merged++;
+                }
+
+                if (merged > 0)
+                    Logger.Info($"[会话] 已从 UI 文件合并 {merged} 个会话的界面树 ← {Path.GetFileName(uiPath)}");
+            }
+            catch (Exception ex)
+            {
+                // UI 文件损坏或不可读时保持主文件内旧 treeDataJson（若有），不阻断会话加载
+                Logger.Warn($"[会话] 读取 UI 文件失败，回退主文件内的 treeDataJson: {ex.Message}");
+            }
+        }
+
         #region Public Methods - Session Level
 
         /// <summary>
@@ -145,6 +246,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (container != null)
                 {
                     container.SolutionPath = solutionPath ?? "(unsaved)";
+
+                    // ── 界面消息树独立 UI 文件：先回填到会话对象，再执行空会话清理 ──
+                    //     清理判定 IsUnusedEmptySession 依赖此时已填充的 TreeDataJson，顺序不可颠倒。
+                    MergeUiData(GetUiStoragePath(solutionPath), container.Sessions);
 
                     // ── 清理 _unsaved.json 中从未使用过的冗余空会话 ──
                     int originalCount = container.Sessions.Count;
@@ -209,6 +314,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 return;
 
             WriteJsonAtomically(filePath, json);
+
+            // ── UI 文件（界面显示消息树）独立落盘：主文件已通过 WriteJsonOptions 剔除 treeDataJson ──
+            if (TrySerializeUiContainer(container, out string uiJson))
+                WriteJsonAtomically(GetUiStoragePath(solutionPath), uiJson);
         }
 
         /// <summary>
@@ -240,11 +349,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (!TrySerializeContainer(container, filePath, out string json))
                 return;
 
+            // ── UI 文件（界面显示消息树）也走同一后台队列 ──
+            //     队列以文件路径为键，按文件合并 + 统一 debounce；FlushBackgroundWrites 会一并刷写。
+            bool hasUiJson = TrySerializeUiContainer(container, out string uiJson);
+            string uiPath = GetUiStoragePath(solutionPath);
+
             bool needStartLoop;
             lock (_pendingWriteLock)
             {
                 // 覆盖旧值即为合并：同一文件只有最后一个状态有意义
                 _pendingWrites[filePath] = json;
+                if (hasUiJson)
+                    _pendingWrites[uiPath] = uiJson;
                 _writeGeneration++;
                 needStartLoop = !_writeLoopRunning;
                 if (needStartLoop)
@@ -364,6 +480,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 序列化 UI 文件内容（界面消息树）。无任何界面树时写出空容器，
+        /// 以覆盖可能残留的旧 UI 文件，避免已删除会话的界面树被重新读回。
+        /// </summary>
+        /// <param name="container">待保存的会话容器。</param>
+        /// <param name="uiJson">序列化结果；失败时为空字符串。</param>
+        /// <returns>序列化是否成功。</returns>
+        private static bool TrySerializeUiContainer(SessionsContainer container, out string uiJson)
+        {
+            uiJson = string.Empty;
+            try
+            {
+                var ui = BuildUiContainer(container.Sessions) ?? new UiContainer();
+                uiJson = JsonSerializer.Serialize(ui, WriteJsonOptions);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"[会话] UI 文件序列化失败: {ex.Message}", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 原子写：先写同目录临时文件，再替换正式文件。
         /// <para>
         /// 直接在目标文件上覆盖写，一旦进程在写盘途中被强杀就会留下半截 JSON，
@@ -423,6 +562,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     File.Delete(filePath);
                     Logger.Info($"会话文件已删除: {Path.GetFileName(filePath)}");
+                }
+
+                // 同步删除对应的 UI 文件（界面显示消息树），保持双文件成对清理。
+                var uiPath = GetUiStoragePath(solutionPath);
+                if (File.Exists(uiPath))
+                {
+                    File.Delete(uiPath);
+                    Logger.Info($"会话 UI 文件已删除: {Path.GetFileName(uiPath)}");
                 }
             }
             catch (Exception ex)
@@ -608,7 +755,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         {
             if (session == null) return true;
 
-            // 新格式：快照中已有条目或树 → 使用过
+            // 新格式：快照中已有条目或树 → 使用过。
+            // 界面树在 LoadSessions 时已从独立 UI 文件合并回 History.TreeDataJson，
+            // 因此这里的 TreeDataJson 判定同时覆盖双文件格式与旧合体格式。
             var history = session.History;
             if (history != null)
             {
@@ -639,6 +788,22 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <c>reasoning_content</c>。该字段在后续请求中仍需逐条原样回传，
         /// 不应因持久化加载而被裁剪。
         /// </summary>
+        #endregion
+
+        #region UI 文件（界面消息树）独立落盘
+
+        /// <summary>
+        /// UI 文件（&lt;hash&gt;.ui.json）的序列化容器，按会话 Id 存放界面消息树。
+        /// </summary>
+        internal sealed class UiContainer
+        {
+            /// <summary>UI 文件格式版本号。</summary>
+            public int SchemaVersion { get; set; } = 1;
+
+            /// <summary>会话 Id → 界面消息树 JSON（ConversationTree 序列化结果）的映射。</summary>
+            public Dictionary<string, string> Sessions { get; set; } = new();
+        }
+
         #endregion
     }
 }

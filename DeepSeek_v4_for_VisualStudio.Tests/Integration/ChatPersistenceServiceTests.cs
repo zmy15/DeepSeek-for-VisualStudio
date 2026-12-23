@@ -209,7 +209,8 @@ public class ChatPersistenceServiceTests
                 .Which.Summary.Should().Be("legacy-summary");
             snapshot.TreeDataJson.Should().Be("{\"nodes\":[]}");
 
-            // 2) 再保存：ChatSession 上的旧字段不再写出，新快照里同名的新字段必须照常写出
+            // 2) 再保存：ChatSession 上的旧字段不再写出；
+            //    主文件也不再写界面树，界面树改由独立 UI 文件承载。
             session.History = snapshot;
             ChatPersistenceService.SaveSessions(testPath, loaded);
 
@@ -222,7 +223,16 @@ public class ChatPersistenceServiceTests
 
             var historyElement = sessionElement.GetProperty("history");
             historyElement.TryGetProperty("compressedSummaries", out _).Should().BeTrue();
-            historyElement.TryGetProperty("treeDataJson", out _).Should().BeTrue();
+            historyElement.TryGetProperty("treeDataJson", out _).Should().BeFalse("主文件不再写出 treeDataJson");
+
+            // UI 文件按会话 Id 保存界面树
+            var uiPath = ChatPersistenceService.GetUiStoragePath(testPath);
+            File.Exists(uiPath).Should().BeTrue();
+            using var uiDocument = JsonDocument.Parse(File.ReadAllText(uiPath, Encoding.UTF8));
+            uiDocument.RootElement.GetProperty("sessions")
+                .GetProperty("legacy-session")
+                .GetString()
+                .Should().Be("{\"nodes\":[]}");
         }
         finally
         {
@@ -234,6 +244,75 @@ public class ChatPersistenceServiceTests
     /// 会话 JSON 必须是 UTF-8 无 BOM，并保留中文原文。
     /// 这样标准 JSON 工具可直接解析，也不会因 \uXXXX 展开显著放大文件。
     /// </summary>
+    /// <summary>
+    /// 双文件落盘：主文件不再写出 history.treeDataJson，
+    /// 界面树按会话 Id 写入 &lt;hash&gt;.ui.json；重新加载后通过 UI 文件还原。
+    /// </summary>
+    [Fact]
+    public void SaveSessions_WritesMainWithoutTreeData_AndUiFileWithTree()
+    {
+        var testPath = string.Format(@"F:\TestData\UiSplit{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
+        var uiPath = ChatPersistenceService.GetUiStoragePath(testPath);
+        const string treeJson = "{\"activeLeafId\":\"n1\",\"nodes\":[{\"id\":\"n1\"}]}";
+        var original = new SessionsContainer
+        {
+            SolutionPath = testPath,
+            ActiveSessionId = "split-session",
+            Sessions = new List<ChatSession>
+            {
+                new()
+                {
+                    Id = "split-session",
+                    Title = "Split",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto>
+                        {
+                            new() { Role = "user", Content = "你好" },
+                        },
+                        TreeDataJson = treeJson,
+                    },
+                },
+            },
+        };
+
+        try
+        {
+            ChatPersistenceService.SaveSessions(testPath, original);
+
+            // 主文件：ChatSession 与 History 都不再写出 treeDataJson
+            string mainJson = File.ReadAllText(storagePath, Encoding.UTF8);
+            using (var document = JsonDocument.Parse(mainJson))
+            {
+                var sessionElement = document.RootElement.GetProperty("sessions")[0];
+                sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
+                sessionElement.GetProperty("history").TryGetProperty("treeDataJson", out _).Should().BeFalse();
+            }
+
+            // UI 文件：按会话 Id 存放界面树
+            File.Exists(uiPath).Should().BeTrue();
+            string uiJson = File.ReadAllText(uiPath, Encoding.UTF8);
+            using (var uiDocument = JsonDocument.Parse(uiJson))
+            {
+                uiDocument.RootElement.GetProperty("sessions")
+                    .GetProperty("split-session")
+                    .GetString()
+                    .Should().Be(treeJson);
+            }
+
+            // 重新加载：界面树与 API 历史均一致
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
+            var session = loaded.Sessions.Should().ContainSingle().Subject;
+            session.EffectiveTreeDataJson.Should().Be(treeJson);
+            session.History!.Entries.Should().ContainSingle().Which.Content.Should().Be("你好");
+        }
+        finally
+        {
+            ChatPersistenceService.DeleteAllSessions(testPath);
+        }
+    }
+
     [Fact]
     public void SaveSessions_WritesUtf8WithoutBomAndKeepsChineseLiterals()
     {

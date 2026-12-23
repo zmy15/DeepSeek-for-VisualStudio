@@ -143,6 +143,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             ResetConversationElapsedTimer();
             ResetActiveAgentToAsk();
             _builtInToolService?.ResetConversationState();
+            ResetSyncedBranchKey();
 
             // ── 初始化新树 ──
             _tree = new ConversationTree();
@@ -173,6 +174,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _builtInToolService.CurrentSessionId = _activeSession?.Id;
             _builtInToolService.CurrentSolutionPath = _solutionPath;
             _builtInToolService.ResetConversationState();
+            // 服务侧分支键已随 ResetConversationState 清空，控件侧同步清空避免下次误判「未变化」
+            ResetSyncedBranchKey();
         }
 
         /// <summary>
@@ -763,6 +766,128 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 model: model,
                 thinkingEnabled: false,
                 includeTools: false);
+        }
+
+        /// <summary>
+        /// 使用当前 Agent 的补全通道发起一次子任务总结调用（结果不落库）。
+        /// <para>
+        /// 消息由调用方通过 <see cref="ConversationContextManager.BuildApiMessagesWithSubTaskPrompt"/> 构建：
+        /// 复用主对话前缀（稳定 system + 动态块 + 完整历史）后追加 [user 提示][system 指令]，
+        /// 与记忆提取同构，从而命中 DeepSeek Prefix Cache；走只读工具循环保持 tool_choice 与工具集
+        /// 与主请求一致，且不传 maxTokens（不限制输出 token）。
+        /// </para>
+        /// </summary>
+        /// <param name="agent">提供 LLM 通道的 Agent 实例（调用其 CallAiWithReadOnlyToolLoopAsync）。</param>
+        /// <param name="messages">已构建好的子任务消息（原上下文 + 尾部提示词）。</param>
+        /// <param name="cancellationToken">超时用取消令牌（调用方配 15 秒）。</param>
+        /// <returns>总结文本；模型返回空或调用失败时返回 null。</returns>
+        private async Task<string?> CallTurnToolLoopSummaryAsync(
+            BaseAgent agent,
+            List<ChatApiMessage> messages,
+            CancellationToken cancellationToken)
+        {
+            if (agent == null || messages == null || messages.Count == 0) return null;
+
+            try
+            {
+                // 与记忆提取一致：保持 tool_choice="auto" 与完整工具集以命中前缀缓存；
+                // 不传 maxTokens 即不限制输出；子任务提示与返回不写入历史
+                string reply = await agent.CallAiWithReadOnlyToolLoopAsync(
+                    messages,
+                    cancellationToken,
+                    temperature: 0.3,
+                    persistToHistory: false);
+                return string.IsNullOrWhiteSpace(reply) ? null : reply.Trim();
+            }
+            catch (OperationCanceledException)
+            {
+                // 超时属预期降级路径：放弃折叠，保留完整工具记录
+                Logger.Warn("[TurnFold] 工具循环总结调用超时，放弃本次折叠");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[TurnFold] 工具循环总结调用失败（放弃本次折叠，保留完整工具记录）: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 把本轮工具循环条目拼成供总结模型使用的纯文本记录。
+        /// </summary>
+        /// <param name="manager">上下文管理器。</param>
+        /// <param name="turnIndex">轮次序号（1-based）。</param>
+        /// <returns>文本记录；无工具循环条目时返回空串。</returns>
+        private static string BuildTurnToolLoopTranscript(ConversationContextManager manager, int turnIndex)
+        {
+            if (manager == null || turnIndex <= 0) return string.Empty;
+
+            const int MaxEntryChars = 500;
+            const int MaxArgsChars = 200;
+
+            var turnEntries = manager.ExportSnapshot().Entries
+                .Where(e => e != null && e.TurnIndex == turnIndex && e.Replay)
+                .ToList();
+            if (turnEntries.Count == 0) return string.Empty;
+
+            // 定位本轮最后一条 assistant（最终输出）：其正文不转录，避免总结重复最终答复
+            int lastAssistantPos = -1;
+            for (int i = turnEntries.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(turnEntries[i].Role, "assistant", StringComparison.Ordinal))
+                {
+                    lastAssistantPos = i;
+                    break;
+                }
+            }
+
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < turnEntries.Count; i++)
+            {
+                var entry = turnEntries[i];
+                if (string.Equals(entry.Role, "assistant", StringComparison.Ordinal))
+                {
+                    if (entry.ToolCalls is { Count: > 0 })
+                    {
+                        foreach (var call in entry.ToolCalls)
+                        {
+                            string toolName = call?.Function?.Name ?? string.Empty;
+                            string args = TruncateForTranscript(call?.Function?.Arguments, MaxArgsChars);
+                            sb.Append("- 调用工具 ").Append(toolName)
+                              .Append("；参数: ").Append(args).Append('\n');
+                        }
+                    }
+                    // 中间 assistant 输出才进入转录（最终 assistant 正文不外泄进总结）
+                    if (i != lastAssistantPos && !string.IsNullOrWhiteSpace(entry.Content))
+                    {
+                        sb.Append("- 助手输出: ")
+                          .Append(TruncateForTranscript(entry.Content, MaxEntryChars))
+                          .Append('\n');
+                    }
+                }
+                else if (string.Equals(entry.Role, "tool", StringComparison.Ordinal))
+                {
+                    string toolName = string.IsNullOrWhiteSpace(entry.Name) ? "tool" : entry.Name;
+                    sb.Append("- 工具结果(").Append(toolName).Append("): ")
+                      .Append(TruncateForTranscript(entry.Content, MaxEntryChars))
+                      .Append('\n');
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
+        /// <summary>
+        /// 截断转录文本片段，超出上限时追加省略号，防止总结 prompt 过大。
+        /// </summary>
+        /// <param name="text">原始文本。</param>
+        /// <param name="maxChars">允许的最大字符数。</param>
+        /// <returns>截断后的文本；null 或空白时返回空串。</returns>
+        private static string TruncateForTranscript(string? text, int maxChars)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+            string trimmed = text.Trim();
+            return trimmed.Length <= maxChars ? trimmed : trimmed.Substring(0, maxChars) + "…";
         }
 
         /// <summary>
@@ -3884,6 +4009,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 ResetActiveAgentToAsk();
                 ResetFileChangeTrackingForConversationSwitch();
                 _builtInToolService?.ResetConversationState();
+                ResetSyncedBranchKey();
 
                 // ── 重置树 ──
                 _tree = new ConversationTree();

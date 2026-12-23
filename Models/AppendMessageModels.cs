@@ -116,10 +116,6 @@ namespace DeepSeek_v4_for_VisualStudio.Models
                 if (item == null || item.State != AppendMessageState.Pending)
                     return false;
 
-                // 引导项只以纯文本插入当前任务的上下文，带附件的消息切到引导会丢图，直接拒绝。
-                if (item.Mode == AppendMessageMode.Queue && item.AttachedFilePaths.Count > 0)
-                    return false;
-
                 item.Mode = item.Mode == AppendMessageMode.Queue
                     ? AppendMessageMode.Guidance
                     : AppendMessageMode.Queue;

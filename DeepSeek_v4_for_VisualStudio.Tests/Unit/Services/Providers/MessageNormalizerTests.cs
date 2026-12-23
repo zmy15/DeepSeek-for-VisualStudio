@@ -169,6 +169,69 @@ namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services.Providers
         }
 
         /// <summary>
+        /// 规则 6：tool 结果出现在声明它的 assistant(tool_calls) 之前时必须移除。
+        /// 对应线上 400：列表中后来虽然存在相同 ID 的 assistant 声明，但发送顺序仍非法。
+        /// </summary>
+        [Fact]
+        public void Rule6_ToolResultBeforeDeclaringAssistant_IsRemoved()
+        {
+            var messages = new List<ChatApiMessage>
+            {
+                User("q"),
+                Tool("c1", "stale-before-declaration"),
+                Assistant("calling", toolCalls: new List<ToolCall> { Call("c1") }),
+                Tool("c1", "fresh-after-declaration"),
+            };
+
+            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+
+            result.Should().ContainSingle(m =>
+                m.Role == "tool"
+                && m.ToolCallId == "c1"
+                && m.Content == "fresh-after-declaration");
+        }
+
+        /// <summary>规则 6：assistant 声明的同批连续多条 tool 结果均合法，必须保留。</summary>
+        [Fact]
+        public void Rule6_ConsecutiveMatchingToolResults_AreKept()
+        {
+            var messages = new List<ChatApiMessage>
+            {
+                User("q"),
+                Assistant(null, toolCalls: new List<ToolCall> { Call("c1"), Call("c2") }),
+                Tool("c1"),
+                Tool("c2"),
+                Assistant("done"),
+            };
+
+            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+
+            result.FindAll(m => m.Role == "tool").Select(m => m.ToolCallId)
+                .Should().Equal("c1", "c2");
+        }
+
+        /// <summary>规则 6：非 tool 消息会结束声明链，之后才出现的同 ID tool 仍属孤立消息。</summary>
+        [Fact]
+        public void Rule6_ToolAfterConversationContinues_IsRemoved()
+        {
+            var messages = new List<ChatApiMessage>
+            {
+                User("q"),
+                Assistant(null, toolCalls: new List<ToolCall> { Call("c1") }),
+                Tool("c1", "valid"),
+                User("next"),
+                Tool("c1", "late-orphan"),
+            };
+
+            var result = Normalize(messages, ChatRequestMode.ToolEnabled);
+
+            result.Should().ContainSingle(m =>
+                m.Role == "tool"
+                && m.ToolCallId == "c1"
+                && m.Content == "valid");
+        }
+
+        /// <summary>
         /// 无工具模式下工具清理规则依然生效：缺失 id 的 tool、孤立 tool、未配对 tool_calls
         /// 都会让上游返回 400，因此与重构前一致地无条件清理。
         /// </summary>

@@ -908,7 +908,7 @@
 	"tool.loadSkill.notFound": "Error: 未找到技能: {0}",
 	"tool.loadSkill.param.name": "技能名称，必须与 available_skills 中列出的名称完全一致。",
 	"tool.loadSkill.resultSummary": "技能指令已加载",
-	"tool.multi_replace_string_in_file.desc": "在同一文件中按顺序执行多次精确替换，比多次调用 replace_string_in_file 更高效。每项含 filePath、oldString、newString 和可选 lineRange；顶层 lineRange 可共享，项内值覆盖它。所有范围会在应用前统一预检，越界直接失败；每次 oldString 必须在范围内唯一。同文件 2 处以上改动用本工具，单处用 replace_string_in_file，跨文件用 apply_patch 或分别调用替换工具。\n【权限】仅 Edit / Build 可用；只读 Agent 需要改代码时用 request_handoff 移交 Edit。",
+	"tool.multi_replace_string_in_file.desc": "在同一文件中按顺序执行多次精确替换，可一次修改多个文件（每项可指向不同 filePath），比多次调用 replace_string_in_file 更高效。每项含 filePath、oldString、newString 和可选 lineRange；顶层 lineRange 可共享，项内值覆盖它。所有范围会按各自目标文件的内容在应用前统一预检，越界直接失败；每次 oldString 必须在范围内唯一。任一替换失败时本批全部回滚，所有文件恢复到替换前状态。同文件多处或跨文件批量改动用本工具，单处用 replace_string_in_file。\n【权限】仅 Edit / Build 可用；只读 Agent 需要改代码时用 request_handoff 移交 Edit。",
 	"tool.readSkillResource.desc": "读取技能资源目录中的文件。只能读取已加载技能指令中列出的路径。",
 	"tool.readSkillResource.disabled": "Error: 该技能不允许模型调用: {0}",
 	"tool.readSkillResource.displayText": "读取技能资源: {0}/{1}",

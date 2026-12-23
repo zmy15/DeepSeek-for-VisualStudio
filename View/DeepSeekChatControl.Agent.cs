@@ -211,6 +211,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 systemPrompt += string.Format(LocalizationService.Instance["system.workspaceInfo"], workspaceRoot);
             }
 
+            // ── 会话恢复场景：Restore 会带回旧的 _fixedSystemPrompt，但快照不存 system prompt 原文，
+            //    _systemPrompt 仍是 null。若不解冻，下面的 SetSystemPrompt 会被冻结守卫忽略，
+            //    随后的 FreezeSystemPrompt 就会用空的 _systemPrompt 重建出残缺前缀
+            //    （丢失角色提示词 / 多 Agent / 持久化记忆 / 工作区信息段）。
+            _contextManager.ResetFrozenSystemPrompt();
+
             _contextManager.SetSystemPrompt(string.IsNullOrWhiteSpace(systemPrompt) ? null : systemPrompt);
 
             try
@@ -1502,6 +1508,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Logger.Error($"[AgentFlow] SyncAgentResponseToTreeAndContextAsync 失败: {ex.Message}", ex);
             }
 
+            // ── 轮次结束：构建一份共享上下文前缀，并发发起「工具循环总结折叠」与「自动记忆提取」──
+            //    历史已定稿（SyncAgentResponseToTreeAndContextAsync 已调用 AddAssistantMessage），
+            //    此处以 fire-and-forget 发起；两路失败/超时在内部静默降级。
+            ScheduleTurnEndSubTasks(
+                _activeAgent,
+                _contextManager,
+                _contextManager.CurrentTurnIndex,
+                allowMemoryExtraction: !parallelMemoryExtractionStarted);
+
             // ── 上下文已无可继续压缩的新内容：等本次完整对话结束后提示切换新对话。──
             if (_activeSession?.Id == workflowSessionId
                 && _contextManager.ConsumeConversationResetNotice())
@@ -1567,10 +1582,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             // ── 记录 Cache 命中率 ──
             CacheUsageLogger.Log(_apiService?.LastUsage);
-
-            // ── 一次回答结束后根据需要自动记录 memory（与 Handoff 路径共用）──
-            if (!parallelMemoryExtractionStarted)
-                TryScheduleAutoMemoryRecord();
 
             // 任务真正结束后立即退出全局运行态注册表；如果一直保留 IsActive=true，
             // 下一轮发送会被 HasAnyActiveRun() 拦截，表现为状态栏“就绪”但无法发消息。
@@ -1938,88 +1949,263 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
-        /// 一次回答结束后调度自动记忆：后台采集本轮问答（最近一条 user 消息 + 当前回答正文），
-        /// 作为「本轮是否有内容可判断」的调度守卫；实际记忆判断请求由 AutoRecordMemoryAsync
-        /// 基于 _contextManager 完整消息历史构建。常规工作流与按钮触发的 Handoff 收尾共用。
+        /// 轮次收尾统一入口：构建一次共享上下文前缀，并发发起「内部会话记录整理（TurnFold）」
+        /// 与「自动记忆提取」两路子任务。
+        /// <para>
+        /// 两路各自 clone 共享前缀后追加不同尾提示，命中同一 Prefix Cache；
+        /// 且各自使用独立 API 客户端，避免并发争用 LastUsage / LastSentMessages / 本地 PrefixCache。
+        /// 任一子任务失败/超时均静默降级，不影响另一路，也不阻塞轮次收尾。
+        /// </para>
         /// </summary>
-        private void TryScheduleAutoMemoryRecord()
+        /// <param name="agent">本轮 Agent 实例（用于类型判定与无法隔离时的回退通道）。</param>
+        /// <param name="manager">该会话的上下文管理器；为 null 时直接返回。</param>
+        /// <param name="turnIndex">本轮轮次序号（1-based）。</param>
+        /// <param name="allowMemoryExtraction">
+        /// 是否允许自动记忆提取；调用方以 parallelMemoryExtractionStarted 判定，
+        /// 避免与 Handoff 路径的并行记忆提取重复触发。
+        /// </param>
+        private void ScheduleTurnEndSubTasks(
+            BaseAgent? agent,
+            ConversationContextManager? manager,
+            int turnIndex,
+            bool allowMemoryExtraction)
         {
-            if (!ShouldRunAutoMemoryExtraction(_activeAgent?.Definition.Type))
-            {
-                Logger.Info("[Memory] Plan 不执行自动记忆提取，已跳过");
-                return;
-            }
-
-            // ── 一次回答结束后根据需要自动记录 memory ──
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    string? lastUserMsg = null;
-                    string? lastAssistantMsg = null;
-                    lock (_lock)
-                    {
-                        if (_agentStreamingMsgIndex >= 0 && _agentStreamingMsgIndex < _messages.Count)
-                        {
-                            lastAssistantMsg = _messages[_agentStreamingMsgIndex].Content;
-                        }
-                        // 向前查找最近的用户消息：只按 Role 判断、找到即停。
-                        // 纯图片/附件轮次的 user 消息 Content 为空，若按非空过滤会跳到更早的旧消息，
-                        // 造成"旧问题 + 新回答"错配记录，故不能用 Content 非空作为继续条件。
-                        for (int i = _agentStreamingMsgIndex - 1; i >= 0; i--)
-                        {
-                            if (_messages[i].Role == "user")
-                            {
-                                lastUserMsg = _messages[i].Content;
-                                break;
-                            }
-                        }
-                    }
-                    // 守卫：纯图片轮次（user 无文本）或无回答内容时跳过本次记录，避免无意义 AI 调用；
-                    // 实际记忆判断内容来自 _contextManager 的完整消息历史，此处仅作调度判定
-                    if (!string.IsNullOrEmpty(lastUserMsg) && !string.IsNullOrEmpty(lastAssistantMsg))
-                    {
-                        await AutoRecordMemoryAsync();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn($"[Memory] 自动记忆记录异常: {ex.Message}");
-                }
-            });
-        }
-
-        /// <summary>
-        /// 基于完整对话上下文判断是否需要将关键信息记录到持久化记忆。
-        /// 消息数组 = 完整 API 历史 + [user 判定指令] + [system 记忆管理助手]（替换/追加末尾 system），
-        /// 由 ConversationContextManager 统一组装；解析 AI 返回的记忆操作指令并执行。
-        /// </summary>
-        private async Task AutoRecordMemoryAsync()
-        {
-            if (_activeAgent == null || _contextManager == null || _memoryService == null) return;
-            if (!ShouldRunAutoMemoryExtraction(_activeAgent.Definition.Type)) return;
-
             try
             {
-                var messages = _contextManager.BuildApiMessagesWithSubTaskPrompt(
-                    AiPrompts.MemoryAutoRecordUserPrompt,
-                    AiPrompts.MemoryAutoRecordSystemPrompt);
+                if (agent == null || manager == null || turnIndex <= 0) return;
 
-                var rawResponse = await _activeAgent.CallAiWithReadOnlyToolLoopAsync(
-                    messages, CancellationToken.None,
-                    reminderAfterFirstToolRound: LocalizationService.Instance["agent.memoryAutoRecordNoMoreToolsAfterToolRound"],
-                    persistToHistory: false);
+                // ── 判定两路子任务是否需要执行（全部在调用线程完成，避免后台线程读 _entries 竞态）──
+                //     整轮尚未结束（存在待继续 Handoff）时不折叠，等链尾那次收尾再做；
+                //     待折轮次取「全部仍含工具循环的轮次」而不只当前 turnIndex：
+                //     用户在任务执行中追加引导会开启新轮次，旧轮次若只按当前轮折叠就会永久残留整段工具记录。
+                var foldTargets = new List<(int TurnIndex, string Transcript)>();
+                if (_pendingHandoff == null)
+                {
+                    foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
+                    {
+                        string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
+                        if (!string.IsNullOrWhiteSpace(transcript))
+                            foldTargets.Add((pendingTurn, transcript));
+                    }
+                }
+                bool runFold = foldTargets.Count > 0;
 
-                await ProcessMemoryDecisionAsync(
-                    rawResponse,
-                    _memoryService!,
-                    _activeSession?.Id,
-                    _solutionPath);
+                // 记忆提取守卫：Plan 不提取、无记忆服务不提取、纯图片轮次/无回答内容不提取
+                bool runMemory = allowMemoryExtraction
+                    && ShouldRunAutoMemoryExtraction(agent.Definition.Type)
+                    && _memoryService != null
+                    && HasAutoMemoryRecordCandidate();
+
+                if (!runFold && !runMemory) return;
+
+                // ── 共享上下文前缀：只构建一次，两路各自 clone 后追加不同尾提示 ──
+                var sharedPrefix = manager.BuildSubTaskSharedPrefix();
+                if (sharedPrefix == null || sharedPrefix.Count == 0) return;
+
+                // ── 每轮各建一份子任务消息：把该轮自己的工具记录附到 user 提示之后 ──
+                //     当前提示词只认「最新一条[本轮用户需求]到对话末尾」，被引导打断的旧轮次
+                //     必须显式带上自己的记录，否则模型只会重复总结最后一轮（总结串台）。
+                var foldJobs = new List<(int TurnIndex, List<ChatApiMessage> Messages)>();
+                foreach (var target in foldTargets)
+                {
+                    string foldUserPrompt = AiPrompts.TurnToolLoopSummaryUserPrompt
+                        + "\n\n本次只整理第 " + target.TurnIndex + " 轮（该轮可能被用户中途引导打断过），不要整理其它轮次。\n"
+                        + "该轮工具交互记录如下：\n"
+                        + target.Transcript;
+                    foldJobs.Add((target.TurnIndex, manager.BuildSubTaskMessagesFromPrefix(
+                        sharedPrefix, foldUserPrompt, AiPrompts.TurnToolLoopSummarySystemPrompt)));
+                }
+                var memoryMessages = runMemory
+                    ? manager.BuildSubTaskMessagesFromPrefix(
+                        sharedPrefix, AiPrompts.MemoryAutoRecordUserPrompt, AiPrompts.MemoryAutoRecordSystemPrompt)
+                    : null;
+
+                // 在调用线程捕获记忆归属信息，避免后台线程读取易变字段
+                var memoryService = _memoryService;
+                string? sessionId = _activeSession?.Id;
+                string? solutionPath = _solutionPath;
+
+                // ── 为每一路创建独立 API 客户端：并发调用不共用同一 provider 实例 ──
+                var foldApi = runFold ? CreateIsolatedSubTaskApiService() : null;
+                var memoryApi = runMemory ? CreateIsolatedSubTaskApiService() : null;
+
+                // 任一路无法建立隔离客户端时，退回「同一后台任务内串行执行」：
+                // 避免两路并发共用同一个 provider 争用状态（仅在缺少配置/API Key 时发生）
+                if ((runFold && foldApi == null) || (runMemory && memoryApi == null))
+                {
+                    foldApi?.Dispose();
+                    memoryApi?.Dispose();
+                    _ = Task.Run(async () =>
+                    {
+                        // 多轮折叠串行执行：FoldTurnToolLoop 走压缩闸门互斥，避免并发写历史
+                        foreach (var job in foldJobs)
+                            await RunTurnFoldSubTaskAsync(agent, job.Messages, manager, job.TurnIndex).ConfigureAwait(false);
+                        if (runMemory && memoryMessages != null)
+                            await RunMemoryExtractionSubTaskAsync(agent, memoryMessages, memoryService, sessionId, solutionPath).ConfigureAwait(false);
+                    });
+                    return;
+                }
+
+                // ── 并发发起：两路各自用独立客户端，互不阻塞 ──
+                if (runFold && foldApi != null && foldJobs.Count > 0)
+                {
+                    var foldAgent = CreateIsolatedSubTaskAgent(foldApi, memoryService);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            // 多轮折叠串行执行：共用同一隔离客户端，避免并发写历史争夺压缩闸门
+                            foreach (var job in foldJobs)
+                                await RunTurnFoldSubTaskAsync(foldAgent, job.Messages, manager, job.TurnIndex).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            foldApi.Dispose();
+                        }
+                    });
+                }
+
+                if (runMemory && memoryApi != null && memoryMessages != null)
+                {
+                    var memoryAgent = CreateIsolatedSubTaskAgent(memoryApi, memoryService);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await RunMemoryExtractionSubTaskAsync(memoryAgent, memoryMessages, memoryService, sessionId, solutionPath).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            memoryApi.Dispose();
+                        }
+                    });
+                }
             }
             catch (Exception ex)
             {
-                Logger.Warn($"[Memory] 自动记忆判断异常: {ex.Message}");
+                Logger.Warn($"[SubTask] 调度轮次收尾子任务失败: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// 执行内部会话记录整理（TurnFold）子任务：调用总结模型，成功后回到主线程折叠本轮工具循环。
+        /// </summary>
+        /// <param name="foldAgent">提供 LLM 通道的 Agent（隔离或回退主通道）。</param>
+        /// <param name="messages">预构建的子任务消息（共享前缀 + TurnFold 尾提示）。</param>
+        /// <param name="manager">该会话的上下文管理器。</param>
+        /// <param name="turnIndex">本轮轮次序号（1-based）。</param>
+        private async Task RunTurnFoldSubTaskAsync(
+            BaseAgent foldAgent,
+            List<ChatApiMessage> messages,
+            ConversationContextManager manager,
+            int turnIndex)
+        {
+            try
+            {
+                if (foldAgent == null || messages == null || messages.Count == 0) return;
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                string? summary = await CallTurnToolLoopSummaryAsync(foldAgent, messages, cts.Token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(summary)) return; // 失败降级：不折叠
+
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (!manager.FoldTurnToolLoop(turnIndex, summary)) return;
+
+                // 折叠后立即更新会话快照并后台落盘；仅当 manager 仍是当前会话的上下文管理器时保存
+                if (ReferenceEquals(_contextManager, manager))
+                    SaveCurrentSession();
+            }
+            catch (Exception ex)
+            {
+                // 任何异常都只放弃折叠，保留完整工具记录（退化为不折叠）
+                Logger.Warn($"[TurnFold] 轮次工具循环折叠异常（保留完整工具记录）: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 执行自动记忆提取子任务：调用判定模型并解析执行记忆操作指令。
+        /// </summary>
+        /// <param name="memoryAgent">提供 LLM 通道的 Agent（隔离或回退主通道）。</param>
+        /// <param name="messages">预构建的子任务消息（共享前缀 + 记忆提取尾提示）。</param>
+        /// <param name="memoryService">持久化记忆服务；为 null 时直接返回。</param>
+        /// <param name="sessionId">当前会话 Id（记忆归属）。</param>
+        /// <param name="solutionPath">当前解决方案路径（记忆归属）。</param>
+        private async Task RunMemoryExtractionSubTaskAsync(
+            BaseAgent memoryAgent,
+            List<ChatApiMessage> messages,
+            IMemoryService? memoryService,
+            string? sessionId,
+            string? solutionPath)
+        {
+            try
+            {
+                if (memoryAgent == null || messages == null || messages.Count == 0) return;
+                if (memoryService == null) return;
+
+                string rawResponse = await memoryAgent.CallAiWithReadOnlyToolLoopAsync(
+                    messages,
+                    CancellationToken.None,
+                    reminderAfterFirstToolRound: LocalizationService.Instance["agent.memoryAutoRecordNoMoreToolsAfterToolRound"],
+                    persistToHistory: false).ConfigureAwait(false);
+
+                await ProcessMemoryDecisionAsync(rawResponse, memoryService, sessionId, solutionPath).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[Memory] 自动记忆提取异常: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 判定本轮是否存在可提取记忆的问答内容：最近一条 user 与当前回答正文均非空。
+        /// <para>纯图片/附件轮次的 user 消息 Content 为空，此时跳过，避免无意义 AI 调用。</para>
+        /// </summary>
+        /// <returns>两段正文均非空时返回 true；否则返回 false。</returns>
+        private bool HasAutoMemoryRecordCandidate()
+        {
+            lock (_lock)
+            {
+                string? lastAssistantMsg = null;
+                string? lastUserMsg = null;
+
+                if (_agentStreamingMsgIndex >= 0 && _agentStreamingMsgIndex < _messages.Count)
+                    lastAssistantMsg = _messages[_agentStreamingMsgIndex].Content;
+
+                // 向前查找最近的用户消息：只按 Role 判断、找到即停。
+                // 纯图片/附件轮次的 user 消息 Content 为空，若按非空过滤会跳到更早的旧消息，
+                // 造成「旧问题 + 新回答」错配记录，故不能用 Content 非空作为继续条件。
+                for (int i = _agentStreamingMsgIndex - 1; i >= 0; i--)
+                {
+                    if (_messages[i].Role == "user")
+                    {
+                        lastUserMsg = _messages[i].Content;
+                        break;
+                    }
+                }
+
+                return !string.IsNullOrEmpty(lastUserMsg) && !string.IsNullOrEmpty(lastAssistantMsg);
+            }
+        }
+
+        /// <summary>
+        /// 为并发子任务创建独立 Agent：绑定传入的隔离 API 客户端，并配置与主流程一致的只读工具集。
+        /// </summary>
+        /// <param name="api">隔离的 API 客户端（由调用方负责释放）。</param>
+        /// <param name="memoryService">记忆服务；两路子任务均保持与主流程一致的注入。</param>
+        /// <returns>配置好的 AskAgent 实例。</returns>
+        private AskAgent CreateIsolatedSubTaskAgent(DeepSeekProvider api, IMemoryService? memoryService)
+        {
+            return new AskAgent(api)
+            {
+                BuiltInTools = _builtInToolService,
+                McpManager = _mcpManager,
+                MemoryService = memoryService,
+                Context = new AgentContext
+                {
+                    SolutionPath = _solutionPath,
+                    CancellationToken = CancellationToken.None,
+                },
+            };
         }
 
         /// <summary>
@@ -2046,7 +2232,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 return false;
 
             var memoryService = _memoryService;
-            var memoryApi = CreateIsolatedMemoryApiService();
+            var memoryApi = CreateIsolatedSubTaskApiService();
             if (memoryApi == null)
             {
                 Logger.Warn("[Memory] 并行记忆提取跳过：无法创建独立 API 服务");
@@ -2135,9 +2321,10 @@ namespace DeepSeek_v4_for_VisualStudio.View
         }
 
         /// <summary>
-        /// 为并行记忆提取创建独立 API 客户端，避免与总结请求竞争 LastUsage / LastSentMessages。
+        /// 为并发子任务创建独立 API 客户端，避免与主请求或其他子任务竞争 LastUsage / LastSentMessages。
         /// </summary>
-        private DeepSeekProvider? CreateIsolatedMemoryApiService()
+        /// <returns>新建的独立客户端；缺少配置或 API Key 时返回 null。</returns>
+        private DeepSeekProvider? CreateIsolatedSubTaskApiService()
         {
             if (_options == null)
                 return null;
@@ -2370,6 +2557,48 @@ namespace DeepSeek_v4_for_VisualStudio.View
             string previousReasoning;
             ChatMessage assistantMessage;
 
+            // ── 附件回显：为引导 user 气泡准备附件引用与图片缩略图 ──
+            var guidanceAttachedPaths = item.AttachedFilePaths;
+            List<string> guidanceAttachedFileNames = new();
+            List<FileParseResult> guidanceAttachedFiles = new();
+            List<string> guidanceImageDataUris = new();
+            List<string> guidanceImageFileNames = new();
+            List<string> guidanceImagePaths = new();
+            List<string> guidancePdfPaths = new();
+            List<string> guidancePresentationPaths = new();
+            if (guidanceAttachedPaths.Count > 0)
+            {
+                guidanceAttachedFileNames = guidanceAttachedPaths
+                    .Select(path => Path.GetFileName(path))
+                    .Where(name => !string.IsNullOrWhiteSpace(name))
+                    .Cast<string>()
+                    .ToList();
+                // 附件正文由模型按需 read_file 读取，这里只为气泡回显建立路径引用
+                guidanceAttachedFiles = FileParserService.CreateFileReferences(guidanceAttachedPaths);
+
+                // 缩略图需要解码 + 重编码，下沉线程池避免卡 UI（与普通发送路径一致）
+                var imageCandidates = guidanceAttachedPaths.Where(OcrService.IsImageFile).ToList();
+                var thumbnailResults = await Task.Run(() => imageCandidates
+                    .Select(path => (Path: path, DataUri: CreateImageThumbnailDataUri(path)))
+                    .ToList());
+                foreach (var (imagePath, dataUri) in thumbnailResults)
+                {
+                    if (string.IsNullOrWhiteSpace(dataUri))
+                    {
+                        Logger.Warn($"[AppendMessage] 引导消息图片缩略图生成失败，跳过: {Path.GetFileName(imagePath)}");
+                        continue;
+                    }
+                    guidanceImageDataUris.Add(dataUri!);
+                    guidanceImageFileNames.Add(Path.GetFileName(imagePath));
+                    guidanceImagePaths.Add(imagePath);
+                }
+
+                guidancePdfPaths = guidanceAttachedPaths.Where(IsPdfFile).ToList();
+                guidancePresentationPaths = guidanceAttachedPaths
+                    .Where(PresentationRenderService.IsPresentationFile)
+                    .ToList();
+            }
+
             lock (_lock)
             {
                 previousIndex = streamingTarget.MessageIndex;
@@ -2407,6 +2636,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     Role = "user",
                     Content = item.Text,
+                    AttachedFileNames = guidanceAttachedFileNames,
+                    AttachedFiles = guidanceAttachedFiles,
+                    AttachedImageDataUris = guidanceImageDataUris,
+                    AttachedImageFileNames = guidanceImageFileNames,
+                    AttachedImagePaths = guidanceImagePaths,
+                    AttachedPdfPaths = guidancePdfPaths,
+                    AttachedPresentationPaths = guidancePresentationPaths,
                     Timestamp = DateTime.Now,
                     AgentType = previousMessage.AgentType,
                 };
@@ -2447,7 +2683,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
             PostStreamEnd(previousIndex, previousContent, previousReasoning);
             _messagesHtml.Append(ChatHtmlService.BuildUserMessageHtml(
                 item.Text,
-                messageIndex: userIndex));
+                guidanceAttachedFiles,
+                userIndex,
+                guidanceImageDataUris,
+                guidanceImageFileNames,
+                guidanceImagePaths));
             _messagesHtml.Append(ChatHtmlService.BuildAssistantMessageHtml(
                 assistantMessage,
                 assistantIndex));

@@ -96,15 +96,35 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 if (Context != null)
                     Context.ToolHistoryInsertIndex = result.Count;
 
-                result.Add(new ChatApiMessage { Role = "system", Content = AiPrompts.HandoffRoleBoundaryPrompt });
+                // ── 身份边界提示：整条链路只保留一份 ──
+                //   连续 Handoff（Ask→Edit→Build）会从复用前缀里继承上一份边界提示，
+                //   若无条件追加，链越长叠加越多（线上请求曾出现 4 份、相邻成对），
+                //   既浪费 token 又稀释该提示的约束力；前缀已有同内容时不再追加。
+                bool hasBoundaryHint = result.Any(m =>
+                    string.Equals(m.Role, "system", StringComparison.Ordinal)
+                    && string.Equals(m.Content, AiPrompts.HandoffRoleBoundaryPrompt, StringComparison.Ordinal));
+                if (!hasBoundaryHint)
+                    result.Add(new ChatApiMessage { Role = "system", Content = AiPrompts.HandoffRoleBoundaryPrompt });
 
-                // ── 身份边界提示固化进 _entries（持久化）──
+                // ── 身份边界提示固化进 _entries（持久化，同样幂等）──
                 //   上述 result 是「发射即焚」的局部列表：只参与本次 API 请求，不回写
                 //   ContextManager，故 GetFullContext()/ApiHistory 都导不出它。重启或切换会话后，
                 //   _entries 里仍保留着带来源 Agent 身份的历史（如「你是一个 Edit Agent」的任务
                 //   提示与工具调用记录），却没有对应的边界提示来中和，模型可能沿用旧身份。
-                //   这里同步写一份到 _entries，使边界提示随会话持久化，重启后仍然生效。
-                Context?.ContextManager?.AddCustomMessage("system", AiPrompts.HandoffRoleBoundaryPrompt);
+                //   这里同步写一份到 _entries，使边界提示随会话持久化，重启后仍然生效；
+                //   历史已有同内容边界提示时跳过，避免重复 Handoff 逐次叠加。
+                var contextManager = Context?.ContextManager;
+                if (contextManager != null && !contextManager.HasSystemMessage(AiPrompts.HandoffRoleBoundaryPrompt))
+                {
+                    // ── 归属当前轮次（不能留默认 -1）──
+                    //   轮次折叠按 TurnIndex 收集目标条目（GetTurnToolLoopEntryIndexes），
+                    //   落库时不传轮次会得到 TurnIndex = -1，永远进不了任何一轮的折叠集合，
+                    //   于是这条一次性轮内注入的 Replay 恒为 true，被后续轮次推到历史中段长期残留。
+                    //   传入当轮次后，折叠时即可经 IsTurnInjectionEntry 正常隐藏。
+                    //   CurrentTurnIndex 无真实轮次时返回 -1，与旧行为一致。
+                    contextManager.AddCustomMessage(
+                        "system", AiPrompts.HandoffRoleBoundaryPrompt, contextManager.CurrentTurnIndex);
+                }
 
                 // ── 不再在 Handoff 分支注入易变上下文块（IDE Context / 工作区快照）──
                 //   易变块只应在「用户发起一次提问」时注入一次：主对话路径由
@@ -361,27 +381,200 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             if (Context?.OnGuidanceTurnRequested != null)
                 await Context.OnGuidanceTurnRequested(guidanceItem).ConfigureAwait(false);
 
-            string guidance = "- " + guidanceItem.Text.Trim()
+            // ── 附件处理：视觉模型直传图片/PDF/PPT，其余附件走路径引用由模型按需 read_file ──
+            var attachedPaths = guidanceItem.AttachedFilePaths;
+            List<ChatContentPart>? visionParts = null;
+            string attachmentReferenceText = string.Empty;
+            if (attachedPaths.Count > 0)
+            {
+                bool isVisionModel = _apiService?.CurrentIsVision == true;
+                var directPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (isVisionModel)
+                {
+                    visionParts = await BuildGuidanceVisionPartsAsync(attachedPaths, directPaths)
+                        .ConfigureAwait(false);
+                }
+
+                // 未直传的附件（非视觉模型，或图片/PDF/PPT 之外的文件）生成路径引用清单
+                var referencePaths = attachedPaths
+                    .Where(path => !directPaths.Contains(path))
+                    .ToList();
+                if (referencePaths.Count > 0)
+                {
+                    var references = FileParserService.CreateFileReferences(referencePaths);
+                    attachmentReferenceText = FileParserService.FormatParseResultsForContext(references);
+                }
+            }
+
+            string trimmedText = guidanceItem.Text.Trim();
+            // 纯图片/纯附件的引导也要注入：没有任何文本时用占位文案，避免模型收到空引导
+            if (string.IsNullOrEmpty(trimmedText))
+            {
+                if (visionParts is not { Count: > 0 } && string.IsNullOrWhiteSpace(attachmentReferenceText))
+                    return toolInsertPos;
+                trimmedText = LocalizationService.Instance.Format(
+                    "chat.uploadedFilesPlaceholder", attachedPaths.Count);
+            }
+
+            string guidance = "- " + trimmedText
                 .Replace("\r\n", "\n")
                 .Replace("\n", "\n  ");
-            if (string.IsNullOrWhiteSpace(guidance))
-                return toolInsertPos;
+            if (!string.IsNullOrWhiteSpace(attachmentReferenceText))
+                guidance = guidance + "\n" + attachmentReferenceText;
 
             string guidanceContent = string.Format(
                 LocalizationService.Instance["system.agent.appendGuidance"],
                 guidance);
-            messages.Insert(toolInsertPos, new ChatApiMessage
+
+            var guidanceMessage = new ChatApiMessage
             {
                 Role = "user",
                 Content = guidanceContent,
-            });
+            };
+            if (visionParts is { Count: > 0 })
+            {
+                // 多模态数组优先于纯文本字段，文本块必须放在数组首位
+                var parts = new List<ChatContentPart>(visionParts.Count + 1)
+                {
+                    new ChatContentPart { Type = "text", Text = guidanceContent },
+                };
+                parts.AddRange(visionParts);
+                guidanceMessage.MultimodalContent = parts;
+            }
+
+            messages.Insert(toolInsertPos, guidanceMessage);
             toolInsertPos++;
             if (Context != null)
                 Context.ToolHistoryInsertIndex = toolInsertPos;
-            Context?.ContextManager?.AddUserMessage(guidanceContent);
+            // 写入历史时同样带上图片块，保证从 ContextManager 重建请求时图片不丢
+            Context?.ContextManager?.AddUserMessage(guidanceContent, visionParts);
 
-            Logger.Info($"[Agent:{Definition.Name}] 已插入 1 条生成中引导消息");
+            Logger.Info($"[Agent:{Definition.Name}] 已插入 1 条生成中引导消息"
+                + (attachedPaths.Count > 0
+                    ? $"（附件 {attachedPaths.Count} 个，直传视觉块 {visionParts?.Count ?? 0} 个）"
+                    : string.Empty));
             return toolInsertPos;
+        }
+
+        /// <summary>
+        /// 为引导消息构建视觉内容块：图片直传 data URI，PDF 与 PPT 逐页渲染为图片。
+        /// 成功直传的附件路径会记入 <paramref name="directPaths"/>，调用方据此跳过路径引用。
+        /// </summary>
+        /// <param name="attachedPaths">引导消息携带的附件路径集合。</param>
+        /// <param name="directPaths">输出：已成功直传为视觉块的附件路径集合。</param>
+        /// <returns>视觉内容块列表；没有任何可用内容时返回 null。</returns>
+        private static async Task<List<ChatContentPart>?> BuildGuidanceVisionPartsAsync(
+            IReadOnlyList<string> attachedPaths,
+            HashSet<string> directPaths)
+        {
+            var parts = new List<ChatContentPart>();
+
+            foreach (string imagePath in attachedPaths.Where(IsVisionGuidanceImage))
+            {
+                var imagePart = TryBuildGuidanceImagePart(imagePath);
+                if (imagePart == null) continue;
+                parts.Add(imagePart);
+                directPaths.Add(imagePath);
+            }
+
+            foreach (string pdf in attachedPaths.Where(IsPdfAttachment))
+            {
+                var pdfParts = await PdfRenderService.BuildPdfVisionPartsAsync(pdf)
+                    .ConfigureAwait(false);
+                if (pdfParts is not { Count: > 0 }) continue;
+                parts.AddRange(pdfParts);
+                directPaths.Add(pdf);
+            }
+
+            foreach (string presentation in attachedPaths.Where(PresentationRenderService.IsPresentationFile))
+            {
+                var slideParts = await PresentationRenderService
+                    .BuildPresentationVisionPartsAsync(presentation)
+                    .ConfigureAwait(false);
+                if (slideParts is not { Count: > 0 }) continue;
+                parts.AddRange(slideParts);
+                directPaths.Add(presentation);
+            }
+
+            return parts.Count > 0 ? parts : null;
+        }
+
+        /// <summary>
+        /// 判断文件是否为视觉模型支持直传的图片格式（png/jpg/jpeg/gif/webp）。
+        /// </summary>
+        /// <param name="filePath">待判定的文件路径。</param>
+        /// <returns>属于视觉模型直传图片格式时返回 true。</returns>
+        private static bool IsVisionGuidanceImage(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            string ext = Path.GetExtension(filePath);
+            return ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 判断文件是否为 PDF 附件。
+        /// </summary>
+        /// <param name="filePath">待判定的文件路径。</param>
+        /// <returns>扩展名为 .pdf 时返回 true。</returns>
+        private static bool IsPdfAttachment(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return false;
+            return string.Equals(Path.GetExtension(filePath), ".pdf", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 读取单张图片并编码为 data URI 的 image_url 内容块。
+        /// 文件不存在、超过 32MiB 或格式不受支持时返回 null。
+        /// </summary>
+        /// <param name="imagePath">图片文件路径。</param>
+        /// <returns>视觉内容块；构建失败时返回 null。</returns>
+        private static ChatContentPart? TryBuildGuidanceImagePart(string imagePath)
+        {
+            const long maxImageBytes = 32L * 1024 * 1024;
+            try
+            {
+                if (!File.Exists(imagePath))
+                {
+                    Logger.Warn($"[Guidance] 图片不存在，跳过: {imagePath}");
+                    return null;
+                }
+
+                if (new FileInfo(imagePath).Length > maxImageBytes)
+                {
+                    Logger.Warn($"[Guidance] 图片超过 32MiB 限制，跳过: {Path.GetFileName(imagePath)}");
+                    return null;
+                }
+
+                string mediaType = Path.GetExtension(imagePath).ToLowerInvariant() switch
+                {
+                    ".png" => "image/png",
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".gif" => "image/gif",
+                    ".webp" => "image/webp",
+                    _ => string.Empty,
+                };
+                if (mediaType.Length == 0) return null;
+
+                byte[] bytes = File.ReadAllBytes(imagePath);
+                return new ChatContentPart
+                {
+                    Type = "image_url",
+                    ImageUrl = new ChatImageUrl
+                    {
+                        Url = $"data:{mediaType};base64,{Convert.ToBase64String(bytes)}",
+                        LocalPath = imagePath,
+                    },
+                };
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[Guidance] 构建图片内容失败 {Path.GetFileName(imagePath)}: {ex.Message}");
+                return null;
+            }
         }
     }
 }

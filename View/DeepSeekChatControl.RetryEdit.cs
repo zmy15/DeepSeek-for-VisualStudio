@@ -701,9 +701,13 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // RunAgentWorkflowAsync 有相同的调用，ExecuteAgentHandoffAsync 此前缺失。
                 await SyncAgentResponseToTreeAndContextAsync();
 
-                // ── 一次 Handoff 执行结束后根据需要自动记录 memory（此前该路径缺失）──
-                if (!parallelMemoryExtractionStarted)
-                    TryScheduleAutoMemoryRecord();
+                // ── 轮次结束：与 RunAgentWorkflowAsync 收尾点对称，构建共享上下文前缀后
+                //    并发发起「工具循环总结折叠」与「自动记忆提取」；两路失败/超时静默降级。──
+                ScheduleTurnEndSubTasks(
+                    _activeAgent,
+                    _contextManager,
+                    _contextManager.CurrentTurnIndex,
+                    allowMemoryExtraction: !parallelMemoryExtractionStarted);
 
                 // ── 刷新右下角余额/Token 显示 ──
                 RefreshConsumptionDisplay();
@@ -1554,6 +1558,35 @@ namespace DeepSeek_v4_for_VisualStudio.View
                         : "（旧 ApiHistory 为空）";
                 Logger.Info($"[Tree→Context] 已从 {path.Count} 个节点重建上下文{historyStatus}");
             }
+
+            // 分支切换同步：分支身份取活动叶子 Id；变化时由服务层归零分支内轮次
+            SyncBranchToBuiltInTools();
+        }
+
+        /// <summary>
+        /// 把当前对话分支键同步给内置工具服务。分支变化时由 EnterBranch 归零分支内轮次；
+        /// 分支未变化时不产生副作用（幂等）。
+        /// </summary>
+        private void SyncBranchToBuiltInTools()
+        {
+            if (_builtInToolService == null) return;
+
+            // 分支身份取活动叶子节点 Id：ForkAt / ReplaceInPlace / NavigateSibling 都会改写 ActiveLeaf
+            string? branchKey = _tree?.ActiveLeaf?.Id;
+            // 与上次同步值一致时直接返回，避免连续重建上下文把分支内轮次反复清零
+            if (string.Equals(_lastSyncedBranchKey, branchKey, StringComparison.Ordinal)) return;
+
+            _lastSyncedBranchKey = branchKey;
+            _builtInToolService.EnterBranch(branchKey);   // null → 服务内回退，不改动轮次
+        }
+
+        /// <summary>
+        /// 清空控件侧记录的分支键。会话切换/新建会话/清空会话时调用，
+        /// 与服务侧 ResetConversationState 清空 _currentBranchKey 保持一致。
+        /// </summary>
+        private void ResetSyncedBranchKey()
+        {
+            _lastSyncedBranchKey = null;
         }
 
         /// <summary>

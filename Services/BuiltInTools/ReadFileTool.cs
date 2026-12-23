@@ -39,6 +39,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
         public int RoundThreshold { get; set; } = 10;
 
         /// <summary>
+        /// 当前对话分支键（ConversationTree.ActiveLeaf.Id），由 BuiltInToolService 同步。
+        /// 为空表示旧快照/未同步场景，回退到纯轮数判定。
+        /// </summary>
+        public string? BranchKey { get; set; }
+
+        /// <summary>
         /// 视觉模型探测委托。由 BuiltInToolService 在注册工具时绑定到
         /// DeepSeekProvider.CurrentIsVision 的运行时读取，避免会话中途切换模型后状态过期。
         /// 为 null 时按「非视觉模型」处理（保守回退 OCR）。
@@ -90,6 +96,21 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
         }
 
         public override string Name => "read_file";
+
+        /// <summary>
+        /// 判断缓存条目是否属于「另一个对话分支」（条目分支键与当前分支键都存在且不一致）。
+        /// 任一方为空（旧快照/未同步）时返回 false，交由纯轮数回退判定。
+        /// </summary>
+        /// <param name="entry">待判定的文件读取缓存条目。</param>
+        /// <returns>true 表示跨分支，应直接视为过期。</returns>
+        private bool IsCrossBranchCache(FileReadCacheEntry entry)
+        {
+            string? currentBranch = BranchKey;
+            string? entryBranch = entry.BranchKey;
+            if (string.IsNullOrEmpty(currentBranch) || string.IsNullOrEmpty(entryBranch))
+                return false;
+            return !string.Equals(entryBranch, currentBranch, StringComparison.Ordinal);
+        }
 
         public override ToolDefinition GetDefinition()
         {
@@ -259,14 +280,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                     // 如果 lastRound > CurrentRound，说明轮次计数器已重置（新会话），
                     // 缓存条目来自旧会话，应视为过期并立即允许重读
                     int roundsSinceLastRead;
-                    bool staleCache = CurrentRound > 0 && lastRound > 0 && lastRound > CurrentRound;
-                    if (CurrentRound > 0 && lastRound > 0 && lastRound <= CurrentRound)
+                    bool staleCache = (CurrentRound > 0 && lastRound > 0 && lastRound > CurrentRound)
+                        || IsCrossBranchCache(cachedEntry);
+                    if (!staleCache && CurrentRound > 0 && lastRound > 0 && lastRound <= CurrentRound)
                         roundsSinceLastRead = CurrentRound - lastRound;
                     else if (staleCache)
                         roundsSinceLastRead = int.MaxValue; // 旧会话缓存，强制过期
                     else
                         roundsSinceLastRead = 0;
-                    if (RoundThreshold > 0 && roundsSinceLastRead >= RoundThreshold)
+                    // 跨分支/计数重置的 staleCache 直接过期（不受 RoundThreshold<=0 关闭影响），
+                    // 其余场景按分支内轮数阈值判定
+                    if (staleCache || (RoundThreshold > 0 && roundsSinceLastRead >= RoundThreshold))
                     {
                         // 轮数过期 → 清空已读范围，允许重读
                         int totalLines = cachedFull.Count(c => c == '\n') + 1;
@@ -277,7 +301,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                             {
                                 FullContent = cachedFull,
                                 ReadRanges = new List<(int, int)> { (reqStartLine, actualEnd) },
-                                LastReadRound = CurrentRound
+                                LastReadRound = CurrentRound,
+                                BranchKey = BranchKey
                             },
                             cachedEntry);
                         var fname = Path.GetFileName(filePath);
@@ -317,6 +342,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                     var updatedEntry = cachedEntry;
                     updatedEntry.AddRange(reqStartLine, reqActualEnd);
                     updatedEntry.LastReadRound = CurrentRound;
+                    updatedEntry.BranchKey = BranchKey;
                     _fileReadCache.TryUpdate(filePath, updatedEntry, cachedEntry);
 
                     // 注册活跃文件访问
@@ -344,7 +370,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                     {
                         FullContent = cachedFull,
                         ReadRanges = new List<(int, int)> { (reqStartLine, changedActualEnd) },
-                        LastReadRound = CurrentRound
+                        LastReadRound = CurrentRound,
+                        BranchKey = BranchKey
                     },
                     cachedEntry);
 
@@ -396,6 +423,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                             FullContent = fullContent,
                             ReadRanges = new List<(int, int)>(),
                             LastReadRound = CurrentRound,
+                            BranchKey = BranchKey,
                             SourceLastWriteUtcTicks = sourceLastWriteTicks,
                         };
                     }
@@ -430,7 +458,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                             {
                                 FullContent = fullContent,
                                 ReadRanges = new List<(int, int)> { (1, totalLines) },
-                                LastReadRound = CurrentRound
+                                LastReadRound = CurrentRound,
+                                BranchKey = BranchKey
                             });
                     }
 
@@ -523,7 +552,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services.BuiltInTools
                         {
                             FullContent = fullContent,
                             ReadRanges = new List<(int, int)> { (shownStart, shownEnd) },
-                            LastReadRound = CurrentRound
+                            LastReadRound = CurrentRound,
+                            BranchKey = BranchKey
                         });
                 }
 

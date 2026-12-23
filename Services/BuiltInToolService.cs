@@ -35,6 +35,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         private int _currentRound;
         private int _roundThreshold = 10;
+        // 当前对话分支键（ConversationTree.ActiveLeaf.Id）：用于识别跨分支，打破「会话级轮次」的过期口径
+        private string? _currentBranchKey;
 
         /// <summary>
         /// 当前 API 请求的轮次号（由 Agent 工具循环设置）。
@@ -72,7 +74,42 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public void ResetConversationState()
         {
             _currentRound = 0;
+            // 分支键随会话一起重置，避免新会话沿用旧分支身份
+            _currentBranchKey = null;
             _fileReadCache.Clear();
+            SyncRoundToReadFileTool();
+        }
+
+        /// <summary>
+        /// 当前对话分支键（ConversationTree.ActiveLeaf.Id）。
+        /// 为空时下游工具按纯轮数回退判定；设置时会自动同步到 ReadFileTool 实例。
+        /// </summary>
+        public string? CurrentBranchKey
+        {
+            get => _currentBranchKey;
+            set
+            {
+                _currentBranchKey = value;
+                SyncRoundToReadFileTool();
+            }
+        }
+
+        /// <summary>
+        /// 通知「对话分支已切换」：分支键变化时同步新分支并归零分支内轮次，
+        /// 使 roundsSinceLastRead 在新分支内从 0 重新累加。
+        /// </summary>
+        /// <param name="branchKey">新的分支键（ActiveLeaf.Id）；为 null/空表示无法确定分支，仅回退不归零轮次。</param>
+        public void EnterBranch(string? branchKey)
+        {
+            // 旧快照/未同步场景无法识别分支：保持轮次不动，交由 ReadFileTool 的纯轮数回退判定
+            if (string.IsNullOrEmpty(branchKey))
+                return;
+            // 分支键未变化时直接返回，避免重复重建上下文时误归零轮次
+            if (string.Equals(_currentBranchKey, branchKey, StringComparison.Ordinal))
+                return;
+
+            _currentBranchKey = branchKey;
+            _currentRound = 0;
             SyncRoundToReadFileTool();
         }
 
@@ -85,6 +122,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             {
                 rft.CurrentRound = _currentRound;
                 rft.RoundThreshold = _roundThreshold;
+                rft.BranchKey = _currentBranchKey;
             }
         }
 
@@ -437,6 +475,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     FullContent = kvp.Value,
                     ReadRanges = new List<(int, int)>(),
                     LastReadRound = CurrentRound,
+                    BranchKey = _currentBranchKey,
                 };
             }
         }
