@@ -125,10 +125,36 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public static string LegacyBackupPath(string filePath)
             => filePath + LegacyBackupSuffix;
 
+        /// <summary>
+        /// 输入区草稿根目录。刻意与会话目录 <see cref="ConversationsDirectory"/> 分开，
+        /// 避免草稿文件被会话文件枚举/迁移逻辑误当成会话数据读取。
+        /// </summary>
+        public static string DraftsDirectory => Path.Combine(RootDirectory, "drafts");
+
+        /// <summary>某个解决方案的草稿目录（必要时可交给 Directory.CreateDirectory）。</summary>
+        /// <param name="solutionPath">解决方案路径；为空白时对应未保存解决方案。</param>
+        public static string DraftDirectory(string? solutionPath)
+            => Path.Combine(DraftsDirectory, ProjectKey(solutionPath));
+
+        /// <summary>
+        /// 单个会话的草稿文件完整路径（<c>草稿目录\{sessionId}.draft.json</c>）。
+        /// </summary>
+        /// <param name="draftDirectory">草稿目录，通常由 <see cref="DraftDirectory"/> 得到。</param>
+        /// <param name="sessionId">会话 Id，用作文件名主体。</param>
+        /// <returns>草稿文件的绝对路径。</returns>
+        /// <exception cref="ArgumentException"><paramref name="sessionId"/> 为空或空白。</exception>
+        public static string DraftFilePath(string draftDirectory, string sessionId)
+        {
+            // 空 Id 会退化成 ".draft.json" 这种无名文件，宁可尽早失败也不写脏文件
+            if (string.IsNullOrWhiteSpace(sessionId))
+                throw new ArgumentException("会话 Id 不能为空", nameof(sessionId));
+
+            return Path.Combine(draftDirectory, sessionId + ".draft.json");
+        }
+
         /// <summary>某个解决方案的计划目录（必要时可交给 Directory.CreateDirectory）。</summary>
         public static string PlanDirectory(string? solutionPath)
             => Path.Combine(PlansDirectory, ProjectKey(solutionPath));
-
         /// <summary>某个解决方案的 plan.md 路径。</summary>
         public static string PlanFilePath(string? solutionPath)
             => Path.Combine(PlanDirectory(solutionPath), "plan.md");

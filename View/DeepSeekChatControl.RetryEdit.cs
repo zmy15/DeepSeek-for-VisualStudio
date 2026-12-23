@@ -1599,6 +1599,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 return;
 
             _activeSession.ApiHistory = _contextManager.GetFullContext();
+
+            // 截断结果只停留在内存：不同步落盘的话，进程异常退出后磁盘上还是截断前的旧分支。
+            // 后台通道自带内容哈希去重，没有变化时不会重复写盘。
+            if (_sessionsContainer != null)
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
         }
 
         /// <summary>
