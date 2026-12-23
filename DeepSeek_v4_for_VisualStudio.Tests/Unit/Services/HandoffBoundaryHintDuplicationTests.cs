@@ -45,8 +45,12 @@ public class HandoffBoundaryHintDuplicationTests
             "身份边界提示在历史里必须唯一：重复会白耗 token 并稀释该提示的约束力");
     }
 
+    /// <summary>
+    /// 边界结束后（新用户消息会清除快照），下一轮请求不得再回放这条边界提示：
+    /// 它是一次性轮内注入，跨轮后留在历史中段只会白耗 token 并稀释当前模式的约束力。
+    /// </summary>
     [Fact]
-    public void HandoffBoundaryHint_AppearsOnceInNextRequest_AfterBoundaryClears()
+    public void HandoffBoundaryHint_IsNotReplayedInNextRequest_AfterBoundaryClears()
     {
         var mgr = new ConversationContextManager();
         mgr.AddUserMessage("原始提问");
@@ -55,9 +59,9 @@ public class HandoffBoundaryHintDuplicationTests
         mgr.AddCustomMessage("system", Hint);
         mgr.SyncSentMessagesToHistory(BuildHandoffSent(mgr, "[当前任务目标] 你是一个 Edit Agent。"));
 
-        // 边界结束后（新用户消息会清除快照），下一轮请求应只看到一份提示
+        // 边界结束后（新用户消息会清除快照），下一轮请求不应再看到这条中段残留的提示
         mgr.ClearCacheSnapshot();
-        mgr.BuildApiMessages().Count(m => m.Content == Hint).Should().Be(1);
+        mgr.BuildApiMessages().Count(m => m.Content == Hint).Should().Be(0);
     }
 
     [Fact]

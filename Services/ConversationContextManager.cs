@@ -2433,6 +2433,25 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             // ── [3..] 对话历史 ──
             int entryLimit = entryLimitOverride ?? _cacheSnapshotEntryIndex ?? _entries.Count;
+
+            // ── 最后一个「可回放且非空壳」的条目下标 ──
+            //    用于区分「历史中段残留」与「当次请求的尾部提示」：
+            //    尾部那条 TurnIndex<=0 的非 volatile system 就是本次 Handoff 的边界提示 /
+            //    行为指令，必须保留；只有其后还有历史内容时它才算中段残留。
+            int lastReplayableIndex = -1;
+            for (int k = Math.Min(_entries.Count, entryLimit) - 1; k >= startEntryIdx; k--)
+            {
+                var tailCandidate = _entries[k];
+                if (tailCandidate == null || !tailCandidate.Replay)
+                    continue;
+                if (string.IsNullOrEmpty(tailCandidate.Content)
+                    && (tailCandidate.ToolCalls == null || tailCandidate.ToolCalls.Count == 0)
+                    && (tailCandidate.MultimodalContent == null || tailCandidate.MultimodalContent.Count == 0))
+                    continue;
+                lastReplayableIndex = k;
+                break;
+            }
+
             for (int i = startEntryIdx; i < _entries.Count && i < entryLimit; i++)
             {
                 var entry = _entries[i];
@@ -2441,6 +2460,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 //     它们保留在 _entries 中供持久化 / 调试 / 子任务可见，
                 //     但对应内容由构建器按需重新生成，重放会造成重复。
                 if (!entry.Replay)
+                    continue;
+
+                // ── 存量兜底：不归属任何轮次的非 volatile system 注入不参与回放 ──
+                //     Handoff 身份边界提示等轮内注入早期按默认 turnIndex=-1 落库，
+                //     永远进不了轮次折叠的收集范围（GetTurnToolLoopEntryIndexes 要求 TurnIndex 相等），
+                //     于是 Replay 恒为 true，被后续轮次推到历史中段长期残留。
+                //     历史中段的 system 只允许 volatile 快照（它需要在历史里占位以保护前缀缓存）；
+                //     稳定/动态结构前缀由字段在循环外重建，不来自这里。
+                if (string.Equals(entry.Role, "system", StringComparison.Ordinal)
+                    && entry.TurnIndex <= 0
+                    && !entry.IsVolatileSnapshot
+                    && !IsVolatileSnapshotContent(entry.Content)
+                    && i < lastReplayableIndex)
                     continue;
 
                 if (string.IsNullOrEmpty(entry.Content)

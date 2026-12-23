@@ -309,4 +309,75 @@ public class ConversationContextManagerFoldTests
         manager.IsTurnFolded(turnIndex).Should().BeFalse();
         manager.ExportSnapshot().Entries.Should().HaveCount(2);
     }
+
+    /// <summary>
+    /// 回归（线上 0162）：身份边界提示归属当轮（写入侧传 CurrentTurnIndex）时，
+    /// 折叠应把它当作轮内注入一并隐藏，不再随后续轮次留在历史中段。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_HidesBoundaryHintOwnedByCurrentTurn()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("请搜索并读取文件");
+        int turnIndex = manager.CurrentTurnIndex;
+
+        // 写入侧修复后的落库方式：传入当轮次而非默认 -1
+        const string hint = ">  **身份边界提示**：UNIT_TEST_OWNED_HINT";
+        manager.AddCustomMessage("system", hint, manager.CurrentTurnIndex);
+
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_1", "grep_search", """{"query":"abc"}"""),
+        });
+        manager.AddToolResult("call_1", "grep_search", "命中 3 处");
+        manager.AddAssistantMessage("最终输出");
+
+        manager.FoldTurnToolLoop(turnIndex, "本轮调用 grep_search 定位到 3 处命中。").Should().BeTrue();
+
+        var all = manager.BuildApiMessages();
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("UNIT_TEST_OWNED_HINT"));
+    }
+
+    /// <summary>
+    /// 回归（线上 0162）：存量会话里以默认 turnIndex=-1 落库的身份边界提示不归属任何轮次，
+    /// 永远进不了折叠收集范围；回放侧兜底必须跳过它，不得留在历史中段。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessages_SkipsLegacyBoundaryHint_WithNonPositiveTurnIndex()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("轮一");
+        manager.AddAssistantMessage("回复一");
+
+        // 存量数据形态：未传 turnIndex（默认 -1）
+        manager.AddCustomMessage("system", ">  **身份边界提示**：UNIT_TEST_LEGACY_HINT");
+
+        manager.AddUserMessage("轮二");
+        manager.AddAssistantMessage("回复二");
+
+        var all = manager.BuildApiMessages();
+        all.Should().NotContain(m => m.Content != null && m.Content.Contains("UNIT_TEST_LEGACY_HINT"));
+    }
+
+    /// <summary>
+    /// 存量兜底不得误伤 volatile 快照：TurnIndex&lt;=0 的易变块仍须在历史里占位以保护前缀缓存。
+    /// </summary>
+    [Fact]
+    public void BuildApiMessages_KeepsLegacyVolatileSnapshot_WithNonPositiveTurnIndex()
+    {
+        var manager = new ConversationContextManager();
+        manager.AddUserMessage("轮一");
+        manager.AddAssistantMessage("回复一");
+
+        // 存量数据形态：volatile 快照同样以默认 turnIndex = -1 落库
+        manager.AddCustomMessage("system", "[Git Context]\nGit Branch: dev");
+
+        manager.AddUserMessage("轮二");
+        manager.AddAssistantMessage("回复二");
+
+        var all = manager.BuildApiMessages();
+        all.Count(m => m.Role == "system"
+            && m.Content != null && m.Content.StartsWith("[Git Context]", StringComparison.Ordinal))
+            .Should().Be(1);
+    }
 }

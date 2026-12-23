@@ -115,7 +115,16 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 //   历史已有同内容边界提示时跳过，避免重复 Handoff 逐次叠加。
                 var contextManager = Context?.ContextManager;
                 if (contextManager != null && !contextManager.HasSystemMessage(AiPrompts.HandoffRoleBoundaryPrompt))
-                    contextManager.AddCustomMessage("system", AiPrompts.HandoffRoleBoundaryPrompt);
+                {
+                    // ── 归属当前轮次（不能留默认 -1）──
+                    //   轮次折叠按 TurnIndex 收集目标条目（GetTurnToolLoopEntryIndexes），
+                    //   落库时不传轮次会得到 TurnIndex = -1，永远进不了任何一轮的折叠集合，
+                    //   于是这条一次性轮内注入的 Replay 恒为 true，被后续轮次推到历史中段长期残留。
+                    //   传入当轮次后，折叠时即可经 IsTurnInjectionEntry 正常隐藏。
+                    //   CurrentTurnIndex 无真实轮次时返回 -1，与旧行为一致。
+                    contextManager.AddCustomMessage(
+                        "system", AiPrompts.HandoffRoleBoundaryPrompt, contextManager.CurrentTurnIndex);
+                }
 
                 // ── 不再在 Handoff 分支注入易变上下文块（IDE Context / 工作区快照）──
                 //   易变块只应在「用户发起一次提问」时注入一次：主对话路径由
