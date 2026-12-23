@@ -34,6 +34,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         void FreezeSystemPrompt();
 
         /// <summary>
+        /// 解除系统提示词的冻结状态（只置空固定前缀，不清会话历史）。
+        /// 用于会话恢复后重建前缀：<see cref="Restore"/> 会带回旧的固定前缀却不会带回
+        /// system prompt 原文，若不解冻，后续 <see cref="SetSystemPrompt"/> 会被冻结守卫忽略，
+        /// 随后的 <see cref="FreezeSystemPrompt"/> 便用空的 system prompt 重建出残缺前缀。
+        /// </summary>
+        void ResetFrozenSystemPrompt();
+
+        /// <summary>
         /// 获取已冻结的系统提示词（null = 尚未冻结）。
         /// </summary>
         string? GetFixedSystemPrompt();

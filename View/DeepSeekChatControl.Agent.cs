@@ -211,6 +211,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 systemPrompt += string.Format(LocalizationService.Instance["system.workspaceInfo"], workspaceRoot);
             }
 
+            // ── 会话恢复场景：Restore 会带回旧的 _fixedSystemPrompt，但快照不存 system prompt 原文，
+            //    _systemPrompt 仍是 null。若不解冻，下面的 SetSystemPrompt 会被冻结守卫忽略，
+            //    随后的 FreezeSystemPrompt 就会用空的 _systemPrompt 重建出残缺前缀
+            //    （丢失角色提示词 / 多 Agent / 持久化记忆 / 工作区信息段）。
+            _contextManager.ResetFrozenSystemPrompt();
+
             _contextManager.SetSystemPrompt(string.IsNullOrWhiteSpace(systemPrompt) ? null : systemPrompt);
 
             try
