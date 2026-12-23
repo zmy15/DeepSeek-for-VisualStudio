@@ -15,7 +15,9 @@ public class ChatPersistenceServiceTests
         path.Should().NotBeNullOrEmpty();
         path.Should().Contain("DeepSeekVS");
         path.Should().Contain("conversations");
-        path.Should().EndWith(".json");
+        // 目录结构：存储路径是该解决方案的会话目录（以 ProjectKey 结尾，不再以 .json 结尾）
+        Path.GetFileName(path).Should().StartWith("proj_");
+        Path.GetFileName(path).Should().Be(StoragePaths.ProjectKey(_testSolutionPath));
     }
 
     [Fact]
@@ -23,7 +25,7 @@ public class ChatPersistenceServiceTests
     {
         var path = ChatPersistenceService.GetStoragePath(null);
 
-        path.Should().Contain("_unsaved.json");
+        Path.GetFileName(path).Should().Be("_unsaved");
     }
 
     [Fact]
@@ -31,7 +33,7 @@ public class ChatPersistenceServiceTests
     {
         var path = ChatPersistenceService.GetStoragePath("");
 
-        path.Should().Contain("_unsaved.json");
+        Path.GetFileName(path).Should().Be("_unsaved");
     }
 
     [Fact]
@@ -119,47 +121,64 @@ public class ChatPersistenceServiceTests
 
         try
         {
-            // Act: 保存
+            // Act: 保存（每会话一对文件 + index.json）
             ChatPersistenceService.SaveSessions(testPath, original);
 
-            // Act: 加载
+            // Act: 加载（按需加载：只读 index，得到壳会话）
             var loaded = ChatPersistenceService.LoadSessions(testPath);
 
-            // Assert
+            // Assert: 轻量元数据已就位，History 尚未加载
             loaded.Should().NotBeNull();
             loaded.Sessions.Should().HaveCount(1);
             loaded.Sessions[0].Id.Should().Be("session-1");
             loaded.Sessions[0].Title.Should().Be("Test Session");
+            loaded.Sessions[0].History.Should().BeNull("按需加载：LoadSessions 不读取会话文件");
+            loaded.ActiveSessionId.Should().Be("session-1");
+
+            // Act: 打开该会话时才读取其文件，填充完整历史
+            ChatPersistenceService.LoadSessionInto(testPath, loaded.Sessions[0]);
+
             loaded.Sessions[0].History.Should().NotBeNull();
             loaded.Sessions[0].History!.Entries.Should().ContainSingle();
             loaded.Sessions[0].History!.CompressedSummaries.Should().ContainSingle();
             loaded.Sessions[0].History!.CompressedSummaries[0].Summary.Should().Be("persisted-summary");
-            loaded.ActiveSessionId.Should().Be("session-1");
 
-            // 旧字段只读不写：保存出的 JSON 里 ChatSession 上不应再出现三个废弃字段
-            string json = File.ReadAllText(ChatPersistenceService.GetStoragePath(testPath), Encoding.UTF8);
-            using var document = JsonDocument.Parse(json);
-            var sessionElement = document.RootElement.GetProperty("sessions")[0];
-            sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
-            sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
-            sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
+            // 旧字段只读不写：会话文件里 ChatSession 上不应再出现三个废弃字段
+            string sessionJson = File.ReadAllText(SessionFile(testPath, "session-1"), Encoding.UTF8);
+            using (var sessionDocument = JsonDocument.Parse(sessionJson))
+            {
+                var sessionElement = sessionDocument.RootElement;
+                sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
+                sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
+                sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
+
+                var historyElement = sessionElement.GetProperty("history");
+                historyElement.TryGetProperty("compressedSummaries", out _).Should().BeTrue();
+                historyElement.TryGetProperty("treeDataJson", out _).Should().BeFalse("主文件不再写出 treeDataJson");
+            }
+
+            // index.json 也不应包含会话级废弃字段
+            string indexJson = File.ReadAllText(IndexFile(testPath), Encoding.UTF8);
+            indexJson.Should().NotContain("apiHistory");
+            indexJson.Should().NotContain("compressedSummaries");
+            indexJson.Should().NotContain("treeDataJson");
         }
         finally
         {
-            // Cleanup
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
     /// <summary>
     /// 旧字段（apiHistory / compressedSummaries / treeDataJson）只保留读取兼容：
-    /// 旧格式文件仍能加载并迁移进 History 快照，再保存后旧字段不再写出。
+    /// 旧单文件仍能加载并自动迁移为目录结构；旧字段可读，迁移时升级进 History 快照，
+    /// 新结构文件里 ChatSession 旧字段不再写出，界面树改由独立 UI 文件承载。
     /// </summary>
     [Fact]
     public void LegacySessionFields_AreReadableButNotWrittenBack()
     {
         var testPath = string.Format(@"F:\TestData\LegacyFields{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
-        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
+        string legacyMain = LegacyMainFile(testPath);
         const string legacyJson = """
             {
               "solutionPath": "placeholder",
@@ -191,69 +210,63 @@ public class ChatPersistenceServiceTests
 
         try
         {
-            File.WriteAllText(storagePath, legacyJson);
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyMain)!);
+            File.WriteAllText(legacyMain, legacyJson);
 
-            // 1) 旧格式仍能读入：三个旧字段原样反序列化
+            // 1) 旧单文件仍可读入：三个旧字段原样反序列化，并自动迁移到目录结构
             var loaded = ChatPersistenceService.LoadSessions(testPath);
             var session = loaded.Sessions.Should().ContainSingle().Subject;
-            session.History.Should().BeNull("旧文件只有旧字段，History 快照要到迁移时才生成");
             session.ApiHistory.Should().ContainSingle();
             session.CompressedSummaries.Should().ContainSingle();
             session.TreeDataJson.Should().Be("{\"nodes\":[]}");
 
-            // 旧字段可迁移成新快照（读取兼容路径不变）
-            var snapshot = session.History ?? session.UpgradeLegacyHistory();
-            snapshot.Should().NotBeNull();
-            snapshot!.Entries.Should().ContainSingle();
-            snapshot.CompressedSummaries.Should().ContainSingle()
+            // 迁移落盘前旧字段已升级为 History 快照，旧历史不会因剥离旧字段而丢失
+            session.History.Should().NotBeNull();
+            session.History!.Entries.Should().ContainSingle().Which.Content.Should().Be("legacy question");
+            session.History!.CompressedSummaries.Should().ContainSingle()
                 .Which.Summary.Should().Be("legacy-summary");
-            snapshot.TreeDataJson.Should().Be("{\"nodes\":[]}");
 
-            // 2) 再保存：ChatSession 上的旧字段不再写出；
-            //    主文件也不再写界面树，界面树改由独立 UI 文件承载。
-            session.History = snapshot;
-            ChatPersistenceService.SaveSessions(testPath, loaded);
+            // 2) 新结构的会话文件：ChatSession 旧字段不再写出，History 快照正常写出
+            string sessionJson = File.ReadAllText(SessionFile(testPath, "legacy-session"), Encoding.UTF8);
+            using (var document = JsonDocument.Parse(sessionJson))
+            {
+                var sessionElement = document.RootElement;
+                sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
+                sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
+                sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
 
-            string json = File.ReadAllText(storagePath, Encoding.UTF8);
-            using var document = JsonDocument.Parse(json);
-            var sessionElement = document.RootElement.GetProperty("sessions")[0];
-            sessionElement.TryGetProperty("apiHistory", out _).Should().BeFalse();
-            sessionElement.TryGetProperty("compressedSummaries", out _).Should().BeFalse();
-            sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
-
-            var historyElement = sessionElement.GetProperty("history");
-            historyElement.TryGetProperty("compressedSummaries", out _).Should().BeTrue();
-            historyElement.TryGetProperty("treeDataJson", out _).Should().BeFalse("主文件不再写出 treeDataJson");
+                var historyElement = sessionElement.GetProperty("history");
+                historyElement.TryGetProperty("compressedSummaries", out _).Should().BeTrue();
+                historyElement.TryGetProperty("treeDataJson", out _).Should().BeFalse("主文件不再写出 treeDataJson");
+            }
 
             // UI 文件按会话 Id 保存界面树
-            var uiPath = ChatPersistenceService.GetUiStoragePath(testPath);
+            string uiPath = SessionUiFile(testPath, "legacy-session");
             File.Exists(uiPath).Should().BeTrue();
-            using var uiDocument = JsonDocument.Parse(File.ReadAllText(uiPath, Encoding.UTF8));
-            uiDocument.RootElement.GetProperty("sessions")
-                .GetProperty("legacy-session")
-                .GetString()
-                .Should().Be("{\"nodes\":[]}");
+            using (var uiDocument = JsonDocument.Parse(File.ReadAllText(uiPath, Encoding.UTF8)))
+            {
+                uiDocument.RootElement.GetProperty("sessions")
+                    .GetProperty("legacy-session")
+                    .GetString()
+                    .Should().Be("{\"nodes\":[]}");
+            }
         }
         finally
         {
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
     /// <summary>
-    /// 会话 JSON 必须是 UTF-8 无 BOM，并保留中文原文。
-    /// 这样标准 JSON 工具可直接解析，也不会因 \uXXXX 展开显著放大文件。
-    /// </summary>
-    /// <summary>
-    /// 双文件落盘：主文件不再写出 history.treeDataJson，
-    /// 界面树按会话 Id 写入 &lt;hash&gt;.ui.json；重新加载后通过 UI 文件还原。
+    /// 落盘：会话文件（&lt;id&gt;.json）不含 treeDataJson，
+    /// 界面树按会话 Id 写入 &lt;id&gt;.ui.json；重新加载并按需读取后还原。
     /// </summary>
     [Fact]
     public void SaveSessions_WritesMainWithoutTreeData_AndUiFileWithTree()
     {
         var testPath = string.Format(@"F:\TestData\UiSplit{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
-        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
-        var uiPath = ChatPersistenceService.GetUiStoragePath(testPath);
+        string sessionPath = SessionFile(testPath, "split-session");
+        string uiPath = SessionUiFile(testPath, "split-session");
         const string treeJson = "{\"activeLeafId\":\"n1\",\"nodes\":[{\"id\":\"n1\"}]}";
         var original = new SessionsContainer
         {
@@ -281,11 +294,11 @@ public class ChatPersistenceServiceTests
         {
             ChatPersistenceService.SaveSessions(testPath, original);
 
-            // 主文件：ChatSession 与 History 都不再写出 treeDataJson
-            string mainJson = File.ReadAllText(storagePath, Encoding.UTF8);
+            // 会话文件：ChatSession 与 History 都不再写出 treeDataJson
+            string mainJson = File.ReadAllText(sessionPath, Encoding.UTF8);
             using (var document = JsonDocument.Parse(mainJson))
             {
-                var sessionElement = document.RootElement.GetProperty("sessions")[0];
+                var sessionElement = document.RootElement;
                 sessionElement.TryGetProperty("treeDataJson", out _).Should().BeFalse();
                 sessionElement.GetProperty("history").TryGetProperty("treeDataJson", out _).Should().BeFalse();
             }
@@ -301,15 +314,18 @@ public class ChatPersistenceServiceTests
                     .Should().Be(treeJson);
             }
 
-            // 重新加载：界面树与 API 历史均一致
+            // 重新加载：LoadSessions 只给壳，按需读取后才还原界面树与历史
             var loaded = ChatPersistenceService.LoadSessions(testPath);
             var session = loaded.Sessions.Should().ContainSingle().Subject;
+            session.History.Should().BeNull();
+
+            ChatPersistenceService.LoadSessionInto(testPath, session);
             session.EffectiveTreeDataJson.Should().Be(treeJson);
             session.History!.Entries.Should().ContainSingle().Which.Content.Should().Be("你好");
         }
         finally
         {
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
@@ -317,7 +333,6 @@ public class ChatPersistenceServiceTests
     public void SaveSessions_WritesUtf8WithoutBomAndKeepsChineseLiterals()
     {
         var testPath = string.Format(@"F:\TestData\JsonEncoding{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
-        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
         var container = new SessionsContainer
         {
             SolutionPath = testPath,
@@ -347,7 +362,8 @@ public class ChatPersistenceServiceTests
         {
             ChatPersistenceService.SaveSessions(testPath, container);
 
-            byte[] bytes = File.ReadAllBytes(storagePath);
+            string sessionPath = SessionFile(testPath, "json-session");
+            byte[] bytes = File.ReadAllBytes(sessionPath);
             bool hasUtf8Bom = bytes.Length >= 3
                 && bytes[0] == 0xEF
                 && bytes[1] == 0xBB
@@ -361,7 +377,6 @@ public class ChatPersistenceServiceTests
 
             using var document = JsonDocument.Parse(json);
             document.RootElement
-                .GetProperty("sessions")[0]
                 .GetProperty("history")
                 .GetProperty("entries")[0]
                 .GetProperty("content")
@@ -370,7 +385,7 @@ public class ChatPersistenceServiceTests
         }
         finally
         {
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
@@ -397,11 +412,17 @@ public class ChatPersistenceServiceTests
             }
         };
 
-        ChatPersistenceService.SaveSessions(testPath, container);
-        var loaded = ChatPersistenceService.LoadSessions(testPath);
+        try
+        {
+            ChatPersistenceService.SaveSessions(testPath, container);
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
 
-        loaded.SolutionPath.Should().Be(testPath);
-        ChatPersistenceService.DeleteAllSessions(testPath);
+            loaded.SolutionPath.Should().Be(testPath);
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
     }
 
     [Fact]
@@ -418,25 +439,30 @@ public class ChatPersistenceServiceTests
             ActiveSessionId = "preserved-session",
         };
 
-        ChatPersistenceService.SaveSessions(testPath, original);
-        ChatPersistenceService.SaveSessions(testPath, new SessionsContainer
+        try
         {
-            SolutionPath = testPath,
-            Sessions = new List<ChatSession>(),
-        });
+            ChatPersistenceService.SaveSessions(testPath, original);
+            ChatPersistenceService.SaveSessions(testPath, new SessionsContainer
+            {
+                SolutionPath = testPath,
+                Sessions = new List<ChatSession>(),
+            });
 
-        var loaded = ChatPersistenceService.LoadSessions(testPath);
-        loaded.Sessions.Should().ContainSingle()
-            .Which.Id.Should().Be("preserved-session");
-
-        ChatPersistenceService.DeleteAllSessions(testPath);
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
+            loaded.Sessions.Should().ContainSingle()
+                .Which.Id.Should().Be("preserved-session");
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
     }
 
     [Fact]
     public void LoadSessions_RepairsStaleSolutionPathMetadata()
     {
         var testPath = string.Format(@"F:\TestData\StaleMetadata{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
-        var storagePath = ChatPersistenceService.GetStoragePath(testPath);
+        string legacyMain = LegacyMainFile(testPath);
         const string staleJson = """
             {
               "solutionPath": "(unsaved)",
@@ -448,14 +474,15 @@ public class ChatPersistenceServiceTests
 
         try
         {
-            File.WriteAllText(storagePath, staleJson);
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyMain)!);
+            File.WriteAllText(legacyMain, staleJson);
             var loaded = ChatPersistenceService.LoadSessions(testPath);
 
             loaded.SolutionPath.Should().Be(testPath);
         }
         finally
         {
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
@@ -472,11 +499,14 @@ public class ChatPersistenceServiceTests
             }
         };
 
-        // 先保存
+        // 先保存（目录结构落盘）
         ChatPersistenceService.SaveSessions(testPath, container);
+        Directory.Exists(ChatPersistenceService.GetStoragePath(testPath)).Should().BeTrue();
 
-        // 删除
+        // 删除（整个项目目录）
         ChatPersistenceService.DeleteAllSessions(testPath);
+
+        Directory.Exists(ChatPersistenceService.GetStoragePath(testPath)).Should().BeFalse();
 
         // 重新加载应返回空容器
         var reloaded = ChatPersistenceService.LoadSessions(testPath);
@@ -517,6 +547,8 @@ public class ChatPersistenceServiceTests
             var loaded = ChatPersistenceService.LoadSessions(testPath);
 
             var session = loaded.Sessions.Should().ContainSingle().Subject;
+            ChatPersistenceService.LoadSessionInto(testPath, session);
+
             session.ActiveRun.Should().NotBeNull();
             session.ActiveRun!.TurnId.Should().Be("3f2a1b9c");
             session.ActiveRun.AgentType.Should().Be("Edit");
@@ -524,7 +556,7 @@ public class ChatPersistenceServiceTests
         }
         finally
         {
-            ChatPersistenceService.DeleteAllSessions(testPath);
+            CleanupAll(testPath);
         }
     }
 
@@ -534,5 +566,320 @@ public class ChatPersistenceServiceTests
         var act = () => ChatPersistenceService.DeleteAllSessions(@"Z:\Never\Existed.sln");
 
         act.Should().NotThrow();
+    }
+
+    // ───────────────────────── 目录结构 + 按需加载新增用例 ─────────────────────────
+
+    /// <summary>
+    /// 旧单文件存储（proj_xxx.json + .ui.json）首次加载时自动迁移为目录结构：
+    /// 索引/会话文件落盘、旧文件改名 .bak，再次加载不再重复迁移；按需加载后才填充 History 与界面树。
+    /// </summary>
+    [Fact]
+    public void LoadSessions_LegacySingleFile_AutoMigratesToDirectory()
+    {
+        var testPath = string.Format(@"F:\TestData\LegacyMigrate{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        string legacyMain = LegacyMainFile(testPath);
+        string legacyUi = LegacyUiFile(testPath);
+        const string legacyJson = """
+            {
+              "solutionPath": "placeholder",
+              "lastSaved": "2026-12-01T10:00:00",
+              "activeSessionId": "s2",
+              "knownGroups": [ "组A" ],
+              "sessions": [
+                {
+                  "id": "s1",
+                  "title": "旧会话一",
+                  "apiHistory": [ { "role": "user", "content": "hi" } ],
+                  "createdAt": "2026-12-01T10:00:00",
+                  "lastActiveAt": "2026-12-01T10:00:00"
+                },
+                {
+                  "id": "s2",
+                  "title": "旧会话二",
+                  "treeDataJson": "{\"nodes\":[{\"id\":\"n2\"}]}",
+                  "createdAt": "2026-12-01T10:00:00",
+                  "lastActiveAt": "2026-12-01T10:00:00"
+                }
+              ]
+            }
+            """;
+        const string legacyUiJson = """
+            { "schemaVersion": 1, "sessions": { "s1": "{\"nodes\":[{\"id\":\"n1\"}]}" } }
+            """;
+
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(legacyMain)!);
+            File.WriteAllText(legacyMain, legacyJson);
+            File.WriteAllText(legacyUi, legacyUiJson);
+
+            // 1) 首次加载：触发迁移，返回完整容器（顺序与容器级元数据保持）
+            var migrated = ChatPersistenceService.LoadSessions(testPath);
+            migrated.Sessions.Should().HaveCount(2);
+            migrated.Sessions.Select(s => s.Id).Should().Equal("s1", "s2");
+            migrated.ActiveSessionId.Should().Be("s2");
+            migrated.KnownGroups.Should().Contain("组A");
+
+            // 2) 目录结构已建立：index.json + 每会话一对文件
+            File.Exists(IndexFile(testPath)).Should().BeTrue();
+            File.Exists(SessionFile(testPath, "s1")).Should().BeTrue();
+            File.Exists(SessionUiFile(testPath, "s1")).Should().BeTrue();
+            File.Exists(SessionFile(testPath, "s2")).Should().BeTrue();
+            File.Exists(SessionUiFile(testPath, "s2")).Should().BeTrue();
+
+            // index 保留会话顺序与轻量元数据（按需加载会话列表的数据源）
+            using (var indexDoc = JsonDocument.Parse(File.ReadAllText(IndexFile(testPath), Encoding.UTF8)))
+            {
+                var entries = indexDoc.RootElement.GetProperty("entries");
+                entries.GetArrayLength().Should().Be(2);
+                entries[0].GetProperty("id").GetString().Should().Be("s1");
+                entries[0].GetProperty("title").GetString().Should().Be("旧会话一");
+                entries[1].GetProperty("id").GetString().Should().Be("s2");
+                entries[1].GetProperty("title").GetString().Should().Be("旧会话二");
+            }
+
+            // 3) 旧文件已改名 .bak 保留（可回滚）；再次加载不重复迁移，.bak 不再被动
+            File.Exists(legacyMain).Should().BeFalse();
+            File.Exists(legacyUi).Should().BeFalse();
+            File.Exists(StoragePaths.LegacyBackupPath(legacyMain)).Should().BeTrue();
+            var backupWriteTime = File.GetLastWriteTimeUtc(StoragePaths.LegacyBackupPath(legacyMain));
+
+            var reloaded = ChatPersistenceService.LoadSessions(testPath);
+            reloaded.Sessions.Should().HaveCount(2);
+            reloaded.Sessions.All(s => s.History == null).Should().BeTrue("按需加载：LoadSessions 只构造壳会话");
+            File.GetLastWriteTimeUtc(StoragePaths.LegacyBackupPath(legacyMain)).Should().Be(backupWriteTime);
+
+            // 4) 按需加载后填充历史：旧字段已升级进 History，界面树已从 UI 文件回填
+            var s1 = reloaded.Sessions.First(s => s.Id == "s1");
+            ChatPersistenceService.LoadSessionInto(testPath, s1);
+            s1.History.Should().NotBeNull();
+            s1.History!.Entries.Should().ContainSingle().Which.Content.Should().Be("hi");
+            s1.History!.TreeDataJson.Should().Be("{\"nodes\":[{\"id\":\"n1\"}]}");
+
+            var s2 = reloaded.Sessions.First(s => s.Id == "s2");
+            ChatPersistenceService.LoadSessionInto(testPath, s2);
+            s2.History.Should().NotBeNull();
+            s2.History!.TreeDataJson.Should().Be("{\"nodes\":[{\"id\":\"n2\"}]}");
+            // 带界面树的会话不能被误判成未使用过的空壳
+            ChatPersistenceService.IsUnusedEmptySession(s2).Should().BeFalse();
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
+    }
+
+    /// <summary>
+    /// LoadSessions 只读 index.json，不触碰（也不因损坏而失败于）会话文件；
+    /// 单个会话文件损坏时仅该会话降级保持壳状态，不影响其他会话与会话列表。
+    /// </summary>
+    [Fact]
+    public void LoadSessions_OnlyReadsIndex_DoesNotTouchSessionFiles()
+    {
+        var testPath = string.Format(@"F:\TestData\IndexOnly{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        var original = new SessionsContainer
+        {
+            SolutionPath = testPath,
+            ActiveSessionId = "good-session",
+            Sessions = new List<ChatSession>
+            {
+                new()
+                {
+                    Id = "good-session",
+                    Title = "好会话",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto> { new() { Role = "user", Content = "hello" } },
+                    },
+                },
+                new()
+                {
+                    Id = "bad-session",
+                    Title = "坏会话",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto> { new() { Role = "user", Content = "world" } },
+                    },
+                },
+            },
+        };
+
+        try
+        {
+            ChatPersistenceService.SaveSessions(testPath, original);
+
+            string goodPath = SessionFile(testPath, "good-session");
+            string badPath = SessionFile(testPath, "bad-session");
+            var goodWriteTime = File.GetLastWriteTimeUtc(goodPath);
+
+            // 把一个会话文件写坏：列表阶段（LoadSessions）不应触碰任何会话文件
+            File.WriteAllText(badPath, "{ broken json", Encoding.UTF8);
+
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
+
+            loaded.Sessions.Should().HaveCount(2, "会话列表只依赖 index.json");
+            File.GetLastWriteTimeUtc(goodPath).Should().Be(goodWriteTime, "LoadSessions 不应读写会话文件");
+
+            var good = loaded.Sessions.First(s => s.Id == "good-session");
+            ChatPersistenceService.LoadSessionInto(testPath, good);
+            good.History.Should().NotBeNull();
+            good.History!.Entries.Should().ContainSingle().Which.Content.Should().Be("hello");
+
+            // 损坏文件：按需加载降级为保持壳状态，不抛出异常
+            var bad = loaded.Sessions.First(s => s.Id == "bad-session");
+            var act = () => ChatPersistenceService.LoadSessionInto(testPath, bad);
+            act.Should().NotThrow();
+            bad.History.Should().BeNull("读取失败时保持壳状态，等待下次重试");
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
+    }
+
+    /// <summary>
+    /// 未加载守卫：保存时未按需加载过的壳会话不得写其会话文件（否则会用空 History 覆盖磁盘历史），
+    /// 只更新 index.json 中的元数据；无变更的重复保存不重写文件（增量写入生效）。
+    /// </summary>
+    [Fact]
+    public void SaveSessions_UnloadedShell_DoesNotOverwriteSessionFile()
+    {
+        var testPath = string.Format(@"F:\TestData\UnloadedGuard{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+        var original = new SessionsContainer
+        {
+            SolutionPath = testPath,
+            ActiveSessionId = "a",
+            Sessions = new List<ChatSession>
+            {
+                new()
+                {
+                    Id = "a",
+                    Title = "会话A",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto> { new() { Role = "user", Content = "A-original" } },
+                    },
+                },
+                new()
+                {
+                    Id = "b",
+                    Title = "会话B",
+                    History = new SessionHistorySnapshot
+                    {
+                        Entries = new List<ContextEntryDto> { new() { Role = "user", Content = "B-original" } },
+                    },
+                },
+            },
+        };
+
+        try
+        {
+            ChatPersistenceService.SaveSessions(testPath, original);
+            var loaded = ChatPersistenceService.LoadSessions(testPath);
+
+            string aPath = SessionFile(testPath, "a");
+            string aUiPath = SessionUiFile(testPath, "a");
+            string bPath = SessionFile(testPath, "b");
+            string bUiPath = SessionUiFile(testPath, "b");
+
+            // 只加载 A；B 保持未加载的壳会话
+            var a = loaded.Sessions.First(s => s.Id == "a");
+            ChatPersistenceService.LoadSessionInto(testPath, a);
+            a.Title = "会话A-已更新";
+            a.History!.Entries.Add(new ContextEntryDto { Role = "assistant", Content = "A-new" });
+            a.History.TreeDataJson = "{\"nodes\":[{\"id\":\"a-node\"}]}";
+
+            var b = loaded.Sessions.First(s => s.Id == "b");
+            b.Title = "会话B-改名";
+
+            string bContentBefore = File.ReadAllText(bPath, Encoding.UTF8);
+            string bUiContentBefore = File.ReadAllText(bUiPath, Encoding.UTF8);
+            var bWriteTimeBefore = File.GetLastWriteTimeUtc(bPath);
+            var bUiWriteTimeBefore = File.GetLastWriteTimeUtc(bUiPath);
+
+            ChatPersistenceService.SaveSessions(testPath, loaded);
+
+            // A（已加载且改动）：会话文件与 UI 文件都已更新
+            File.ReadAllText(aPath, Encoding.UTF8).Should().Contain("A-new");
+            File.ReadAllText(aUiPath, Encoding.UTF8).Should().Contain("a-node");
+
+            // B（未加载）：两个文件内容与时间戳都不得改变，避免空 History 覆盖历史
+            File.ReadAllText(bPath, Encoding.UTF8).Should().Be(bContentBefore);
+            File.ReadAllText(bUiPath, Encoding.UTF8).Should().Be(bUiContentBefore);
+            File.GetLastWriteTimeUtc(bPath).Should().Be(bWriteTimeBefore);
+            File.GetLastWriteTimeUtc(bUiPath).Should().Be(bUiWriteTimeBefore);
+
+            // index.json 仍更新了 B 的元数据（改名对会话列表可见）
+            using (var indexDoc = JsonDocument.Parse(File.ReadAllText(IndexFile(testPath), Encoding.UTF8)))
+            {
+                indexDoc.RootElement.GetProperty("entries")[1].GetProperty("title").GetString().Should().Be("会话B-改名");
+            }
+
+            // 空容器保存仍被拒绝，已有数据不受影响
+            ChatPersistenceService.SaveSessions(testPath, new SessionsContainer
+            {
+                SolutionPath = testPath,
+                Sessions = new List<ChatSession>(),
+            });
+            ChatPersistenceService.LoadSessions(testPath).Sessions.Should().HaveCount(2);
+
+            // 无变更的重复保存：已写盘文件不被重写（增量写入生效，时间戳不变）
+            var aWriteTimeAfterFirstSave = File.GetLastWriteTimeUtc(aPath);
+            var aUiWriteTimeAfterFirstSave = File.GetLastWriteTimeUtc(aUiPath);
+
+            ChatPersistenceService.SaveSessions(testPath, loaded);
+
+            File.GetLastWriteTimeUtc(aPath).Should().Be(aWriteTimeAfterFirstSave);
+            File.GetLastWriteTimeUtc(aUiPath).Should().Be(aUiWriteTimeAfterFirstSave);
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
+    }
+
+    // ───────────────────────── 测试辅助 ─────────────────────────
+
+    /// <summary>该测试解决方案的 index.json 路径。</summary>
+    private static string IndexFile(string testPath)
+        => StoragePaths.IndexFilePath(ChatPersistenceService.GetStoragePath(testPath));
+
+    /// <summary>指定会话的主数据文件路径（&lt;id&gt;.json）。</summary>
+    private static string SessionFile(string testPath, string sessionId)
+        => StoragePaths.SessionFilePath(ChatPersistenceService.GetStoragePath(testPath), sessionId);
+
+    /// <summary>指定会话的 UI 树文件路径（&lt;id&gt;.ui.json）。</summary>
+    private static string SessionUiFile(string testPath, string sessionId)
+        => StoragePaths.SessionUiFilePath(ChatPersistenceService.GetStoragePath(testPath), sessionId);
+
+    /// <summary>旧版单文件布局的主文件路径（&lt;ProjectKey&gt;.json）。</summary>
+    private static string LegacyMainFile(string testPath)
+        => StoragePaths.ProjectFilePath(StoragePaths.ConversationsDirectory, testPath);
+
+    /// <summary>旧版单文件布局的 UI 文件路径（&lt;ProjectKey&gt;.ui.json）。</summary>
+    private static string LegacyUiFile(string testPath)
+        => Path.ChangeExtension(LegacyMainFile(testPath), ".ui.json");
+
+    /// <summary>清理该测试解决方案产生的目录存储、旧单文件与 .bak 备份。</summary>
+    private static void CleanupAll(string testPath)
+    {
+        ChatPersistenceService.DeleteAllSessions(testPath);
+        TryDelete(LegacyMainFile(testPath));
+        TryDelete(LegacyUiFile(testPath));
+        TryDelete(StoragePaths.LegacyBackupPath(LegacyMainFile(testPath)));
+        TryDelete(StoragePaths.LegacyBackupPath(LegacyUiFile(testPath)));
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // 清理失败不影响测试结论
+        }
     }
 }

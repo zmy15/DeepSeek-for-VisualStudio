@@ -1335,6 +1335,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 _apiService?.ResetAccumulatedStats();
                 RestoreCacheStatsFromSession();
 
+                // ── 按需加载：切换到该会话时才读取它的会话文件（原地填充，引用不变）──
+                ChatPersistenceService.LoadSessionInto(_solutionPath, _activeSession);
+
                 // ── 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）──
                 var sessionSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
 
@@ -3894,6 +3897,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 if (_activeSession != null)
                 {
+                    // ── 按需加载：回退到的会话同样是壳对象，先读取它的会话文件 ──
+                    ChatPersistenceService.LoadSessionInto(_solutionPath, _activeSession);
+
                     // ── 统一快照：新格式优先，旧格式惰性迁移 ──
                     var fallbackSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
 
