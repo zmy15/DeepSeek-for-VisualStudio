@@ -27,9 +27,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
         /// <summary>
         /// 按会话 Id 缓存的输入区草稿（输入框文本 + 待发附件路径）。
         /// <para>
-        /// 仅存在于控件生命周期内的内存中，不写入 sessions.json，也不在
-        /// <see cref="ChatSession"/> 上新增字段：需求只要求「切换会话再切回能保留」，
-        /// 不做跨重启恢复，避免为了 UI 草稿污染会话持久化格式。
+        /// 缓存为运行时快照，同时由 <see cref="InputDraftStore"/> 落盘到
+        /// <see cref="StoragePaths.DraftsDirectory"/>：VS 不退出而面板被隐藏、或进程异常终止时，
+        /// 没发出去的文本与附件仍能恢复。草稿不写入会话文件，避免污染会话持久化格式。
         /// </para>
         /// <para>
         /// 键为 <see cref="ChatSession.Id"/>，使用序数比较与会话查找口径保持一致。
@@ -68,6 +68,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (text.Length == 0 && filePaths.Count == 0)
             {
                 _sessionInputDrafts.Remove(sessionId!);
+                // 内存为空时同步删掉落盘草稿，否则重启后会把已清空的草稿又恢复出来
+                InputDraftStore.Delete(_solutionPath, sessionId);
                 return;
             }
 
@@ -76,6 +78,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Text = text,
                 FilePaths = filePaths,
             };
+
+            // 草稿同步落盘：只存内存的话，面板隐藏/进程退出后草稿就丢了
+            InputDraftStore.Save(_solutionPath, sessionId, text, filePaths);
         }
 
         /// <summary>
@@ -86,7 +91,22 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             SessionInputDraft? draft = null;
             if (!string.IsNullOrEmpty(sessionId))
-                _sessionInputDrafts.TryGetValue(sessionId!, out draft);
+            {
+                if (!_sessionInputDrafts.TryGetValue(sessionId!, out draft))
+                {
+                    // 内存缓存里没有：尝试读盘上上次留下的草稿（重启/重新打开后的恢复入口）
+                    if (InputDraftStore.TryLoad(_solutionPath, sessionId, out string diskText, out List<string> diskPaths))
+                    {
+                        draft = new SessionInputDraft
+                        {
+                            Text = diskText,
+                            FilePaths = diskPaths,
+                        };
+                        // 回填内存缓存，后续再切回不必重复读盘
+                        _sessionInputDrafts[sessionId!] = draft;
+                    }
+                }
+            }
 
             // 赋值会触发 InputTextBox_TextChanged：占位提示显隐、@ / 补全检测都会随之刷新。
             // 但若草稿末尾正好是 @ 或 /，补全弹框会被自动打开，切会话时属于误弹，这里主动关闭。
@@ -129,6 +149,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
         {
             if (string.IsNullOrEmpty(sessionId)) return;
             _sessionInputDrafts.Remove(sessionId!);
+            // 草稿文件一并删除：发送成功或会话被删除后，不能再在重启时恢复出来
+            InputDraftStore.Delete(_solutionPath, sessionId);
         }
 
         #endregion
@@ -1078,6 +1100,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
             if (_activeSession == null) return;
             _activeSession.LastActiveAt = DateTime.Now;
             PopulateSessionComboBox();
+
+            // 这里不依赖「后续 SaveCurrentSession 会带上该值」：提交消息后的运行路径
+            // 不保证还会触发一次保存，不主动提交就会让历史排序的新值永不落盘。
+            // 后台通道自带内容哈希去重，没有变化的文件不会重复写盘。
+            if (_sessionsContainer != null)
+                ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
         }
 
         /// <summary>
@@ -1267,15 +1295,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
         #pragma warning disable VSTHRD100 // async void 用于会话切换（从事件处理程序调用），异常已在方法内处理
         private async void SwitchToSession(ChatSession session)
         {
-            // 切换会话前先退出标题栏就地编辑态：编辑框绑定的是旧会话，留着会改错对象。
-            CancelCurrentSessionTitleEdit();
-
             ResetConversationElapsedTimer();
             _discardContextOnNextSend = false;
             _contextManager.ClearConversationResetNotice();
             try
             {
                 if (session == null || session == _activeSession) return;
+
+                // 确认确实要切换到别的会话后才退出标题栏就地编辑态：编辑框绑定的是旧会话，
+                // 留着会改错对象；但点在当前会话上时不应把用户正在输入的标题一并丢掉。
+                CancelCurrentSessionTitleEdit();
 
                 // ── 先让出一帧 ──
                 // 从保存旧会话到重建消息 HTML 是一段连续占用 UI 线程的同步代码，期间界面完全不重绘。
@@ -3776,6 +3805,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
             {
                 Logger.Error($"CreateNewChat 异常: {ex.Message}", ex);
                 StatusLabel.Text = string.Format(LocalizationService.Instance["session.createNew"] + ": {0}", ex.Message);
+
+                // 上面已用 persist:false 把旧会话状态写回内存，异常会跳过统一的保存提交，
+                // 不补偿保存这份写回结果就永远不会落盘。
+                try
+                {
+                    if (_sessionsContainer != null)
+                        ChatPersistenceService.SaveSessionsInBackground(_solutionPath, _sessionsContainer);
+                }
+                catch (Exception saveEx)
+                {
+                    Logger.Warn($"[会话] CreateNewChat 异常后补偿保存失败: {saveEx.Message}");
+                }
             }
         }
 
@@ -3879,6 +3920,20 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // 而历史浮层按 LastActiveAt 降序展示 —— 若此处取 FirstOrDefault()，
                 // 删除当前会话后会跳到**最旧**的会话，与用户在列表中看到的顺序相反。
                 _activeSession = SelectFallbackSession(_sessionsContainer.Sessions);
+
+                // 被删的是最后一个会话时，容器会变空；而 ChatPersistenceService.TryBuildDirtyFiles
+                // 对空容器直接拒绝保存（防止加载未完成时用空索引覆盖磁盘数据），
+                // 这次删除就会静默丢失（重启后被删会话又回来），关闭 VS 时的兜底保存也因
+                // _activeSession == null 变成空操作。按 CleanupUnusedEmptySessions 的既有惯例
+                // 补建一个空会话，保证容器永不为空，删除结果才能真正落盘。
+                bool createdEmptyFallback = false;
+                if (_activeSession == null)
+                {
+                    _activeSession = CreateNewSessionInternal();
+                    _sessionsContainer.Sessions.Add(_activeSession);
+                    createdEmptyFallback = true;
+                }
+
                 _sessionsContainer.ActiveSessionId = _activeSession?.Id;
 
                 ResetActiveAgentToAsk();
@@ -3895,7 +3950,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     ClearEditTransientState();
                 }
 
-                if (_activeSession != null)
+                // 补建的空会话没有任何历史文件，跳过按需加载与快照恢复（其 _tree 已由
+                // CreateNewSessionInternal 初始化为空树，不会残留被删会话的树）。
+                if (_activeSession != null && !createdEmptyFallback)
                 {
                     // ── 按需加载：回退到的会话同样是壳对象，先读取它的会话文件 ──
                     ChatPersistenceService.LoadSessionInto(_solutionPath, _activeSession);

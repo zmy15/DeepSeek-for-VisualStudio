@@ -10,6 +10,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DeepSeek_v4_for_VisualStudio.Services
@@ -137,6 +138,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>后台写盘循环是否在运行，防止并发拉起多个循环。</summary>
         private static bool _writeLoopRunning;
+
+        /// <summary>单个文件写盘失败后的最大重试次数（超过则放弃并记错误日志）。</summary>
+        private const int MaxWriteRetries = 3;
+
+        /// <summary>
+        /// 是否有后台循环正在写盘一个已取出的批次。
+        /// 后台循环在锁内把整批 <see cref="_pendingWrites"/> 取走并清空队列，
+        /// 那批文件此刻已不在队列里；没有本标记时 <see cref="FlushBackgroundWrites"/> 会误以为已写完而提前返回。
+        /// 受 <see cref="_pendingWriteLock"/> 保护，批次结束时用 <see cref="Monitor"/> 唤醒等待省。
+        /// </summary>
+        private static bool _isWritingBatch;
+
+        /// <summary>刷盘时等待在途写盘批次完成的最长时间（防止永久失败时卡住退出路径）。</summary>
+        private static readonly TimeSpan FlushWaitTimeout = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// 各文件连续写盘失败的次数（key = 大小写不敏感绝对路径）。
+        /// 写失败的文件会重新入队等待下一个合并窗口重试，达到 <see cref="MaxWriteRetries"/> 后放弃。
+        /// 与 <see cref="_pendingWrites"/> 共用 <see cref="_pendingWriteLock"/> 保护。
+        /// </summary>
+        private static readonly Dictionary<string, int> _writeFailureCounts = new(StringComparer.OrdinalIgnoreCase);
 
         #endregion
 
@@ -821,7 +843,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             // 只写内容变化过的文件：未加载的壳会话已被 TryBuildDirtyFiles 过滤，不会覆盖磁盘历史
             foreach (var file in dirtyFiles)
-                WriteJsonAtomically(file.Key, file.Value);
+                WriteWithRetry(file.Key, file.Value);
         }
 
         /// <summary>
@@ -883,6 +905,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// </summary>
         public static void FlushBackgroundWrites()
         {
+            DateTime deadline = DateTime.UtcNow + FlushWaitTimeout;
+
             while (true)
             {
                 KeyValuePair<string, string> next;
@@ -890,13 +914,29 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 {
                     _writeGeneration++;
                     if (_pendingWrites.Count == 0)
-                        return;
+                    {
+                        // 队列已空不代表写完了：后台循环可能已把整批取走正在写盘。
+                        // 此时若直接返回，紧随其后的进程退出会丢掉这批文件。
+                        if (!_isWritingBatch)
+                            return;
+
+                        TimeSpan remaining = deadline - DateTime.UtcNow;
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            Logger.Warn("[会话] 等待在途写盘批次超时，可能有文件尚未落盘");
+                            return;
+                        }
+
+                        // Monitor.Wait 释放 _pendingWriteLock；批次写完时后台循环会 PulseAll 唤醒
+                        Monitor.Wait(_pendingWriteLock, remaining);
+                        continue;
+                    }
 
                     next = _pendingWrites.First();
                     _pendingWrites.Remove(next.Key);
                 }
 
-                WriteJsonAtomically(next.Key, next.Value);
+                WriteWithRetry(next.Key, next.Value);
             }
         }
 
@@ -936,12 +976,26 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
                     batch = _pendingWrites.ToList();
                     _pendingWrites.Clear();
+                    // 已取出的批次不再属于队列，必须用标记告知 FlushBackgroundWrites 还有在途写盘
+                    _isWritingBatch = true;
                 }
 
-                // WriteJsonAtomically 自行兜住异常，这里无需再包 try：
+                // WriteWithRetry 自行兜住异常，这里无需再包 try：
                 // 后台循环里逃逸的异常会终结进程。
-                foreach (var pending in batch)
-                    WriteJsonAtomically(pending.Key, pending.Value);
+                try
+                {
+                    foreach (var pending in batch)
+                        WriteWithRetry(pending.Key, pending.Value);
+                }
+                finally
+                {
+                    // 批次写完才清标记并唤醒等待者，避免 FlushBackgroundWrites 提前返回
+                    lock (_pendingWriteLock)
+                    {
+                        _isWritingBatch = false;
+                        Monitor.PulseAll(_pendingWriteLock);
+                    }
+                }
             }
         }
 
@@ -969,10 +1023,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             try
             {
-                // index.json：容器级元信息 + 会话轻量元数据（含会话顺序）
-                string indexJson = JsonSerializer.Serialize(BuildSessionIndex(container), WriteJsonOptions);
-                AddIfChanged(StoragePaths.IndexFilePath(projectDir), indexJson, dirtyFiles);
-
                 foreach (var session in container.Sessions)
                 {
                     if (session == null || string.IsNullOrWhiteSpace(session.Id))
@@ -981,26 +1031,48 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         continue;
                     }
 
-                    string sessionPath = StoragePaths.SessionFilePath(projectDir, session.Id);
-                    string loadedKey = BuildLoadedSessionKey(projectDir, session.Id);
-
-                    // 未加载守卫：未在本进程按需加载过的壳会话不得重写磁盘上的会话文件，
-                    // 否则会用空 History 覆盖既有历史；其元数据仍随 index.json 更新。
-                    bool isLoaded;
-                    lock (_loadedSessionLock)
+                    // 单会话隔离：某条会话数据异常（历史结构异常、序列化抛错）只跳过它本身，
+                    // 不能让一条坏数据把整批文件（含其余会话与索引）一起丢掉。
+                    try
                     {
-                        isLoaded = _loadedSessionIds.Contains(loadedKey);
+                        string sessionPath = StoragePaths.SessionFilePath(projectDir, session.Id);
+                        string loadedKey = BuildLoadedSessionKey(projectDir, session.Id);
+
+                        // 未加载守卫：未在本进程按需加载过的壳会话不得重写磁盘上的会话文件，
+                        // 否则会用空 History 覆盖既有历史；其元数据仍随 index.json 更新。
+                        bool isLoaded;
+                        lock (_loadedSessionLock)
+                        {
+                            isLoaded = _loadedSessionIds.Contains(loadedKey);
+                        }
+
+                        if (!isLoaded && File.Exists(sessionPath))
+                            continue;
+
+                        string sessionJson = JsonSerializer.Serialize(session, WriteJsonOptions);
+                        AddIfChanged(sessionPath, sessionJson, dirtyFiles);
+
+                        // UI 文件：该会话无界面树时写空 UiContainer，保持「空容器覆盖残留」语义
+                        string uiJson = JsonSerializer.Serialize(BuildSessionUiContainer(session), WriteJsonOptions);
+                        AddIfChanged(StoragePaths.SessionUiFilePath(projectDir, session.Id), uiJson, dirtyFiles);
                     }
+                    catch (Exception ex)
+                    {
+                        Logger.Error($"[会话] 会话序列化失败，已跳过该会话: {session.Id}", ex);
+                    }
+                }
 
-                    if (!isLoaded && File.Exists(sessionPath))
-                        continue;
-
-                    string sessionJson = JsonSerializer.Serialize(session, WriteJsonOptions);
-                    AddIfChanged(sessionPath, sessionJson, dirtyFiles);
-
-                    // UI 文件：该会话无界面树时写空 UiContainer，保持「空容器覆盖残留」语义
-                    string uiJson = JsonSerializer.Serialize(BuildSessionUiContainer(session), WriteJsonOptions);
-                    AddIfChanged(StoragePaths.SessionUiFilePath(projectDir, session.Id), uiJson, dirtyFiles);
+                // index.json 放在最后写：它是「目录结构已建立完成」的标记（与 WriteContainerToDirectory 语义一致），
+                // 中途退出时磁盘索引不会先引用尚未写出的会话文件。
+                // 索引序列化失败也不影响上面已经收集的会话文件。
+                try
+                {
+                    string indexJson = JsonSerializer.Serialize(BuildSessionIndex(container), WriteJsonOptions);
+                    AddIfChanged(StoragePaths.IndexFilePath(projectDir), indexJson, dirtyFiles);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"[会话] 索引序列化失败: {Path.GetFileName(projectDir)}", ex);
                 }
 
                 return true;
@@ -1026,7 +1098,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (_lastWrittenHashes.TryGetValue(filePath, out byte[]? previous)
                     && previous != null && HashesEqual(previous, hash))
                 {
-                    return;
+                    // 哈希一致还要确认磁盘文件确实还在：文件可能被外部删除或清理过，
+                    // 只看内存哈希会误判「未变化」而永久跳过写入。
+                    if (File.Exists(filePath))
+                        return;
                 }
             }
 
@@ -1118,6 +1193,59 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 带有限重试的写盘：失败后把内容重新放回后台队列，等下一个合并窗口再试。
+        /// <para>
+        /// 写盘失败通常来自瞬时原因（目标文件被扫描程序/云同步盘占用、磁盘临时不可写），
+        /// 直接丢弃会让这次保存永久丢失：<see cref="WriteJsonAtomically"/> 失败时不会更新
+        /// <c>_lastWrittenHashes</c>，只有后续再发生保存才会重新入队。
+        /// </para>
+        /// </summary>
+        /// <param name="filePath">正式存储文件路径。</param>
+        /// <param name="json">已序列化的完整内容。</param>
+        /// <returns>本次写盘是否成功；失败时内容留在队列中等待重试（达到上限则放弃）。</returns>
+        private static bool WriteWithRetry(string filePath, string json)
+        {
+            if (WriteJsonAtomically(filePath, json))
+            {
+                lock (_pendingWriteLock)
+                {
+                    _writeFailureCounts.Remove(filePath);
+                }
+                return true;
+            }
+
+            bool needStartLoop = false;
+            lock (_pendingWriteLock)
+            {
+                _writeFailureCounts.TryGetValue(filePath, out int failures);
+                failures++;
+
+                if (failures > MaxWriteRetries)
+                {
+                    // 已达上限：放弃重试，避免永久失败的文件（目录无权限、磁盘已满）无限占用写盘循环
+                    _writeFailureCounts.Remove(filePath);
+                    Logger.Error($"[会话] 写盘连续失败 {MaxWriteRetries} 次，放弃重试: {Path.GetFileName(filePath)}");
+                    return false;
+                }
+
+                _writeFailureCounts[filePath] = failures;
+                // 重新入队（保留最新内容），由后台循环在下一个合并窗口重试
+                _pendingWrites[filePath] = json;
+                _writeGeneration++;
+                needStartLoop = !_writeLoopRunning;
+                if (needStartLoop)
+                    _writeLoopRunning = true;
+            }
+
+            if (needStartLoop)
+            {
+                // 后台循环可能已退出（队列曾排空），重新拉起以完成重试
+                _ = Task.Run(ProcessPendingWritesAsync);
+            }
+            return false;
+        }
+
+        /// <summary>
         /// 删除指定解决方案的全部会话存储（整个项目目录）。
         /// <para>
         /// 同时清理内存中的增量哈希缓存、已加载会话标记与该目录挂起的后台写盘请求，
@@ -1127,6 +1255,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public static void DeleteAllSessions(string? solutionPath)
         {
             string projectDir = GetStoragePath(solutionPath);
+
+            // 先等在途写盘批次完成：后台循环会把整批待写项从队列取走，那批文件已不在队列里，
+            // 若直接删目录，它们会随后被写回来让目录复活。
+            FlushBackgroundWrites();
+
             try
             {
                 if (Directory.Exists(projectDir))
@@ -1138,6 +1271,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 兼容旧版单文件布局：一并删除遗留的主文件与 UI 文件（迁移后的 .bak 备份保留）
                 TryDeleteFile(GetLegacyStoragePath(solutionPath));
                 TryDeleteFile(GetLegacyUiStoragePath(solutionPath));
+
+                // 输入区草稿存在独立目录，需要单独清理，否则清空会话后草稿文件残留
+                InputDraftStore.DeleteAll(solutionPath);
 
                 ClearInMemoryStateForDirectory(projectDir);
             }
@@ -1192,6 +1328,14 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     .ToList())
                 {
                     _pendingWrites.Remove(key);
+                }
+
+                // 失败计数一并清掉，避免删除重建同名文件时误用旧计数提前放弃重试
+                foreach (var key in _writeFailureCounts.Keys
+                    .Where(k => k.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase))
+                    .ToList())
+                {
+                    _writeFailureCounts.Remove(key);
                 }
             }
 
