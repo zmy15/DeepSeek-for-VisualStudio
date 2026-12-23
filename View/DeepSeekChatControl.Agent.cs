@@ -1970,10 +1970,19 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // ── 判定两路子任务是否需要执行（全部在调用线程完成，避免后台线程读 _entries 竞态）──
                 //     整轮尚未结束（存在待继续 Handoff）时不折叠，等链尾那次收尾再做；
-                //     TurnHasToolLoop 只统计仍在回放的条目，后续阶段追加的新工具循环会重新返回 true。
-                bool runFold = _pendingHandoff == null
-                    && manager.TurnHasToolLoop(turnIndex)
-                    && !string.IsNullOrWhiteSpace(BuildTurnToolLoopTranscript(manager, turnIndex));
+                //     待折轮次取「全部仍含工具循环的轮次」而不只当前 turnIndex：
+                //     用户在任务执行中追加引导会开启新轮次，旧轮次若只按当前轮折叠就会永久残留整段工具记录。
+                var foldTargets = new List<(int TurnIndex, string Transcript)>();
+                if (_pendingHandoff == null)
+                {
+                    foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
+                    {
+                        string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
+                        if (!string.IsNullOrWhiteSpace(transcript))
+                            foldTargets.Add((pendingTurn, transcript));
+                    }
+                }
+                bool runFold = foldTargets.Count > 0;
 
                 // 记忆提取守卫：Plan 不提取、无记忆服务不提取、纯图片轮次/无回答内容不提取
                 bool runMemory = allowMemoryExtraction
@@ -1987,10 +1996,19 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 var sharedPrefix = manager.BuildSubTaskSharedPrefix();
                 if (sharedPrefix == null || sharedPrefix.Count == 0) return;
 
-                var foldMessages = runFold
-                    ? manager.BuildSubTaskMessagesFromPrefix(
-                        sharedPrefix, AiPrompts.TurnToolLoopSummaryUserPrompt, AiPrompts.TurnToolLoopSummarySystemPrompt)
-                    : null;
+                // ── 每轮各建一份子任务消息：把该轮自己的工具记录附到 user 提示之后 ──
+                //     当前提示词只认「最新一条[本轮用户需求]到对话末尾」，被引导打断的旧轮次
+                //     必须显式带上自己的记录，否则模型只会重复总结最后一轮（总结串台）。
+                var foldJobs = new List<(int TurnIndex, List<ChatApiMessage> Messages)>();
+                foreach (var target in foldTargets)
+                {
+                    string foldUserPrompt = AiPrompts.TurnToolLoopSummaryUserPrompt
+                        + "\n\n本次只整理第 " + target.TurnIndex + " 轮（该轮可能被用户中途引导打断过），不要整理其它轮次。\n"
+                        + "该轮工具交互记录如下：\n"
+                        + target.Transcript;
+                    foldJobs.Add((target.TurnIndex, manager.BuildSubTaskMessagesFromPrefix(
+                        sharedPrefix, foldUserPrompt, AiPrompts.TurnToolLoopSummarySystemPrompt)));
+                }
                 var memoryMessages = runMemory
                     ? manager.BuildSubTaskMessagesFromPrefix(
                         sharedPrefix, AiPrompts.MemoryAutoRecordUserPrompt, AiPrompts.MemoryAutoRecordSystemPrompt)
@@ -2013,8 +2031,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     memoryApi?.Dispose();
                     _ = Task.Run(async () =>
                     {
-                        if (runFold && foldMessages != null)
-                            await RunTurnFoldSubTaskAsync(agent, foldMessages, manager, turnIndex).ConfigureAwait(false);
+                        // 多轮折叠串行执行：FoldTurnToolLoop 走压缩闸门互斥，避免并发写历史
+                        foreach (var job in foldJobs)
+                            await RunTurnFoldSubTaskAsync(agent, job.Messages, manager, job.TurnIndex).ConfigureAwait(false);
                         if (runMemory && memoryMessages != null)
                             await RunMemoryExtractionSubTaskAsync(agent, memoryMessages, memoryService, sessionId, solutionPath).ConfigureAwait(false);
                     });
@@ -2022,14 +2041,16 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 }
 
                 // ── 并发发起：两路各自用独立客户端，互不阻塞 ──
-                if (runFold && foldApi != null && foldMessages != null)
+                if (runFold && foldApi != null && foldJobs.Count > 0)
                 {
                     var foldAgent = CreateIsolatedSubTaskAgent(foldApi, memoryService);
                     _ = Task.Run(async () =>
                     {
                         try
                         {
-                            await RunTurnFoldSubTaskAsync(foldAgent, foldMessages, manager, turnIndex).ConfigureAwait(false);
+                            // 多轮折叠串行执行：共用同一隔离客户端，避免并发写历史争夺压缩闸门
+                            foreach (var job in foldJobs)
+                                await RunTurnFoldSubTaskAsync(foldAgent, job.Messages, manager, job.TurnIndex).ConfigureAwait(false);
                         }
                         finally
                         {

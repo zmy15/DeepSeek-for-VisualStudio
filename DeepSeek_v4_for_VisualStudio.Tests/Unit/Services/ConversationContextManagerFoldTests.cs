@@ -380,4 +380,86 @@ public class ConversationContextManagerFoldTests
             && m.Content != null && m.Content.StartsWith("[Git Context]", StringComparison.Ordinal))
             .Should().Be(1);
     }
+
+    /// <summary>
+    /// 回归：用户中途追加引导会让 TurnIndex 递增，被打断的旧轮次工具循环仍须被识别为待折叠，
+    /// 且支持逐轮折叠——每轮插入各自的总结，不串台。
+    /// </summary>
+    [Fact]
+    public void GetTurnIndexesPendingFold_ReturnsAllToolLoopTurns_AndEachTurnFoldsSeparately()
+    {
+        var manager = new ConversationContextManager();
+
+        // 第 1 轮：工具循环（随后被用户引导打断）
+        manager.AddUserMessage("第一问");
+        int turn1 = manager.CurrentTurnIndex;
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_1", "grep_search", """{"query":"abc"}"""),
+        });
+        manager.AddToolResult("call_1", "grep_search", "命中 3 处");
+        manager.AddAssistantMessage("第一答");
+
+        // 第 2 轮：引导开启的新轮次，同样带工具循环
+        manager.AddUserMessage("第二问");
+        int turn2 = manager.CurrentTurnIndex;
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_2", "read_file", """{"filePath":"a.cs"}"""),
+        });
+        manager.AddToolResult("call_2", "read_file", "文件内容");
+        manager.AddAssistantMessage("第二答");
+
+        // 两轮都在待折叠集合里（升序）
+        manager.GetTurnIndexesPendingFold().Should().Equal(turn1, turn2);
+
+        // 逐轮折叠：各自插入自己的总结
+        manager.FoldTurnToolLoop(turn1, "第一轮总结").Should().BeTrue();
+        manager.FoldTurnToolLoop(turn2, "第二轮总结").Should().BeTrue();
+
+        var all = manager.BuildApiMessages();
+        all.Should().Contain(m => m.Content != null && m.Content.Contains("第一轮总结"));
+        all.Should().Contain(m => m.Content != null && m.Content.Contains("第二轮总结"));
+        all.Should().NotContain(m => m.Role == "tool");
+    }
+
+    /// <summary>
+    /// 已折叠轮次的工具循环退出回放，不再被识别为待折叠，避免收尾调度重复折叠。
+    /// </summary>
+    [Fact]
+    public void GetTurnIndexesPendingFold_ExcludesTurn_AfterFold()
+    {
+        var manager = BuildToolLoopTurn(out int turnIndex);
+
+        manager.GetTurnIndexesPendingFold().Should().Equal(turnIndex);
+
+        manager.FoldTurnToolLoop(turnIndex, "本轮总结").Should().BeTrue();
+
+        manager.GetTurnIndexesPendingFold().Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// 单轮与纯文本轮：待折轮次集合与 TurnHasToolLoop 判定保持一致，纯文本轮不进入集合。
+    /// </summary>
+    [Fact]
+    public void GetTurnIndexesPendingFold_MatchesTurnHasToolLoop_ForTextOnlyAndSingleToolLoopTurn()
+    {
+        var manager = new ConversationContextManager();
+
+        manager.AddUserMessage("只需回答");
+        manager.AddAssistantMessage("直接回答");
+        manager.GetTurnIndexesPendingFold().Should().BeEmpty();
+
+        manager.AddUserMessage("请搜索并读取文件");
+        int toolTurn = manager.CurrentTurnIndex;
+        manager.AddAssistantMessage(null, null, new List<ToolCall>
+        {
+            CreateToolCall("call_1", "grep_search", """{"query":"abc"}"""),
+        });
+        manager.AddToolResult("call_1", "grep_search", "命中 3 处");
+        manager.AddAssistantMessage("最终输出");
+
+        manager.TurnHasToolLoop(toolTurn).Should().BeTrue();
+        manager.GetTurnIndexesPendingFold().Should().Equal(toolTurn);
+    }
 }

@@ -1547,6 +1547,33 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 取得所有仍包含可折叠工具循环记录的轮次序号（升序去重）。
+        /// </summary>
+        /// <returns>待折叠轮次序号列表；无待折叠轮次时返回空列表。</returns>
+        /// <remarks>
+        /// 判定口径与 <see cref="TurnHasToolLoop"/> 一致：只统计 <c>Replay == true</c> 的条目。
+        /// 用于轮次收尾时一次性折叠「被用户引导打断而新开轮次」遗留的旧轮次工具循环，
+        /// 避免旧轮次的工具记录因新轮次开启而失去唯一的折叠时机。
+        /// </remarks>
+        public List<int> GetTurnIndexesPendingFold()
+        {
+            // 用 SortedSet 顺带完成去重与升序，多轮折叠按轮次顺序串行执行
+            var pending = new SortedSet<int>();
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                var entry = _entries[i];
+                if (entry == null || !entry.Replay || entry.TurnIndex <= 0)
+                    continue;
+
+                if (entry.HasToolCalls || entry.ToolCalls is { Count: > 0 })
+                    pending.Add(entry.TurnIndex);
+            }
+
+            return new List<int>(pending);
+        }
+
+        /// <summary>
         /// 取得「已折叠轮次 → 折叠总结条目下标」的映射，按需构建并随历史写入版本失效。
         /// </summary>
         /// <returns>映射实例（只读消费，调用方不得修改）。</returns>
