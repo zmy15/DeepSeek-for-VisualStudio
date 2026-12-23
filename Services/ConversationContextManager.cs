@@ -1922,6 +1922,37 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 判断给定文本是否为 Handoff 身份边界提示（<see cref="AiPrompts.HandoffRoleBoundaryPrompt"/>）。
+        /// 仅用于存量兜底：精准剔除残留历史中段的该提示，避免误伤自定义 system 消息与旧版 volatile 快照。
+        /// </summary>
+        /// <param name="content">待判定的 system 条目内容</param>
+        /// <returns>是 Handoff 身份边界提示返回 true，否则返回 false</returns>
+        private static bool IsHandoffBoundaryHintContent(string? content)
+        {
+            if (string.IsNullOrWhiteSpace(content))
+                return false;
+
+            string prompt = AiPrompts.HandoffRoleBoundaryPrompt;
+            if (string.IsNullOrWhiteSpace(prompt))
+                return false;
+
+            string trimmed = content.Trim();
+            string promptTrimmed = prompt.Trim();
+            if (string.Equals(trimmed, promptTrimmed, StringComparison.Ordinal))
+                return true;
+
+            // 存量历史里该提示可能被裁剪或改写过后缀（如只保留首句），
+            // 但开头的「>  **身份边界提示**：」标识段不变，改用该标识段做前缀匹配。
+            int colonIndex = promptTrimmed.IndexOfAny(new[] { '：', ':' });
+            string marker = colonIndex > 0
+                ? promptTrimmed.Substring(0, colonIndex).TrimEnd()
+                : promptTrimmed;
+
+            return marker.Length >= 8
+                && trimmed.StartsWith(marker, StringComparison.Ordinal);
+        }
+
+        /// <summary>
         /// 在 <c>_entries</c> 的 <paramref name="fromIndex"/>~<paramref name="entryLimit"/> 区间内
         /// 顺序查找与 <paramref name="msg"/> 对应的条目，返回下标；未找到返回 -1。
         ///
@@ -2462,16 +2493,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (!entry.Replay)
                     continue;
 
-                // ── 存量兜底：不归属任何轮次的非 volatile system 注入不参与回放 ──
-                //     Handoff 身份边界提示等轮内注入早期按默认 turnIndex=-1 落库，
-                //     永远进不了轮次折叠的收集范围（GetTurnToolLoopEntryIndexes 要求 TurnIndex 相等），
-                //     于是 Replay 恒为 true，被后续轮次推到历史中段长期残留。
-                //     历史中段的 system 只允许 volatile 快照（它需要在历史里占位以保护前缀缓存）；
-                //     稳定/动态结构前缀由字段在循环外重建，不来自这里。
+                // ── 存量兜底：残留历史中段的 Handoff 身份边界提示不参与回放 ──
+                //     Handoff 身份边界提示早期按默认 turnIndex=-1 落库时会永久 Replay=true，
+                //     被后续轮次推到历史中段长期残留。这里只精准剔除该提示本身，
+                //     不能按「所有 TurnIndex<=0 的非 volatile system」一刀切——那会误伤
+                //     用户自定义 system 消息和旧版 volatile 快照迁移后遗留的 [IDE Context] 块。
                 if (string.Equals(entry.Role, "system", StringComparison.Ordinal)
                     && entry.TurnIndex <= 0
                     && !entry.IsVolatileSnapshot
-                    && !IsVolatileSnapshotContent(entry.Content)
+                    && IsHandoffBoundaryHintContent(entry.Content)
                     && i < lastReplayableIndex)
                     continue;
 
