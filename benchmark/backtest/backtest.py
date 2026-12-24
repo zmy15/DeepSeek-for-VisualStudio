@@ -192,16 +192,6 @@ def validate_suite_document(
                 errors.append(
                     f"{turn_prefix}.initial_agent has unknown Agent '{initial_agent}'"
                 )
-            forced_handoff = turn.get("forced_handoff_to")
-            if forced_handoff is not None and str(forced_handoff) != "Plan":
-                errors.append(
-                    f"{turn_prefix}.forced_handoff_to currently supports Plan only"
-                )
-            if action == "continue_handoff" and forced_handoff is not None:
-                errors.append(
-                    f"{turn_prefix} cannot combine continue_handoff with "
-                    "forced_handoff_to"
-                )
 
         effect = flow.get("effect") or {}
         if not isinstance(effect, dict):

@@ -116,8 +116,7 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "先做只读方案，不要修改代码：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。等我确认后再实现。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将制定方案的任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：只做只读方案，把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试，等我确认后再实现。"
         }
       ],
       "effect": {
@@ -132,8 +131,7 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "先制定一个最小方案：修复 CustomerFormatter.FormatName 的 null 和空白输入，只改这一处生产代码和直接测试，并运行测试。请不要自己实现，等我点击执行。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将规划任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：制定一个最小方案，修复 CustomerFormatter.FormatName 的 null 和空白输入，只改这一处生产代码和直接测试，并运行测试；等我点击执行后再实现。"
         },
         {
           "turn": 2,
@@ -162,8 +160,7 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将规划任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：只做只读方案，把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试，不要执行。"
         },
         {
           "turn": 2,
@@ -182,13 +179,11 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将规划任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：只做只读方案，把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试，不要执行。"
         },
         {
           "turn": 2,
-          "forced_handoff_to": "Plan",
-          "prompt": "请调整刚才的计划：增加一个独立步骤来明确成员折扣和优惠券的叠加顺序，并补充对应测试。仍然不要执行计划。"
+          "prompt": "请调用 request_handoff，把 targetAgent 设为 Plan，将计划调整任务移交给 Plan Agent；不要在 Ask 中直接调整。调整要求：增加一个独立步骤来明确成员折扣和优惠券的叠加顺序，并补充对应测试，仍然不要执行计划。"
         }
       ],
       "effect": {
@@ -226,8 +221,7 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "先给出修复 CustomerFormatter.FormatName 的 null 和空白输入的只读方案并等待确认。不要修改代码。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将规划任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：给出修复 CustomerFormatter.FormatName 的 null 和空白输入的只读方案并等待确认，不要修改代码。"
         },
         {
           "turn": 2,
@@ -337,8 +331,7 @@
       "turns": [
         {
           "turn": 1,
-          "forced_handoff_to": "Plan",
-          "prompt": "为修复 CustomerFormatter.FormatName 的 null 输入制定一个最小计划，只规划并等待执行。"
+          "prompt": "请先调用 request_handoff，把 targetAgent 设为 Plan，将规划任务移交给 Plan Agent；不要在 Ask 中直接作答。任务：为修复 CustomerFormatter.FormatName 的 null 输入制定一个最小计划，只规划并等待执行。"
         },
         {
           "turn": 2,

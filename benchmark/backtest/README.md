@@ -6,7 +6,7 @@ headless runner, one clean fixture workspace per scenario, and records:
 - full Agent path and canonical path (terminal summary-only Ask hops removed);
 - every API request: prompt/completion tokens, cache hit/miss, request size, and duration;
 - token/cache usage grouped by Agent hop and by Agent type;
-- handoff trigger (`turn_start`, `forced_route`, `forced_handoff`, `auto_handoff`, `continue_handoff`, `chain_back`);
+- handoff trigger (`turn_start`, `auto_handoff`, `continue_handoff`, `chain_back`);
 - paused handoffs such as Plan -> Edit waiting for "start execution";
 - `runSubagent` / Explore delegation count;
 - workspace added/modified/deleted files and line churn;
@@ -38,12 +38,10 @@ Plan -> Explore
 clicking the UI "execute current plan" button. `Ask->Plan->Ask` and
 `Ask->Plan->Ask->Plan` exercise the persisted pending-plan follow-up path.
 
-Scenarios whose expected path starts with `Ask->Plan` use the benchmark-only
-`forced_handoff_to: "Plan"` switch. The runner records the Ask hop, then calls
-the production `ExecuteHandoffAsync` path to enter Plan. This deterministically
-covers the state transition without depending on whether the real Ask model
-chooses to call `request_handoff`; Plan itself still runs with production
-prompts, tools, context, and usage accounting.
+Scenarios whose expected path starts with `Ask->Plan` explicitly instruct Ask
+in the user prompt to call `request_handoff` with `targetAgent=Plan`. The Ask
+model makes the real tool call, and the production handoff path enters Plan;
+the benchmark does not override or synthesize the route.
 
 The matrix covers the production system's prompt-directed and programmatic
 routes. `request_handoff` accepts a target enum at the raw tool-schema level,
