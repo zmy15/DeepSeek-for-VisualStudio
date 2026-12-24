@@ -129,15 +129,19 @@ namespace BenchmarkRunner
                 options.MaxTurns);
             WorkspaceSnapshot initialSnapshot = WorkspaceSnapshot.Capture(caseDir);
 
-            using var apiService = new DeepSeekProvider(
+            var deepSeekProvider = new DeepSeekProvider(
                 apiKey,
                 options.Model,
                 requestTimeoutSeconds: 300,
                 baseUrl: options.BaseUrl);
-            apiService.ConfigureThinking(
+            deepSeekProvider.ConfigureThinking(
                 harnessProfile.ThinkingEnabled,
                 harnessProfile.ThinkingEffort);
-            apiService.PrefixCache = new PrefixCacheManager();
+            deepSeekProvider.PrefixCache = new PrefixCacheManager();
+            var flowObserver = new AgentFlowObserver();
+            using var apiService = new BenchmarkObservingProvider(
+                deepSeekProvider,
+                flowObserver);
 
             var buildService = new HeadlessBuildService(caseDir);
             var testService = new HeadlessTestService(caseDir, buildService);
@@ -151,7 +155,7 @@ namespace BenchmarkRunner
                 skillService: null,
                 testService: testService)
             {
-                ApiService = apiService,
+                ApiService = deepSeekProvider,
             };
             builtInTools.CurrentSolutionPath = solutionPath;
             builtInTools.WebSearchEnabled = false;
@@ -159,7 +163,9 @@ namespace BenchmarkRunner
             using var factory = new AgentFactory(
                 apiService,
                 builtInTools,
-                proxyHost.Manager);
+                proxyHost.Manager,
+                memoryService: null,
+                deepSeekSpecific: deepSeekProvider);
             using UserSimulator? userSimulator = userSimulation.Enabled
                 ? new UserSimulator(
                     apiKey,
@@ -191,18 +197,21 @@ namespace BenchmarkRunner
             var turnDocuments = new List<Dictionary<string, object?>>();
             var manifestTurns = new List<Dictionary<string, object?>>();
             int totalToolCalls = 0;
+            int subagentCallCount = 0;
             long totalDurationMs = 0;
             AgentTaskPlan? carriedPlan = null;
+            AgentHandoff? pendingHandoff = null;
+            BaseAgent? pendingHandoffSource = null;
+            string? pendingPlanOutput = null;
+            AgentResult? lastCompletedResult = null;
+            var verificationEffects =
+                new List<Dictionary<string, object?>>();
             var sessionStarted = Stopwatch.StartNew();
-            List<(int Turn, string Prompt)> fixedTurns = turns
+            List<TurnDefinition> fixedTurns = turns
                 .EnumerateArray()
-                .Select((turnElement, index) => (
-                    turnElement.TryGetProperty("turn", out JsonElement turnNumber)
-                        ? turnNumber.GetInt32()
-                        : index + 1,
-                    turnElement.TryGetProperty("user_prompt", out _)
-                        ? GetRequiredString(turnElement, "user_prompt")
-                        : GetRequiredString(turnElement, "prompt")))
+                .Select((turnElement, index) => TurnDefinition.Parse(
+                    turnElement,
+                    index + 1))
                 .ToList();
             var simulatedHistory = new List<(string User, string Assistant)>();
             int maxTurns = userSimulation.Enabled
@@ -215,6 +224,7 @@ namespace BenchmarkRunner
                     ? turnPosition + 1
                     : fixedTurns[turnPosition].Turn;
                 string? prompt;
+                TurnDefinition turnDefinition;
                 if (userSimulation.Enabled && turnPosition > 0)
                 {
                     if (userSimulator == null)
@@ -225,9 +235,17 @@ namespace BenchmarkRunner
                         CancellationToken.None);
                     if (string.IsNullOrWhiteSpace(prompt))
                         break;
+                    turnDefinition = new TurnDefinition
+                    {
+                        Turn = turnIndex,
+                        Prompt = prompt!,
+                    };
                 }
                 else
                 {
+                    turnDefinition = turnPosition < fixedTurns.Count
+                        ? fixedTurns[turnPosition]
+                        : new TurnDefinition { Turn = turnIndex };
                     prompt = turnPosition < fixedTurns.Count
                         ? fixedTurns[turnPosition].Prompt
                         : null;
@@ -238,54 +256,209 @@ namespace BenchmarkRunner
                 string turnPrompt = prompt!;
 
                 List<ChatApiMessage> beforeTurn = contextManager.GetFullContext();
+                WorkspaceSnapshot beforeTurnSnapshot =
+                    WorkspaceSnapshot.Capture(caseDir);
                 long promptBefore = apiService.TotalPromptTokens;
                 long completionBefore = apiService.TotalCompletionTokens;
                 long hitBefore = apiService.TotalCacheHitTokens;
                 long missBefore = apiService.TotalCacheMissTokens;
                 var turnStopwatch = Stopwatch.StartNew();
-
-                contextManager.AddUserMessage(turnPrompt);
-                var context = new AgentContext
-                {
-                    SolutionPath = solutionPath,
-                    ContextManager = contextManager,
-                    CurrentUserContent = turnPrompt,
-                    CancellationToken = CancellationToken.None,
-                    PreClassifiedTaskSize = harnessProfile.PreClassifiedTaskSize,
-                    ActivePlan = carriedPlan,
-                    ReadFileAsync = ReadFileAsync,
-                };
-
-                BaseAgent activeAgent = factory.GetAgent(harnessProfile.InitialAgent);
-                activeAgent.Context = context;
                 questionPolicy.BeginTurn();
                 Console.WriteLine($"[{caseId}] turn {turnIndex}: {turnPrompt}");
-                AgentResult result = await activeAgent.ExecuteAsync(turnPrompt, context);
-                if (questionPolicy.ShouldBlockHandoff)
+
+                AgentContext context;
+                AgentResult result;
+                BaseAgent finalAgent;
+                if (string.Equals(
+                    turnDefinition.Action,
+                    "continue_handoff",
+                    StringComparison.OrdinalIgnoreCase))
                 {
-                    if (result.Handoff != null)
+                    if (pendingHandoff == null
+                        || pendingHandoffSource == null)
                     {
-                        Console.WriteLine(
-                            "  handoff blocked: clarification was not answered");
+                        throw new InvalidOperationException(
+                            $"Turn {turnIndex} requested continue_handoff, "
+                            + "but no pending handoff exists.");
+                    }
+
+                    AgentHandoff handoff = pendingHandoff;
+                    BaseAgent sourceAgent = pendingHandoffSource;
+                    context = new AgentContext
+                    {
+                        SolutionPath = solutionPath,
+                        ContextManager = contextManager,
+                        CurrentUserContent = handoff.Prompt,
+                        CancellationToken = CancellationToken.None,
+                        PreClassifiedTaskSize =
+                            harnessProfile.PreClassifiedTaskSize,
+                        IsPlanningMode = true,
+                        ActivePlan = carriedPlan,
+                        PlanFilePath = carriedPlan?.PlanFilePath,
+                        ReadFileAsync = ReadFileAsync,
+                    };
+                    CaptureHandoffForwardedMessages(
+                        sourceAgent,
+                        handoff,
+                        lastCompletedResult);
+                    Console.WriteLine(
+                        $"  continue pending handoff: "
+                        + $"{sourceAgent.Definition.Type} -> {handoff.TargetAgent}");
+                    BaseAgent targetAgent =
+                        factory.GetAgent(handoff.TargetAgent);
+                    flowObserver.BeginHop(
+                        turnIndex,
+                        targetAgent.Definition.Type,
+                        "continue_handoff",
+                        sourceAgent.Definition.Type,
+                        handoff);
+                    var hopStopwatch = Stopwatch.StartNew();
+                    result = await sourceAgent.ExecuteHandoffAsync(
+                        handoff,
+                        context,
+                        carriedPlan,
+                        factory);
+                    flowObserver.EndHop(
+                        result,
+                        hopStopwatch.ElapsedMilliseconds);
+                    finalAgent = targetAgent;
+                    pendingHandoff = null;
+                    pendingHandoffSource = null;
+                    pendingPlanOutput = null;
+
+                    if (harnessProfile.AutoFollowHandoffs)
+                    {
+                        (result, finalAgent) =
+                            await FollowAutoHandoffsAsync(
+                                finalAgent,
+                                result,
+                                context,
+                                factory,
+                                maxDepth:
+                                    harnessProfile.MaxHandoffDepth,
+                                continueOnHandoffs:
+                                    turnDefinition.ContinueHandoffs,
+                                turnIndex,
+                                flowObserver);
                     }
                 }
-                else if (harnessProfile.AutoFollowHandoffs)
+                else
                 {
-                    result = await FollowAutoHandoffsAsync(
-                        activeAgent,
+                    contextManager.AddUserMessage(turnPrompt);
+                    AgentType initialAgentType =
+                        turnDefinition.InitialAgent
+                        ?? harnessProfile.InitialAgent;
+                    bool hasPendingPlan =
+                        pendingHandoff?.ShowContinueOn == true;
+                    bool isExplicit = turnDefinition.ExplicitRoute;
+                    context = new AgentContext
+                    {
+                        SolutionPath = solutionPath,
+                        ContextManager = contextManager,
+                        CurrentUserContent = turnPrompt,
+                        CancellationToken = CancellationToken.None,
+                        PreClassifiedTaskSize =
+                            turnDefinition.PreClassifiedTaskSize
+                            ?? harnessProfile.PreClassifiedTaskSize,
+                        IsExplicitRoute = isExplicit,
+                        ExplicitRouteTarget = isExplicit
+                            ? initialAgentType
+                            : null,
+                        IsPlanningMode = initialAgentType == AgentType.Plan,
+                        ActivePlan = carriedPlan,
+                        PlanFilePath = carriedPlan?.PlanFilePath,
+                        ReadFileAsync = ReadFileAsync,
+                    };
+
+                    if (hasPendingPlan
+                        && ((initialAgentType == AgentType.Ask
+                                && !isExplicit)
+                            || initialAgentType == AgentType.Plan))
+                    {
+                        context.PendingPlanOutput = pendingPlanOutput;
+                        context.ExistingPlan = carriedPlan;
+                        context.ExistingPlanMarkdown =
+                            ReadPlanMarkdown(carriedPlan?.PlanFilePath);
+                        context.IsPlanAdjustment = true;
+                    }
+                    if (hasPendingPlan
+                        && initialAgentType == AgentType.Edit
+                        && !context.IsPlanningMode)
+                    {
+                        context.ActivePlan = carriedPlan;
+                        context.IsPlanningMode = true;
+                    }
+
+                    BaseAgent activeAgent =
+                        factory.GetAgent(initialAgentType);
+                    activeAgent.Context = context;
+                    flowObserver.BeginHop(
+                        turnIndex,
+                        activeAgent.Definition.Type,
+                        "turn_start");
+                    var hopStopwatch = Stopwatch.StartNew();
+                    result = await activeAgent.ExecuteAsync(
+                        turnPrompt,
+                        context);
+                    flowObserver.EndHop(
                         result,
-                        context,
-                        factory,
-                        maxDepth: harnessProfile.MaxHandoffDepth);
-                }
-                else if (result.Handoff != null)
-                {
-                    Console.WriteLine(
-                        $"  handoff paused by profile: {result.Handoff.TargetAgent}");
+                        hopStopwatch.ElapsedMilliseconds);
+                    finalAgent = activeAgent;
+
+                    if (questionPolicy.ShouldBlockHandoff)
+                    {
+                        if (result.Handoff != null)
+                        {
+                            Console.WriteLine(
+                                "  handoff blocked: clarification was not answered");
+                        }
+                    }
+                    else if (harnessProfile.AutoFollowHandoffs)
+                    {
+                        (result, finalAgent) =
+                            await FollowAutoHandoffsAsync(
+                                activeAgent,
+                                result,
+                                context,
+                                factory,
+                                maxDepth:
+                                    harnessProfile.MaxHandoffDepth,
+                                continueOnHandoffs:
+                                    turnDefinition.ContinueHandoffs,
+                                turnIndex,
+                                flowObserver);
+                    }
+                    else if (result.Handoff != null)
+                    {
+                        Console.WriteLine(
+                            $"  handoff paused by profile: {result.Handoff.TargetAgent}");
+                    }
                 }
 
                 turnStopwatch.Stop();
-                carriedPlan = result.Plan ?? context.ActivePlan;
+                AgentTaskPlan? latestPlan =
+                    result.Plan ?? context.ActivePlan;
+                if (latestPlan != null)
+                    carriedPlan = latestPlan;
+
+                if (result.Handoff?.ShowContinueOn == true)
+                {
+                    pendingHandoff = result.Handoff;
+                    pendingHandoffSource = finalAgent;
+                    pendingPlanOutput = result.Content;
+                }
+                else if (context.PlanAbandoned
+                    || carriedPlan?.IsCompleted == true
+                    || finalAgent.Definition.Type == AgentType.Plan
+                    || finalAgent.Definition.Type == AgentType.Edit
+                    || finalAgent.Definition.Type == AgentType.Build)
+                {
+                    pendingHandoff = null;
+                    pendingHandoffSource = null;
+                    pendingPlanOutput = null;
+                }
+
+                lastCompletedResult = result;
                 simulatedHistory.Add((turnPrompt, result.Content ?? string.Empty));
                 List<ChatApiMessage> afterTurn = contextManager.GetFullContext();
                 List<ChatApiMessage> turnMessages = afterTurn
@@ -293,7 +466,25 @@ namespace BenchmarkRunner
                     .ToList();
                 List<Dictionary<string, object?>> toolTrace = BuildToolTrace(turnMessages);
                 totalToolCalls += toolTrace.Count;
+                subagentCallCount += toolTrace.Count(item =>
+                    string.Equals(
+                        item.TryGetValue("tool_name", out object? toolName)
+                            ? Convert.ToString(toolName)
+                            : string.Empty,
+                        "runSubagent",
+                        StringComparison.OrdinalIgnoreCase));
+                List<Dictionary<string, object?>> turnVerificationEffects =
+                    ExtractVerificationEffects(toolTrace);
+                verificationEffects.AddRange(turnVerificationEffects);
                 totalDurationMs += turnStopwatch.ElapsedMilliseconds;
+                WorkspaceSnapshot afterTurnSnapshot =
+                    WorkspaceSnapshot.Capture(caseDir);
+                WorkspaceSnapshotDiff turnWorkspaceDiff =
+                    beforeTurnSnapshot.Diff(afterTurnSnapshot);
+                IReadOnlyList<AgentHopObservation> turnHops =
+                    flowObserver.GetHopsForTurn(turnIndex);
+                IReadOnlyList<PausedHandoffObservation> turnPausedHandoffs =
+                    flowObserver.GetPausedHandoffsForTurn(turnIndex);
 
                 long promptDelta = Math.Max(0, apiService.TotalPromptTokens - promptBefore);
                 long completionDelta = Math.Max(0, apiService.TotalCompletionTokens - completionBefore);
@@ -306,6 +497,7 @@ namespace BenchmarkRunner
                     ["turn_id"] = $"headless-{caseId}-{turnIndex:000}",
                     ["file"] = turnFileName,
                     ["user_prompt"] = turnPrompt,
+                    ["action"] = turnDefinition.Action,
                 });
 
                 turnDocuments.Add(new Dictionary<string, object?>
@@ -321,6 +513,7 @@ namespace BenchmarkRunner
                     ["turn"] = new Dictionary<string, object?>
                     {
                         ["turn_index"] = turnIndex,
+                        ["action"] = turnDefinition.Action,
                         ["user_simulated"] = userSimulation.Enabled && turnIndex > 1,
                         ["clarification"] = questionPolicy.TurnSummary(),
                         ["user"] = new Dictionary<string, object?>
@@ -368,6 +561,30 @@ namespace BenchmarkRunner
                             message_count = afterTurn.Count,
                         },
                     },
+                    ["agent_flow"] = new Dictionary<string, object?>
+                    {
+                        ["path"] = turnHops
+                            .Select(hop => hop.Agent)
+                            .ToArray(),
+                        ["canonical_path"] = BuildCanonicalAgentPath(
+                            turnHops),
+                        ["edges"] = AgentFlowObserver.BuildEdges(turnHops),
+                        ["canonical_edges"] = AgentFlowObserver.BuildEdges(
+                            turnHops
+                                .Where(hop => !hop.SummaryOnly)
+                                .ToList()),
+                        ["hops"] = turnHops,
+                        ["paused_handoffs"] = turnPausedHandoffs,
+                    },
+                    ["workspace_effects"] = new Dictionary<string, object?>
+                    {
+                        ["added"] = turnWorkspaceDiff.Added,
+                        ["modified"] = turnWorkspaceDiff.Modified,
+                        ["deleted"] = turnWorkspaceDiff.Deleted,
+                        ["changed"] = turnWorkspaceDiff.Changed,
+                        ["change_count"] = turnWorkspaceDiff.ChangeCount,
+                    },
+                    ["verification_effects"] = turnVerificationEffects,
                     ["metrics"] = new Dictionary<string, object?>
                     {
                         ["scope"] = "latest_execution",
@@ -434,12 +651,20 @@ namespace BenchmarkRunner
                 },
                 ["execution_environment"] = ExecutionEnvironment.Describe(harnessProfile),
                 ["turns"] = manifestTurns,
+                ["flow_summary"] = flowObserver.BuildSessionSummary(
+                    subagentCallCount,
+                    verificationEffects),
                 ["session_telemetry"] = new Dictionary<string, object?>
                 {
                     ["turn_count"] = turnDocuments.Count,
                     ["user_turn_count"] = turnDocuments.Count,
                     ["model_turn_count"] = CountModelTurns(contextManager.GetFullContext()),
                     ["tool_call_count"] = totalToolCalls,
+                    ["subagent_call_count"] = subagentCallCount,
+                    ["api_request_count"] = flowObserver
+                        .BuildSessionSummary(
+                            subagentCallCount,
+                            verificationEffects)["api_request_count"],
                     ["input_tokens"] = apiService.TotalPromptTokens,
                     ["output_tokens"] = apiService.TotalCompletionTokens,
                     ["cache_hit_tokens"] = apiService.TotalCacheHitTokens,
@@ -489,36 +714,316 @@ namespace BenchmarkRunner
             return 0;
         }
 
-        private static async Task<AgentResult> FollowAutoHandoffsAsync(
+        private static async Task<(AgentResult Result, BaseAgent FinalAgent)>
+            FollowAutoHandoffsAsync(
             BaseAgent sourceAgent,
             AgentResult result,
             AgentContext context,
             AgentFactory factory,
-            int maxDepth)
+            int maxDepth,
+            bool continueOnHandoffs,
+            int turnIndex,
+            AgentFlowObserver flowObserver)
         {
             BaseAgent currentAgent = sourceAgent;
             AgentTaskPlan? activePlan = result.Plan ?? context.ActivePlan;
-            for (int depth = 0; result.Handoff != null && depth < maxDepth; depth++)
+            AgentHandoff? pendingChainBack = null;
+            string originalUserRequest =
+                context.CurrentUserContent ?? string.Empty;
+            int depth = 0;
+            while (result.Handoff != null
+                && depth < maxDepth
+                && !context.CancellationToken.IsCancellationRequested
+                && result.Plan?.IsCancelled != true)
             {
                 AgentHandoff handoff = result.Handoff;
-                if (!handoff.AutoSend || handoff.ShowContinueOn)
+                if (handoff.ChainBack && handoff.SourceAgent.HasValue)
+                    pendingChainBack = handoff;
+
+                CaptureHandoffForwardedMessages(
+                    currentAgent,
+                    handoff,
+                    result);
+
+                if (handoff.ShowContinueOn && !continueOnHandoffs)
                 {
-                    Console.WriteLine($"  handoff paused: {handoff.TargetAgent} ({handoff.Label})");
+                    flowObserver.RecordPausedHandoff(
+                        turnIndex,
+                        currentAgent.Definition.Type,
+                        handoff);
+                    Console.WriteLine(
+                        $"  handoff paused: {handoff.TargetAgent} "
+                        + $"({handoff.Label})");
                     break;
                 }
+                if (!handoff.AutoSend && !handoff.ShowContinueOn)
+                    break;
 
-                Console.WriteLine($"  handoff: {currentAgent.Definition.Type} -> {handoff.TargetAgent}");
-                currentAgent = factory.GetAgent(handoff.TargetAgent);
-                currentAgent.Context = context;
-                result = await currentAgent.ExecuteHandoffAsync(
-                    handoff,
-                    context,
-                    activePlan,
-                    factory);
+                depth++;
+                string trigger = handoff.IsChainBackContinuation
+                    ? "chain_back"
+                    : handoff.ShowContinueOn
+                        ? "continue_handoff"
+                        : "auto_handoff";
+                Console.WriteLine(
+                    $"  handoff: {currentAgent.Definition.Type} -> "
+                    + $"{handoff.TargetAgent} ({trigger})");
+                BaseAgent targetAgent =
+                    factory.GetAgent(handoff.TargetAgent);
+                targetAgent.Context = context;
+                context.IsChainBackContinuation =
+                    handoff.IsChainBackContinuation;
+                flowObserver.BeginHop(
+                    turnIndex,
+                    targetAgent.Definition.Type,
+                    trigger,
+                    currentAgent.Definition.Type,
+                    handoff);
+                var hopStopwatch = Stopwatch.StartNew();
+                AgentResult? completedHop = null;
+                try
+                {
+                    completedHop = await targetAgent.ExecuteHandoffAsync(
+                        handoff,
+                        context,
+                        activePlan,
+                        factory);
+                }
+                finally
+                {
+                    if (handoff.IsChainBackContinuation)
+                        context.IsChainBackContinuation = false;
+                    flowObserver.EndHop(
+                        completedHop ?? new AgentResult
+                        {
+                            Success = false,
+                            ErrorMessage =
+                                "Handoff execution threw before returning.",
+                        },
+                        hopStopwatch.ElapsedMilliseconds);
+                }
+
+                result = completedHop!;
+                currentAgent = targetAgent;
                 activePlan = result.Plan ?? context.ActivePlan;
+
+                if (pendingChainBack != null)
+                {
+                    AgentHandoff chainBack = BuildChainBackHandoff(
+                        pendingChainBack,
+                        result,
+                        originalUserRequest);
+                    if (result.Handoff == null)
+                    {
+                        result.Handoff = chainBack;
+                        pendingChainBack = null;
+                    }
+                    else if (result.Handoff.AutoSend
+                        && result.Handoff.TargetAgent
+                            == chainBack.TargetAgent)
+                    {
+                        MergeChainBackIntoHandoff(
+                            result.Handoff,
+                            chainBack);
+                        pendingChainBack = null;
+                    }
+                }
             }
 
-            return result;
+            return (result, currentAgent);
+        }
+
+        private static void CaptureHandoffForwardedMessages(
+            BaseAgent sourceAgent,
+            AgentHandoff handoff,
+            AgentResult? completedSourceResult)
+        {
+            List<ChatApiMessage>? snapshot = completedSourceResult == null
+                ? sourceAgent.SnapshotHandoffCacheMessages()
+                : sourceAgent.SnapshotHandoffCacheMessages(
+                    completedSourceResult);
+            if (snapshot != null && snapshot.Count > 0)
+                handoff.ForwardedMessages = snapshot;
+        }
+
+        private static AgentHandoff BuildChainBackHandoff(
+            AgentHandoff completedHandoff,
+            AgentResult targetResult,
+            string originalUserRequest)
+        {
+            AgentType source =
+                completedHandoff.SourceAgent ?? AgentType.Ask;
+            string outcome =
+                targetResult.Content?.Trim() ?? string.Empty;
+            if (outcome.Length > 12000)
+            {
+                outcome = outcome.Substring(0, 12000)
+                    + "\n\n...(target agent output truncated)";
+            }
+
+            var localization = LocalizationService.Instance;
+            return new AgentHandoff
+            {
+                Label = localization.Format("agent.chainback.label", source),
+                TargetAgent = source,
+                SourceAgent = completedHandoff.TargetAgent,
+                Prompt = localization.Format(
+                    "agent.chainback.prompt",
+                    completedHandoff.TargetAgent,
+                    string.IsNullOrWhiteSpace(outcome)
+                        ? "(target agent returned no content)"
+                        : outcome,
+                    originalUserRequest ?? string.Empty),
+                AutoSend = true,
+                ShowContinueOn = false,
+                ChainBack = false,
+                IsChainBackContinuation = true,
+            };
+        }
+
+        private static void MergeChainBackIntoHandoff(
+            AgentHandoff handoff,
+            AgentHandoff chainBack)
+        {
+            var localization = LocalizationService.Instance;
+            if (handoff.TargetAgent == AgentType.Ask)
+            {
+                handoff.Prompt = (handoff.Prompt ?? string.Empty).TrimEnd()
+                    + "\n\n"
+                    + localization["agent.chainback.summaryContinuationPrompt"];
+            }
+            else
+            {
+                handoff.Prompt = (handoff.Prompt ?? string.Empty)
+                    + "\n\n" + chainBack.Prompt;
+            }
+            handoff.IsChainBackContinuation = true;
+        }
+
+        private static string? ReadPlanMarkdown(string? path)
+        {
+            try
+            {
+                return !string.IsNullOrWhiteSpace(path)
+                    && File.Exists(path)
+                    ? File.ReadAllText(path)
+                    : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string[] BuildCanonicalAgentPath(
+            IReadOnlyList<AgentHopObservation> hops)
+        {
+            return hops
+                .Where(hop => !hop.SummaryOnly)
+                .Select(hop => hop.Agent)
+                .ToArray();
+        }
+
+        private static List<Dictionary<string, object?>>
+            ExtractVerificationEffects(
+                IReadOnlyList<Dictionary<string, object?>> toolTrace)
+        {
+            var effects = new List<Dictionary<string, object?>>();
+            foreach (Dictionary<string, object?> trace in toolTrace)
+            {
+                string toolName = Convert.ToString(
+                    trace.TryGetValue("tool_name", out object? name)
+                        ? name
+                        : string.Empty) ?? string.Empty;
+                if (!string.Equals(
+                        toolName,
+                        "run_tests",
+                        StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(
+                        toolName,
+                        "build_solution",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string output = Convert.ToString(
+                    trace.TryGetValue("result", out object? rawResult)
+                        ? rawResult
+                        : string.Empty) ?? string.Empty;
+                var effect = new Dictionary<string, object?>
+                {
+                    ["tool"] = toolName,
+                    ["result_classification"] =
+                        trace.TryGetValue(
+                            "result_classification",
+                            out object? classification)
+                            ? classification
+                            : "Unknown",
+                };
+
+                if (string.Equals(
+                    toolName,
+                    "run_tests",
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    int total = ReadRegexInteger(output, @"total=(\d+)");
+                    int passed = ReadRegexInteger(output, @"passed=(\d+)");
+                    int failed = ReadRegexInteger(output, @"failed=(\d+)");
+                    bool passedResult = total > 0 && failed == 0
+                        && !output.StartsWith(
+                            "Error:",
+                            StringComparison.OrdinalIgnoreCase)
+                        && !output.StartsWith(
+                            "Timeout:",
+                            StringComparison.OrdinalIgnoreCase);
+                    effect["total"] = total;
+                    effect["passed"] = passed;
+                    effect["failed"] = failed;
+                    effect["status"] = passedResult
+                        ? "passed"
+                        : output.StartsWith(
+                            "NO_TESTS:",
+                            StringComparison.Ordinal)
+                            ? "no_tests"
+                            : "failed";
+                    effect["success"] = passedResult;
+                }
+                else
+                {
+                    bool buildPassed = output.IndexOf(
+                            "Build succeeded",
+                            StringComparison.OrdinalIgnoreCase) >= 0
+                        && output.IndexOf(
+                            "Build FAILED",
+                            StringComparison.OrdinalIgnoreCase) < 0;
+                    effect["status"] = buildPassed
+                        ? "passed"
+                        : "failed";
+                    effect["success"] = buildPassed;
+                }
+
+                effect["output_excerpt"] = output.Length <= 500
+                    ? output
+                    : output.Substring(0, 500);
+                effects.Add(effect);
+            }
+            return effects;
+        }
+
+        private static int ReadRegexInteger(
+            string value,
+            string pattern)
+        {
+            System.Text.RegularExpressions.Match match =
+                System.Text.RegularExpressions.Regex.Match(
+                    value ?? string.Empty,
+                    pattern,
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return match.Success
+                && int.TryParse(match.Groups[1].Value, out int parsed)
+                ? parsed
+                : 0;
         }
 
         private static void BindAgentCallbacks(
@@ -716,9 +1221,21 @@ namespace BenchmarkRunner
         private static string FindSolution(string caseDir)
         {
             string[] candidates = Directory
-                .GetFiles(caseDir, "*.slnx", SearchOption.TopDirectoryOnly)
-                .Concat(Directory.GetFiles(caseDir, "*.sln", SearchOption.TopDirectoryOnly))
-                .Concat(Directory.GetFiles(caseDir, "CMakeLists.txt", SearchOption.TopDirectoryOnly))
+                .GetFiles(caseDir, "*", SearchOption.TopDirectoryOnly)
+                .Where(path =>
+                    string.Equals(
+                        Path.GetExtension(path),
+                        ".slnx",
+                        StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(
+                        Path.GetExtension(path),
+                        ".sln",
+                        StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(
+                        Path.GetFileName(path),
+                        "CMakeLists.txt",
+                        StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
             if (candidates.Length != 1)
             {
@@ -767,6 +1284,114 @@ namespace BenchmarkRunner
             ZipArchiveEntry entry = archive.CreateEntry(name, CompressionLevel.Optimal);
             using StreamWriter writer = new(entry.Open(), new UTF8Encoding(false));
             writer.Write(content);
+        }
+
+        private sealed class TurnDefinition
+        {
+            public int Turn { get; set; }
+
+            public string Prompt { get; set; } = string.Empty;
+
+            public string Action { get; set; } = "user_prompt";
+
+            public AgentType? InitialAgent { get; set; }
+
+            public bool ExplicitRoute { get; set; }
+
+            public bool ContinueHandoffs { get; set; }
+
+            public TaskSize? PreClassifiedTaskSize { get; set; }
+
+            public static TurnDefinition Parse(
+                JsonElement element,
+                int defaultTurn)
+            {
+                string prompt = element.TryGetProperty(
+                        "user_prompt",
+                        out _)
+                    ? GetRequiredString(element, "user_prompt")
+                    : GetRequiredString(element, "prompt");
+                string action = ReadOptionalString(
+                        element,
+                        "action")
+                    ?? "user_prompt";
+                AgentType? initialAgent = null;
+                string? initialAgentText = ReadOptionalString(
+                    element,
+                    "initial_agent");
+                if (!string.IsNullOrWhiteSpace(initialAgentText))
+                {
+                    initialAgent = Enum.TryParse(
+                        initialAgentText,
+                        ignoreCase: true,
+                        out AgentType parsedAgent)
+                        ? parsedAgent
+                        : throw new InvalidOperationException(
+                            $"Unknown initial_agent: {initialAgentText}");
+                }
+
+                TaskSize? taskSize = null;
+                string? taskSizeText = ReadOptionalString(
+                    element,
+                    "pre_classified_task_size");
+                if (!string.IsNullOrWhiteSpace(taskSizeText))
+                {
+                    taskSize = Enum.TryParse(
+                        taskSizeText,
+                        ignoreCase: true,
+                        out TaskSize parsedSize)
+                        ? parsedSize
+                        : throw new InvalidOperationException(
+                            $"Unknown pre_classified_task_size: {taskSizeText}");
+                }
+
+                return new TurnDefinition
+                {
+                    Turn = element.TryGetProperty(
+                            "turn",
+                            out JsonElement turnNumber)
+                        ? turnNumber.GetInt32()
+                        : defaultTurn,
+                    Prompt = prompt,
+                    Action = action,
+                    InitialAgent = initialAgent,
+                    ExplicitRoute = ReadOptionalBoolean(
+                        element,
+                        "explicit_route",
+                        false),
+                    ContinueHandoffs = ReadOptionalBoolean(
+                        element,
+                        "continue_handoffs",
+                        false),
+                    PreClassifiedTaskSize = taskSize,
+                };
+            }
+
+            private static string? ReadOptionalString(
+                JsonElement element,
+                string name)
+            {
+                return element.TryGetProperty(
+                        name,
+                        out JsonElement value)
+                    && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+            }
+
+            private static bool ReadOptionalBoolean(
+                JsonElement element,
+                string name,
+                bool fallback)
+            {
+                return element.TryGetProperty(
+                        name,
+                        out JsonElement value)
+                    && (value.ValueKind == JsonValueKind.True
+                        || value.ValueKind == JsonValueKind.False)
+                    ? value.GetBoolean()
+                    : fallback;
+            }
         }
 
         private sealed class RunnerOptions

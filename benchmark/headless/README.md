@@ -6,6 +6,7 @@ The runner is split by responsibility:
 | File | Responsibility |
 |---|---|
 | `Program.cs` | Session orchestration and existing Agent service wiring |
+| `BenchmarkObservation.cs` | Per-request token/cache capture, Agent hop trace, and request attribution |
 | `HarnessProfile.cs` | Initial Agent, handoff depth, and task-size profile |
 | `WorkspaceSnapshot.cs` | Final workspace snapshot embedded in the session ZIP |
 | `UserSimulation.cs` | Dynamic multi-turn user messages for underspecified cases |
@@ -40,6 +41,31 @@ are still deliberate service substitutions; see [PARITY.md](PARITY.md).
 
 Every new archive contains `workspace/` files. They are used by the hidden
 oracle verifier; the transcript remains under `manifest.json` and `turns/`.
+
+The transcript also contains structured observability data:
+
+- `manifest.flow_summary`: full/canonical Agent path, edges, per-Agent usage,
+  paused handoffs, request count, sub-agent count, and verification effects;
+- `turns[].agent_flow`: hops for that user/UI-action turn, including trigger,
+  duration, incoming/outgoing handoff, plan snapshot, changed files, and each API
+  request's prompt/completion/cache token deltas;
+- `turns[].workspace_effects`: added, modified, and deleted files for the turn.
+
+The headless loop mirrors production handoff behavior used by the UI workflow:
+it captures `ForwardedMessages` before switching Agents, follows `AutoSend`,
+supports `ContinueOn` execution through a `continue_handoff` turn action,
+restores pending-plan adjustment context across turns, and implements
+`chainBack`. Pass `continue_handoffs: true` on a normal turn to auto-confirm a
+pending handoff, or use a later turn with `"action": "continue_handoff"` to
+simulate the "execute current plan" button.
+
+`BenchmarkObservingProvider` serializes model calls inside one benchmark
+session so each request's token/cache delta can be assigned to the active
+Agent hop without races from parallel `runSubagent` calls. Prompts, schemas,
+and Agent logic are unchanged.
+
+The backtest suite under [../backtest/README.md](../backtest/README.md) drives
+the complete flow matrix and aggregates these fields.
 
 The Headless build and test implementations do not access DTE, VS Shell,
 VS Error List, `BuildService`, or `TestService`. They invoke `dotnet`,

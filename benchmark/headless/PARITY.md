@@ -10,6 +10,8 @@ Visual Studio process.
 - `AgentFactory`
 - `AskAgent`, `ExploreAgent`, `PlanAgent`, `EditAgent`, `BuildAgent`
 - `BaseAgent.ExecuteAsync` and `ExecuteHandoffAsync`
+- Handoff prefix capture, automatic chains, `chainBack`, and pending-plan
+  continuation actions used by the UI workflow
 - `BuiltInToolService` and production tool definitions
 - production tool schemas, with benchmark-owned execution overrides
 - `ConversationContextManager`
@@ -31,7 +33,7 @@ Visual Studio process.
 | Web search | user setting | disabled |
 | Memory | user/session/repo memory | disabled |
 | Permissions | interactive UI approval | workspace allowlist policy |
-| Workflow | UI routing, chainback, plan panels, events | headless Agent/handoff loop |
+| Workflow | UI routing, buttons, plan panels, events | headless Agent/handoff loop with explicit `continue_handoff` actions |
 | Thinking | user setting | profile `thinking_enabled` and `thinking_effort` |
 | Clarifications | interactive user answer | fixed cases skip; simulated cases answer through `QuestionPolicy` |
 

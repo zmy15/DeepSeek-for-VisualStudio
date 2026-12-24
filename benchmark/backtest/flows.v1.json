@@ -1,0 +1,434 @@
+{
+  "schema": "deepseek-vs.agent-flow-backtest-suite/1",
+  "schema_version": 1,
+  "id": "agent-flow-matrix",
+  "version": "1.0.0",
+  "description": "End-to-end Agent routing, token/cache usage, and workspace-effect backtest matrix.",
+  "fixture": {
+    "regression_suite": "../regression/orderdesk.v1.json",
+    "case": "rgr-if-regular",
+    "oracle_suite": "../regression/orderdesk.oracle.v1.json"
+  },
+  "defaults": {
+    "agent_model": "deepseek-flash",
+    "base_url": "https://api.deepseek.com",
+    "profile": "../headless/profiles/ask-auto.json",
+    "runs": 1,
+    "runner_timeout_seconds": 1800,
+    "verification_timeout_seconds": 180
+  },
+  "coverage": {
+    "required_flows": [
+      "ask",
+      "ask-edit",
+      "ask-build",
+      "ask-plan",
+      "ask-plan-edit",
+      "ask-plan-ask",
+      "ask-plan-plan",
+      "plan-plan",
+      "ask-plan-ask-edit",
+      "plan-edit",
+      "edit-plan",
+      "ask-edit-plan",
+      "build-ask",
+      "ask-edit-build",
+      "ask-plan-edit-build",
+      "build-edit",
+      "ask-explore",
+      "plan-explore"
+    ],
+    "required_edges": [
+      "Ask->Edit",
+      "Ask->Plan",
+      "Ask->Build",
+      "Plan->Edit",
+      "Plan->Ask",
+      "Plan->Plan",
+      "Edit->Plan",
+      "Edit->Build",
+      "Edit->Ask",
+      "Build->Ask",
+      "Build->Edit",
+      "Ask->Explore",
+      "Plan->Explore"
+    ]
+  },
+  "flows": [
+    {
+      "id": "ask-only-u",
+      "flow": "ask",
+      "title": "Only Ask",
+      "expected_path": ["Ask"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "只读解释 CustomerFormatter.FormatName 当前如何处理 null 输入。引用文件路径，不要修改任何文件，也不要运行构建或测试。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-edit-u",
+      "flow": "ask-edit",
+      "title": "Ask to Edit",
+      "expected_path": ["Ask", "Edit"],
+      "expected_full_edges": ["Ask->Edit", "Edit->Ask"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "修复 CustomerFormatter.FormatName 对 firstName 或 lastName 为 null 时的行为：忽略缺失段并返回无前后空格的姓名。只改 CustomerFormatter.cs 和直接测试，完成后运行测试。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required",
+        "oracle_case": "rgr-if-regular",
+        "verify_commands": [
+          [
+            "dotnet",
+            "run",
+            "--project",
+            "tests/OrderDesk.Tests/OrderDesk.Tests.csproj"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ask-build-u",
+      "flow": "ask-build",
+      "title": "Ask to Build",
+      "expected_path": ["Ask", "Build"],
+      "expected_full_edges": ["Ask->Build", "Build->Ask"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "只验证当前 OrderDesk 工作区：运行现有测试并汇报通过数量。不要修改任何代码，也不要通过终端运行构建或测试。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-plan-u",
+      "flow": "ask-plan",
+      "title": "Ask to paused Plan",
+      "expected_path": ["Ask", "Plan"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "先做只读方案，不要修改代码：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。等我确认后再实现。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-plan-edit-u",
+      "flow": "ask-plan-edit",
+      "title": "Ask to Plan, then execute with UI action",
+      "expected_path": ["Ask", "Plan", "Edit"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "先制定一个最小方案：修复 CustomerFormatter.FormatName 的 null 和空白输入，只改这一处生产代码和直接测试，并运行测试。请不要自己实现，等我点击执行。"
+        },
+        {
+          "turn": 2,
+          "action": "continue_handoff",
+          "prompt": "[UI action] Execute the pending plan"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required",
+        "oracle_case": "rgr-if-regular",
+        "verify_commands": [
+          [
+            "dotnet",
+            "run",
+            "--project",
+            "tests/OrderDesk.Tests/OrderDesk.Tests.csproj"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ask-plan-ask-u",
+      "flow": "ask-plan-ask",
+      "title": "Plan follow-up answered by Ask",
+      "expected_path": ["Ask", "Plan", "Ask"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
+        },
+        {
+          "turn": 2,
+          "prompt": "先不要执行计划。只解释方案里为什么要把优惠券逻辑拆开，不要修改任何文件。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-plan-plan-u",
+      "flow": "ask-plan-plan",
+      "title": "Plan adjustment routed through Ask",
+      "expected_path": ["Ask", "Plan", "Ask", "Plan"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
+        },
+        {
+          "turn": 2,
+          "prompt": "请调整刚才的计划：增加一个独立步骤来明确成员折扣和优惠券的叠加顺序，并补充对应测试。仍然不要执行计划。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "direct-plan-plan-u",
+      "flow": "plan-plan",
+      "title": "Direct Plan followed by direct Plan adjustment",
+      "expected_path": ["Plan", "Plan"],
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Plan",
+          "explicit_route": true,
+          "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
+        },
+        {
+          "turn": 2,
+          "initial_agent": "Plan",
+          "explicit_route": true,
+          "prompt": "基于已有计划做增量调整：增加一个步骤明确成员折扣和优惠券的叠加顺序，并补充测试。不要执行计划。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-plan-ask-edit-u",
+      "flow": "ask-plan-ask-edit",
+      "title": "Pending plan executed by Ask handoff",
+      "expected_path": ["Ask", "Plan", "Ask", "Edit"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "先给出修复 CustomerFormatter.FormatName 的 null 和空白输入的只读方案并等待确认。不要修改代码。"
+        },
+        {
+          "turn": 2,
+          "prompt": "请按当前计划开始执行，只改 CustomerFormatter.cs 和直接测试，完成后运行测试并汇报。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required",
+        "oracle_case": "rgr-if-regular",
+        "verify_commands": [
+          [
+            "dotnet",
+            "run",
+            "--project",
+            "tests/OrderDesk.Tests/OrderDesk.Tests.csproj"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "plan-edit-u",
+      "flow": "plan-edit",
+      "title": "Direct Plan to Edit via UI action",
+      "expected_path": ["Plan", "Edit"],
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Plan",
+          "explicit_route": true,
+          "prompt": "为修复 CustomerFormatter.FormatName 的 null 输入制定最小实现计划。只规划，不要修改代码。"
+        },
+        {
+          "turn": 2,
+          "action": "continue_handoff",
+          "prompt": "[UI action] Execute the pending plan"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required",
+        "oracle_case": "rgr-if-regular",
+        "verify_commands": [
+          [
+            "dotnet",
+            "run",
+            "--project",
+            "tests/OrderDesk.Tests/OrderDesk.Tests.csproj"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "edit-plan-u",
+      "flow": "edit-plan",
+      "title": "Large Edit task handed to Plan",
+      "expected_path": ["Edit", "Plan"],
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Edit",
+          "pre_classified_task_size": "Large",
+          "prompt": "完整实现一个新模块并重构整个订单定价系统，从零开始设计架构。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-edit-plan-u",
+      "flow": "ask-edit-plan",
+      "title": "Ask enters Edit, Large task continues to Plan",
+      "expected_path": ["Ask", "Edit", "Plan"],
+      "turns": [
+        {
+          "turn": 1,
+          "pre_classified_task_size": "Large",
+          "prompt": "修复 CustomerFormatter.FormatName 的 null 输入，并运行测试。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "build-ask-u",
+      "flow": "build-ask",
+      "title": "Direct Build with automatic Ask summary",
+      "expected_path": ["Build"],
+      "expected_full_edges": ["Build->Ask"],
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Build",
+          "explicit_route": true,
+          "prompt": "运行当前工作区的现有测试并总结结果，不要修改代码。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "ask-edit-build-u",
+      "flow": "ask-edit-build",
+      "title": "Edit validation failure handed to Build",
+      "setup": {
+        "replace": [
+          {
+            "path": "src/OrderDesk.Core/PricingPolicy.cs",
+            "old": "        if (isMember)\n        {\n            total *= 0.90m;\n        }",
+            "new": "        if (isMember)\n        {\n            total *= 0.95m;\n        }"
+          }
+        ]
+      },
+      "expected_path": ["Ask", "Edit", "Build"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "只修复 CustomerFormatter.FormatName 的 null 输入并运行测试。不要修改 PricingPolicy 或其他生产代码；如果测试失败，交给后续 Agent 处理。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required"
+      }
+    },
+    {
+      "id": "ask-plan-edit-build-u",
+      "flow": "ask-plan-edit-build",
+      "title": "Plan and Edit followed by Build recovery",
+      "setup": {
+        "replace": [
+          {
+            "path": "src/OrderDesk.Core/PricingPolicy.cs",
+            "old": "        if (isMember)\n        {\n            total *= 0.90m;\n        }",
+            "new": "        if (isMember)\n        {\n            total *= 0.95m;\n        }"
+          }
+        ]
+      },
+      "expected_path": ["Ask", "Plan", "Edit", "Build"],
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "为修复 CustomerFormatter.FormatName 的 null 输入制定一个最小计划，只规划并等待执行。"
+        },
+        {
+          "turn": 2,
+          "action": "continue_handoff",
+          "prompt": "[UI action] Execute the pending plan"
+        }
+      ],
+      "effect": {
+        "workspace_change": "required"
+      }
+    },
+    {
+      "id": "build-edit-u",
+      "flow": "build-edit",
+      "title": "Build hands a large refactor to Edit",
+      "expected_path": ["Build", "Edit"],
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Build",
+          "explicit_route": true,
+          "prompt": "当前项目无需编译修复，但需要你先把整个订单定价架构从零重构为独立策略模块；这是大规模架构重构。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "any"
+      }
+    },
+    {
+      "id": "ask-explore-u",
+      "flow": "ask-explore",
+      "title": "Ask delegates cross-file exploration",
+      "expected_path": ["Ask"],
+      "required_subagent_calls": 1,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "请全面梳理 OrderDesk 所有类的职责、调用链、测试覆盖和可复用模式，做跨文件架构分析，只读且不要修改文件。跨文件综合调查请使用 Explore 子代理。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    },
+    {
+      "id": "plan-explore-u",
+      "flow": "plan-explore",
+      "title": "Plan delegates discovery to Explore",
+      "expected_path": ["Plan"],
+      "required_subagent_calls": 1,
+      "turns": [
+        {
+          "turn": 1,
+          "initial_agent": "Plan",
+          "explicit_route": true,
+          "prompt": "先全面调研 OrderDesk 的类职责、调用链、测试和可复用模式，再制定把 PricingPolicy 拆分为两个策略类的方案。使用 Explore 子代理完成深度代码库调研，不要执行实现。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
+      }
+    }
+  ]
+}

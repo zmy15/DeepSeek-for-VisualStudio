@@ -18,6 +18,8 @@
 - `test_judge.py`：不调用模型的 Python 单元测试。
 - `regression/`：带示例项目、多轮提问、baseline/candidate 对比的回归测评。
 - `headless/`：直接调用现有 Agent/API/工具服务、无需 Visual Studio UI 的 runner。
+- `backtest/`：覆盖 Ask / Plan / Edit / Build / Explore 全流程矩阵的回测脚本，
+  记录逐请求 token、缓存命中、Agent 分段用量和实际工作区改动效果。
 - `OPTIMIZATION.md`：测评 token、缓存命中和重复执行的成本优化说明。
 
 回归测评默认 Agent 与 Judge 均使用 `deepseek-flash`，包含 16 个 case、32 个连续提问，八个现有维度各覆盖一个常规任务和一个条件/边界任务。完整流程见
@@ -64,3 +66,18 @@ C++ 方向另外提供 `LineController` CMake fixture：16 个 case 覆盖八个
   --baseline .\benchmark\regression\artifacts\baseline\results\regression-run.json `
   --candidate .\benchmark\regression\artifacts\candidate\results\regression-run.json
 ```
+
+全流程回测：
+
+```powershell
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py validate
+
+$env:DEEPSEEK_API_KEY = "<your-api-key>"
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py run `
+  --output .\benchmark\backtest\artifacts\full
+```
+
+默认矩阵包含 18 个场景，覆盖仅 Ask、Ask→Edit、Ask→Build、
+Ask→Plan→Edit/Ask/Plan、Plan 增量调整、Edit→Plan、Edit→Build、
+Build→Edit、以及 Ask/Plan→Explore 等流程。详细输出和对比方式见
+[backtest/README.md](backtest/README.md)。
