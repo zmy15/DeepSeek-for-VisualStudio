@@ -2,7 +2,6 @@ Services/Agents/AgentFactory.cs
 Services/Agents/AskAgent.cs
 Services/Agents/BaseAgent.cs
 Services/Agents/BuildAgent.cs
-Services/Agents/EditAgent.AutoSplit.cs
 Services/Agents/EditAgent.cs
 Services/Agents/ExploreAgent.cs
 Services/Agents/PlanAgent.cs

@@ -116,6 +116,7 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "先做只读方案，不要修改代码：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。等我确认后再实现。"
         }
       ],
@@ -131,6 +132,7 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "先制定一个最小方案：修复 CustomerFormatter.FormatName 的 null 和空白输入，只改这一处生产代码和直接测试，并运行测试。请不要自己实现，等我点击执行。"
         },
         {
@@ -160,6 +162,7 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
         },
         {
@@ -179,10 +182,12 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "先做只读方案：把 PricingPolicy 拆分为成员折扣策略和优惠券策略，列出兼容性风险和回归测试。不要执行。"
         },
         {
           "turn": 2,
+          "forced_handoff_to": "Plan",
           "prompt": "请调整刚才的计划：增加一个独立步骤来明确成员折扣和优惠券的叠加顺序，并补充对应测试。仍然不要执行计划。"
         }
       ],
@@ -221,6 +226,7 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "先给出修复 CustomerFormatter.FormatName 的 null 和空白输入的只读方案并等待确认。不要修改代码。"
         },
         {
@@ -331,6 +337,7 @@
       "turns": [
         {
           "turn": 1,
+          "forced_handoff_to": "Plan",
           "prompt": "为修复 CustomerFormatter.FormatName 的 null 输入制定一个最小计划，只规划并等待执行。"
         },
         {

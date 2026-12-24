@@ -387,46 +387,107 @@ namespace BenchmarkRunner
                     BaseAgent activeAgent =
                         factory.GetAgent(initialAgentType);
                     activeAgent.Context = context;
-                    flowObserver.BeginHop(
-                        turnIndex,
-                        activeAgent.Definition.Type,
-                        "turn_start");
-                    var hopStopwatch = Stopwatch.StartNew();
-                    result = await activeAgent.ExecuteAsync(
-                        turnPrompt,
-                        context);
-                    flowObserver.EndHop(
-                        result,
-                        hopStopwatch.ElapsedMilliseconds);
-                    finalAgent = activeAgent;
-
-                    if (questionPolicy.ShouldBlockHandoff)
+                    if (turnDefinition.ForcedHandoffTo.HasValue)
                     {
-                        if (result.Handoff != null)
+                        AgentType targetType =
+                            turnDefinition.ForcedHandoffTo.Value;
+                        AgentHandoff forcedHandoff =
+                            BuildForcedHandoff(
+                                activeAgent.Definition.Type,
+                                targetType,
+                                turnPrompt);
+                        flowObserver.BeginHop(
+                            turnIndex,
+                            activeAgent.Definition.Type,
+                            "forced_route");
+                        flowObserver.EndHop(
+                            new AgentResult
+                            {
+                                Success = true,
+                                Handoff = forcedHandoff,
+                            },
+                            0);
+
+                        BaseAgent targetAgent =
+                            factory.GetAgent(targetType);
+                        targetAgent.Context = context;
+                        context.IsPlanningMode = true;
+                        flowObserver.BeginHop(
+                            turnIndex,
+                            targetAgent.Definition.Type,
+                            "forced_handoff",
+                            activeAgent.Definition.Type,
+                            forcedHandoff);
+                        var forcedStopwatch = Stopwatch.StartNew();
+                        result = await activeAgent.ExecuteHandoffAsync(
+                            forcedHandoff,
+                            context,
+                            carriedPlan,
+                            factory);
+                        flowObserver.EndHop(
+                            result,
+                            forcedStopwatch.ElapsedMilliseconds);
+                        finalAgent = targetAgent;
+
+                        if (harnessProfile.AutoFollowHandoffs)
                         {
-                            Console.WriteLine(
-                                "  handoff blocked: clarification was not answered");
+                            (result, finalAgent) =
+                                await FollowAutoHandoffsAsync(
+                                    finalAgent,
+                                    result,
+                                    context,
+                                    factory,
+                                    maxDepth:
+                                        harnessProfile.MaxHandoffDepth,
+                                    continueOnHandoffs:
+                                        turnDefinition.ContinueHandoffs,
+                                    turnIndex,
+                                    flowObserver);
                         }
                     }
-                    else if (harnessProfile.AutoFollowHandoffs)
+                    else
                     {
-                        (result, finalAgent) =
-                            await FollowAutoHandoffsAsync(
-                                activeAgent,
-                                result,
-                                context,
-                                factory,
-                                maxDepth:
-                                    harnessProfile.MaxHandoffDepth,
-                                continueOnHandoffs:
-                                    turnDefinition.ContinueHandoffs,
-                                turnIndex,
-                                flowObserver);
-                    }
-                    else if (result.Handoff != null)
-                    {
-                        Console.WriteLine(
-                            $"  handoff paused by profile: {result.Handoff.TargetAgent}");
+                        flowObserver.BeginHop(
+                            turnIndex,
+                            activeAgent.Definition.Type,
+                            "turn_start");
+                        var hopStopwatch = Stopwatch.StartNew();
+                        result = await activeAgent.ExecuteAsync(
+                            turnPrompt,
+                            context);
+                        flowObserver.EndHop(
+                            result,
+                            hopStopwatch.ElapsedMilliseconds);
+                        finalAgent = activeAgent;
+
+                        if (questionPolicy.ShouldBlockHandoff)
+                        {
+                            if (result.Handoff != null)
+                            {
+                                Console.WriteLine(
+                                    "  handoff blocked: clarification was not answered");
+                            }
+                        }
+                        else if (harnessProfile.AutoFollowHandoffs)
+                        {
+                            (result, finalAgent) =
+                                await FollowAutoHandoffsAsync(
+                                    activeAgent,
+                                    result,
+                                    context,
+                                    factory,
+                                    maxDepth:
+                                        harnessProfile.MaxHandoffDepth,
+                                    continueOnHandoffs:
+                                        turnDefinition.ContinueHandoffs,
+                                    turnIndex,
+                                    flowObserver);
+                        }
+                        else if (result.Handoff != null)
+                        {
+                            Console.WriteLine(
+                                $"  handoff paused by profile: {result.Handoff.TargetAgent}");
+                        }
                     }
                 }
 
@@ -838,6 +899,30 @@ namespace BenchmarkRunner
                     completedSourceResult);
             if (snapshot != null && snapshot.Count > 0)
                 handoff.ForwardedMessages = snapshot;
+        }
+
+        private static AgentHandoff BuildForcedHandoff(
+            AgentType sourceAgent,
+            AgentType targetAgent,
+            string userPrompt)
+        {
+            var localization = LocalizationService.Instance;
+            if (targetAgent != AgentType.Plan)
+            {
+                throw new InvalidOperationException(
+                    "forced_handoff_to currently supports Plan only.");
+            }
+
+            return new AgentHandoff
+            {
+                Label = localization["agent.ask.handoffPlanLabel"],
+                TargetAgent = targetAgent,
+                SourceAgent = sourceAgent,
+                Prompt = localization["agent.ask.handoffPlanPrompt"]
+                    + userPrompt,
+                AutoSend = true,
+                ShowContinueOn = false,
+            };
         }
 
         private static AgentHandoff BuildChainBackHandoff(
@@ -1294,6 +1379,8 @@ namespace BenchmarkRunner
 
             public bool ContinueHandoffs { get; set; }
 
+            public AgentType? ForcedHandoffTo { get; set; }
+
             public static TurnDefinition Parse(
                 JsonElement element,
                 int defaultTurn)
@@ -1322,6 +1409,23 @@ namespace BenchmarkRunner
                             $"Unknown initial_agent: {initialAgentText}");
                 }
 
+                AgentType? forcedHandoffTo = null;
+                string? forcedHandoffText = ReadOptionalString(
+                    element,
+                    "forced_handoff_to");
+                if (!string.IsNullOrWhiteSpace(forcedHandoffText))
+                {
+                    forcedHandoffTo = Enum.TryParse(
+                        forcedHandoffText,
+                        ignoreCase: true,
+                        out AgentType parsedTarget)
+                        && parsedTarget == AgentType.Plan
+                        ? parsedTarget
+                        : throw new InvalidOperationException(
+                            "forced_handoff_to currently supports Plan only: "
+                            + forcedHandoffText);
+                }
+
                 return new TurnDefinition
                 {
                     Turn = element.TryGetProperty(
@@ -1340,6 +1444,7 @@ namespace BenchmarkRunner
                         element,
                         "continue_handoffs",
                         false),
+                    ForcedHandoffTo = forcedHandoffTo,
                 };
             }
 

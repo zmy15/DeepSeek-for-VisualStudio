@@ -59,7 +59,7 @@ LocalizationService.Instance[key] / Format(key, args…)
 
 影响：缺失侧回退到另一语言的值（叠加逻辑保证有值），但会造成混语言显示。
 
-### 2.2 引用但未定义（Missing）：**12 个** 🔴
+### 2.2 引用但未定义（Missing）：**10 个** 🔴
 
 以下键被代码直接引用，两个 locale 均未定义 → **运行时向用户/模型输出 `[key]` 字面量**：
 
@@ -67,8 +67,6 @@ LocalizationService.Instance[key] / Format(key, args…)
 agent.build.handoffAskPrompt
 agent.log.buildReconciledStepResult
 agent.log.buildReconciledSteps
-agent.log.editAutoSplit
-agent.log.editExplicitRouteSkipHandoff
 agent.log.patchApplied
 edit.healingHeaderOriginalReplace
 edit.healingInstructionReplace

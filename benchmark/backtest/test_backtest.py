@@ -37,6 +37,16 @@ class FlowBacktestTests(unittest.TestCase):
         for required in self.suite["coverage"]["required_flows"]:
             self.assertIn(required, scenario_flows, required)
 
+    def test_ask_to_plan_scenarios_use_deterministic_forced_handoff(self) -> None:
+        for flow in self.suite["flows"]:
+            expected = flow["expected_path"]
+            if len(expected) >= 2 and expected[:2] == ["Ask", "Plan"]:
+                self.assertEqual(
+                    flow["turns"][0].get("forced_handoff_to"),
+                    "Plan",
+                    flow["id"],
+                )
+
     def test_extract_transcript_keeps_full_and_canonical_paths(self) -> None:
         transcript = {
             "manifest": {

@@ -141,7 +141,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         #endregion
 
-        #region AI Sub-prompts (summary polish, memory, auto-split, web search, workspace warning)
+        #region AI Sub-prompts (summary polish, memory, web search, workspace warning)
 
         /// <summary>自动记忆记录 — 系统提示词</summary>
         public static string MemoryAutoRecordSystemPrompt => L["system.aiPrompt.memoryAutoRecordSystem"];

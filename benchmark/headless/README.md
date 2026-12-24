@@ -59,6 +59,11 @@ restores pending-plan adjustment context across turns, and implements
 pending handoff, or use a later turn with `"action": "continue_handoff"` to
 simulate the "execute current plan" button.
 
+For deterministic flow coverage, a turn may set `"forced_handoff_to": "Plan"`.
+The runner records the source Ask hop and then enters Plan through the
+production `ExecuteHandoffAsync` path without waiting for the Ask model to
+choose `request_handoff`.
+
 `BenchmarkObservingProvider` serializes model calls inside one benchmark
 session so each request's token/cache delta can be assigned to the active
 Agent hop without races from parallel `runSubagent` calls. Prompts, schemas,
