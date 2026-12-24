@@ -53,7 +53,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 Confidence = "high",
                 NeedsPlanning = false,
                 IsExplicit = false,
-                TaskSize = originalRouting.TaskSize,
             };
         }
 

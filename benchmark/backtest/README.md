@@ -12,8 +12,8 @@ headless runner, one clean fixture workspace per scenario, and records:
 - workspace added/modified/deleted files and line churn;
 - build/test tool effects, post-run verification commands, and optional hidden oracle results.
 
-The default suite is [flows.v1.json](flows.v1.json). It contains 18 isolated
-scenarios and 13 required semantic edges. The matrix covers:
+The default suite is [flows.v1.json](flows.v1.json). It contains 16 isolated
+scenarios and 12 required semantic edges. The matrix covers:
 
 ```text
 Ask
@@ -26,8 +26,6 @@ Ask -> Plan -> Ask -> Plan
 Plan -> Plan                      direct incremental plan adjustment
 Ask -> Plan -> Ask -> Edit
 Plan -> Edit
-Edit -> Plan                      large task auto-route
-Ask -> Edit -> Plan               Ask enters Edit, then large-task routing
 Build -> Ask                      automatic terminal summary
 Ask -> Edit -> Build              verification failure recovery
 Ask -> Plan -> Edit -> Build

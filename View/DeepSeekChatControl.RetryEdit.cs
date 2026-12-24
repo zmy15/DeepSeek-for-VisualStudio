@@ -291,7 +291,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     ContextManager = _contextManager,
                     CurrentUserContent = _pendingHandoff.Prompt,
                     IsPlanningMode = true,
-                    PreClassifiedTaskSize = TaskSize.Medium,
                     IsExplicitRoute = true,
                     ExplicitRouteTarget = _pendingHandoff.TargetAgent,
                     CancellationToken = handoffCts.Token,

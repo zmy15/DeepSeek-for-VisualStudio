@@ -290,8 +290,6 @@ namespace BenchmarkRunner
                         ContextManager = contextManager,
                         CurrentUserContent = handoff.Prompt,
                         CancellationToken = CancellationToken.None,
-                        PreClassifiedTaskSize =
-                            harnessProfile.PreClassifiedTaskSize,
                         IsPlanningMode = true,
                         ActivePlan = carriedPlan,
                         PlanFilePath = carriedPlan?.PlanFilePath,
@@ -357,9 +355,6 @@ namespace BenchmarkRunner
                         ContextManager = contextManager,
                         CurrentUserContent = turnPrompt,
                         CancellationToken = CancellationToken.None,
-                        PreClassifiedTaskSize =
-                            turnDefinition.PreClassifiedTaskSize
-                            ?? harnessProfile.PreClassifiedTaskSize,
                         IsExplicitRoute = isExplicit,
                         ExplicitRouteTarget = isExplicit
                             ? initialAgentType
@@ -626,7 +621,6 @@ namespace BenchmarkRunner
                     initial_agent = harnessProfile.InitialAgent.ToString(),
                     auto_follow_handoffs = harnessProfile.AutoFollowHandoffs,
                     max_handoff_depth = harnessProfile.MaxHandoffDepth,
-                    pre_classified_task_size = harnessProfile.PreClassifiedTaskSize.ToString(),
                 },
                 ["user_simulation"] = userSimulation.Enabled
                     ? new
@@ -1300,8 +1294,6 @@ namespace BenchmarkRunner
 
             public bool ContinueHandoffs { get; set; }
 
-            public TaskSize? PreClassifiedTaskSize { get; set; }
-
             public static TurnDefinition Parse(
                 JsonElement element,
                 int defaultTurn)
@@ -1330,21 +1322,6 @@ namespace BenchmarkRunner
                             $"Unknown initial_agent: {initialAgentText}");
                 }
 
-                TaskSize? taskSize = null;
-                string? taskSizeText = ReadOptionalString(
-                    element,
-                    "pre_classified_task_size");
-                if (!string.IsNullOrWhiteSpace(taskSizeText))
-                {
-                    taskSize = Enum.TryParse(
-                        taskSizeText,
-                        ignoreCase: true,
-                        out TaskSize parsedSize)
-                        ? parsedSize
-                        : throw new InvalidOperationException(
-                            $"Unknown pre_classified_task_size: {taskSizeText}");
-                }
-
                 return new TurnDefinition
                 {
                     Turn = element.TryGetProperty(
@@ -1363,7 +1340,6 @@ namespace BenchmarkRunner
                         element,
                         "continue_handoffs",
                         false),
-                    PreClassifiedTaskSize = taskSize,
                 };
             }
 

@@ -17,8 +17,6 @@ namespace BenchmarkRunner
 
         public int MaxHandoffDepth { get; private set; } = 10;
 
-        public TaskSize PreClassifiedTaskSize { get; private set; } = TaskSize.Small;
-
         public bool ThinkingEnabled { get; private set; }
 
         public string ThinkingEffort { get; private set; } = "high";
@@ -44,10 +42,6 @@ namespace BenchmarkRunner
                     "initial_agent"),
                 AutoFollowHandoffs = ReadBoolean(root, "auto_follow_handoffs", true),
                 MaxHandoffDepth = ReadInteger(root, "max_handoff_depth", 10),
-                PreClassifiedTaskSize = ParseEnum(
-                    ReadString(root, "pre_classified_task_size", "Small"),
-                    TaskSize.Small,
-                    "pre_classified_task_size"),
                 ThinkingEnabled = ReadBoolean(root, "thinking_enabled", false),
                 ThinkingEffort = ReadString(root, "thinking_effort", "high"),
             };

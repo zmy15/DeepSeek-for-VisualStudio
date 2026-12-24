@@ -763,7 +763,6 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     ContextManager = _contextManager,
                     PendingAppendMessages = _pendingAppendMessages,
                     IsPlanningMode = routing?.NeedsPlanning == true || routing?.TargetAgent == AgentType.Plan,
-                    PreClassifiedTaskSize = routing?.TaskSize ?? TaskSize.Small,
                     IsExplicitRoute = routing?.IsExplicit == true,
                     ExplicitRouteTarget = routing?.IsExplicit == true ? routing.TargetAgent : null,
                     RequestConversationTitle = requestOfficialConversationTitle,

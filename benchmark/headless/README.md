@@ -7,7 +7,7 @@ The runner is split by responsibility:
 |---|---|
 | `Program.cs` | Session orchestration and existing Agent service wiring |
 | `BenchmarkObservation.cs` | Per-request token/cache capture, Agent hop trace, and request attribution |
-| `HarnessProfile.cs` | Initial Agent, handoff depth, and task-size profile |
+| `HarnessProfile.cs` | Initial Agent, handoff depth, and thinking profile |
 | `WorkspaceSnapshot.cs` | Final workspace snapshot embedded in the session ZIP |
 | `UserSimulation.cs` | Dynamic multi-turn user messages for underspecified cases |
 | `ExecutionEnvironment.cs` | Runtime parity inventory recorded in each archive |

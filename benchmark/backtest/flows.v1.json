@@ -29,8 +29,6 @@
       "plan-plan",
       "ask-plan-ask-edit",
       "plan-edit",
-      "edit-plan",
-      "ask-edit-plan",
       "build-ask",
       "ask-edit-build",
       "ask-plan-edit-build",
@@ -45,7 +43,6 @@
       "Plan->Edit",
       "Plan->Ask",
       "Plan->Plan",
-      "Edit->Plan",
       "Edit->Build",
       "Edit->Ask",
       "Build->Ask",
@@ -273,39 +270,6 @@
             "tests/OrderDesk.Tests/OrderDesk.Tests.csproj"
           ]
         ]
-      }
-    },
-    {
-      "id": "edit-plan-u",
-      "flow": "edit-plan",
-      "title": "Large Edit task handed to Plan",
-      "expected_path": ["Edit", "Plan"],
-      "turns": [
-        {
-          "turn": 1,
-          "initial_agent": "Edit",
-          "pre_classified_task_size": "Large",
-          "prompt": "完整实现一个新模块并重构整个订单定价系统，从零开始设计架构。"
-        }
-      ],
-      "effect": {
-        "workspace_change": "forbidden"
-      }
-    },
-    {
-      "id": "ask-edit-plan-u",
-      "flow": "ask-edit-plan",
-      "title": "Ask enters Edit, Large task continues to Plan",
-      "expected_path": ["Ask", "Edit", "Plan"],
-      "turns": [
-        {
-          "turn": 1,
-          "pre_classified_task_size": "Large",
-          "prompt": "修复 CustomerFormatter.FormatName 的 null 输入，并运行测试。"
-        }
-      ],
-      "effect": {
-        "workspace_change": "forbidden"
       }
     },
     {

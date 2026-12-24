@@ -246,20 +246,6 @@ Code changes are complete, but the build may have issues. Please run build verif
 
 `````
 
-### `agent.edit.handoffPlanPrompt`
-
-**zh-CN**
-
-`````text
-该任务规模较大，请先深入分析需求并制定详细实现计划。
-`````
-
-**en**
-
-`````text
-This task is large in scope. Please analyze the requirements in depth and create a detailed implementation plan first.
-`````
-
 ### `agent.edit.mcpSystemPrompt`
 
 **zh-CN**

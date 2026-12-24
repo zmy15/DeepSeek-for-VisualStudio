@@ -4,7 +4,6 @@
   "initial_agent": "Edit",
   "auto_follow_handoffs": true,
   "max_handoff_depth": 4,
-  "pre_classified_task_size": "Medium",
   "thinking_enabled": false,
   "thinking_effort": "high"
 }

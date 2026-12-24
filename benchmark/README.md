@@ -77,7 +77,7 @@ $env:DEEPSEEK_API_KEY = "<your-api-key>"
   --output .\benchmark\backtest\artifacts\full
 ```
 
-默认矩阵包含 18 个场景，覆盖仅 Ask、Ask→Edit、Ask→Build、
-Ask→Plan→Edit/Ask/Plan、Plan 增量调整、Edit→Plan、Edit→Build、
+默认矩阵包含 16 个场景，覆盖仅 Ask、Ask→Edit、Ask→Build、
+Ask→Plan→Edit/Ask/Plan、Plan 增量调整、Edit→Build、
 Build→Edit、以及 Ask/Plan→Explore 等流程。详细输出和对比方式见
 [backtest/README.md](backtest/README.md)。
