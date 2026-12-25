@@ -72,6 +72,14 @@ Pass `--full-log <path>` to write the complete scenario execution log. It
 includes runner console events and production Agent/tool/permission logs at
 Debug level. The same snapshot is stored in the archive at `logs/full.log`.
 
+The headless runner enables `ApiDebugDumpService`. Every Agent API call writes
+the full request JSON and raw SSE response log using the standard API dump
+format under:
+
+```text
+%LocalAppData%\DeepSeekVS\api-dump\<yyyyMMdd>\
+```
+
 The backtest suite under [../backtest/README.md](../backtest/README.md) drives
 the complete flow matrix and aggregates these fields.
 

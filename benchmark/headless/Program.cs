@@ -111,6 +111,7 @@ namespace BenchmarkRunner
                 string.IsNullOrWhiteSpace(options.FullLogPath)
                     ? null
                     : new ScenarioLogRecorder(options.FullLogPath!);
+            ApiDebugDumpService.Enabled = true;
             string caseDir = Path.GetFullPath(options.CaseDirectory);
             string metadataPath = caseDir.TrimEnd(
                 Path.DirectorySeparatorChar,
