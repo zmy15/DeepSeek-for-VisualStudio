@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
 
@@ -52,6 +53,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static int _sequence;
         private static DateTime _lastCleanupDate = DateTime.MinValue;
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private static readonly JsonSerializerOptions ReadableJsonOptions = new()
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
 
         private static readonly string DefaultDumpRoot =
             Path.Combine(
@@ -130,7 +136,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
         }
 
-        /// <summary>写入完整请求体（整个调用只写一次，直接落盘为可解析的 JSON）。</summary>
+        /// <summary>写入完整请求体（整个调用只写一次，格式化落盘为可读 JSON）。</summary>
         public static void WriteRequest(DumpScope scope, string requestJson)
         {
             if (!scope.Enabled || string.IsNullOrEmpty(scope.RequestPath)) return;
@@ -183,8 +189,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         /// <summary>
         /// 生成可读但仍合法的请求 JSON。
-        /// 若 Unicode 还原后的内容无法解析，则回退到调用方传入的原始合法 JSON，
-        /// 保证调试文件不会因展示优化而损坏。
+        /// 先解析成 JsonDocument，再用缩进格式重新序列化，保证结构、层级和数组
+        /// 都能直接阅读，而不会把整个请求压在一行里。若无法解析，则回退原始报文。
         /// </summary>
         internal static string PrepareRequestJsonForDump(string requestJson)
         {
@@ -194,12 +200,15 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             string readable = UnescapeUnicodeForReadability(requestJson);
             try
             {
-                using var _ = JsonDocument.Parse(readable);
-                return readable;
+                using JsonDocument document = JsonDocument.Parse(readable);
+                return JsonSerializer.Serialize(
+                        document.RootElement,
+                        ReadableJsonOptions)
+                    + Environment.NewLine;
             }
             catch (JsonException ex)
             {
-                Logger.Warn($"[ApiDump] 可读化后的请求 JSON 非法，回退原始转义版本: {ex.Message}");
+                Logger.Warn($"[ApiDump] 请求 JSON 格式化失败，回退原始转义版本: {ex.Message}");
                 return requestJson;
             }
         }
