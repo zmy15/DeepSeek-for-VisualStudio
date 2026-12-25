@@ -656,6 +656,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (IsVolatileSnapshot)
                 return ContextEntryKind.VolatileSnapshot;
 
+            string? text = Content;
+            if (string.IsNullOrEmpty(text) && MultimodalContent is { Count: > 0 })
+                text = MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
+            if ((string.Equals(Role, "system", StringComparison.Ordinal)
+                    || string.Equals(Role, "user", StringComparison.Ordinal))
+                && !string.IsNullOrWhiteSpace(text)
+                && text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+            {
+                return ContextEntryKind.FoldedTurnSummary;
+            }
+
             if (string.Equals(Role, "assistant", StringComparison.Ordinal))
                 return ContextEntryKind.Assistant;
 
@@ -673,17 +684,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             if (string.Equals(Role, "user", StringComparison.Ordinal))
             {
-                string? text = Content;
-                if (string.IsNullOrEmpty(text) && MultimodalContent is { Count: > 0 })
-                    text = MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
-
                 // 空壳条目由回放构建时统一跳过，不归类
                 if (string.IsNullOrWhiteSpace(text))
                     return ContextEntryKind.Unknown;
-
-                // 折叠总结条目本身不是注入：增量折叠时它已存在且参与回放，必须保留
-                if (text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
-                    return ContextEntryKind.FoldedTurnSummary;
 
                 // 真实用户原文在落库时就带「本轮用户需求」前缀（AddUserMessage 写入），
                 // 无前缀者只能是 Agent 注入的步骤清单/步骤提示/总结指令等。
@@ -929,7 +932,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 && _entries.Count > 0
                 && string.Equals(_entries[_entries.Count - 1].Role, "user", StringComparison.Ordinal)
                 && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 }
-                && _entries[_entries.Count - 1].Kind != ContextEntryKind.TurnInjection)
+                && _entries[_entries.Count - 1].Kind != ContextEntryKind.TurnInjection
+                && _entries[_entries.Count - 1].Kind != ContextEntryKind.FoldedTurnSummary)
             {
                 var lastUserEntry = _entries[_entries.Count - 1];
                 lastUserEntry.Content = string.IsNullOrWhiteSpace(lastUserEntry.Content)
@@ -1520,7 +1524,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         isVolatile);
                     keepInjectedUsersSeparate =
                         _entries[_entries.Count - 1].Kind == ContextEntryKind.TurnInjection
-                        || incomingKind == ContextEntryKind.TurnInjection;
+                        || incomingKind == ContextEntryKind.TurnInjection
+                        || _entries[_entries.Count - 1].Kind == ContextEntryKind.FoldedTurnSummary
+                        || incomingKind == ContextEntryKind.FoldedTurnSummary;
                 }
                 if (mergeableRole
                     && !keepInjectedUsersSeparate
@@ -2035,12 +2041,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             string content = FoldedTurnSummaryPrefix + "\n" + summaryText.Trim();
 
-            // 选择 user 角色而非 system：
-            //   ① system 会被当作结构性前缀处理，不允许在历史中段出现；
-            //   ② 该条目紧邻上一条 user 原文，发送前规则 4 会合并为同一条 user 消息，
-            //      回放语义仍为「用户输入 + 总结」，且不违反角色交替约束。
+            // 折叠总结由助手侧生成，不是用户输入。使用独立 system 条目承载，
+            // 既不会在恢复时被连续 user 合并规则拼进原用户消息，也不会伪装成
+            // user 或与最终 assistant 输出合并；回放顺序保持
+            // 「user 原文 → 折叠总结 → 最终输出」。
             var summaryEntry = CreateEntry(
-                Role: "user",
+                Role: "system",
                 Content: content,
                 TurnIndex: turnIndex,
                 Kind: ContextEntryKind.FoldedTurnSummary);
@@ -4055,7 +4061,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 否则旧会话步进后会在该位置改变请求前缀、打断 Prefix Cache。
                 if (string.Equals(current.Role, "user", StringComparison.Ordinal)
                     && (current.Kind == ContextEntryKind.TurnInjection
-                        || previous.Kind == ContextEntryKind.TurnInjection))
+                        || previous.Kind == ContextEntryKind.TurnInjection
+                        || current.Kind == ContextEntryKind.FoldedTurnSummary
+                        || previous.Kind == ContextEntryKind.FoldedTurnSummary))
                 {
                     continue;
                 }

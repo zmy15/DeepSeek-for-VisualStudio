@@ -15,6 +15,19 @@ public class ConversationContextManagerFoldTests
         };
 
     /// <summary>
+    /// 跳过稳定/动态 system 前缀，只取从本轮 user 开始的历史片段。
+    /// </summary>
+    private static List<ChatApiMessage> GetConversationMessages(
+        ConversationContextManager manager)
+    {
+        var messages = manager.BuildApiMessages();
+        int start = messages.FindIndex(m => m.Role == "user");
+        return start >= 0
+            ? messages.GetRange(start, messages.Count - start)
+            : messages;
+    }
+
+    /// <summary>
     /// 构造一轮完整工具循环：user → assistant(tool_calls) → tool → 中间 assistant →
     /// assistant(tool_calls) → tool → 最终 assistant。
     /// </summary>
@@ -52,12 +65,12 @@ public class ConversationContextManagerFoldTests
         const string summary = "本轮调用 grep_search 与 read_file，定位到 3 处命中并读取 a.cs。";
         manager.FoldTurnToolLoop(turnIndex, summary).Should().BeTrue();
 
-        var history = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        var history = GetConversationMessages(manager);
 
         history.Should().HaveCount(3);
         history[0].Role.Should().Be("user");
         history[0].Content.Should().Contain("请搜索并读取文件");
-        history[1].Role.Should().Be("user");
+        history[1].Role.Should().Be("system");
         history[1].Content.Should().StartWith("[本轮工具调用总结]");
         history[1].Content.Should().Contain(summary);
         history[2].Role.Should().Be("assistant");
@@ -70,7 +83,11 @@ public class ConversationContextManagerFoldTests
 
         // 幂等：再次折叠返回 false，不重复插入总结条目
         manager.FoldTurnToolLoop(turnIndex, summary).Should().BeFalse();
-        manager.BuildApiMessages().Where(m => m.Role != "system").Should().HaveCount(3);
+        manager.BuildApiMessages().Count(m =>
+            m.Role == "system"
+            && m.Content != null
+            && m.Content.StartsWith("[本轮工具调用总结]", StringComparison.Ordinal))
+            .Should().Be(1);
     }
 
     /// <summary>
@@ -98,13 +115,13 @@ public class ConversationContextManagerFoldTests
         const string summary = "本轮调用 grep_search 定位到 3 处命中。";
         manager.FoldTurnToolLoop(turnIndex, summary).Should().BeTrue();
 
-        var history = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        var history = GetConversationMessages(manager);
 
         // 注入条目一并隐藏，回放只剩三条
         history.Should().HaveCount(3);
         history[0].Role.Should().Be("user");
         history[0].Content.Should().Contain("请搜索并读取文件");
-        history[1].Role.Should().Be("user");
+        history[1].Role.Should().Be("system");
         history[1].Content.Should().StartWith("[本轮工具调用总结]");
         history[1].Content.Should().Contain(summary);
         history[2].Role.Should().Be("assistant");
@@ -147,15 +164,17 @@ public class ConversationContextManagerFoldTests
         manager.FoldTurnToolLoop(turnIndex, "本轮调用 grep_search 定位到 3 处命中。").Should().BeTrue();
 
         var all = manager.BuildApiMessages();
-        var history = all.Where(m => m.Role != "system").ToList();
+        var history = GetConversationMessages(manager);
 
-        history.Should().HaveCount(3);
+        history.Should().HaveCount(4);
         history[0].Role.Should().Be("user");
         history[0].Content.Should().Contain("请搜索并读取文件");
-        history[1].Role.Should().Be("user");
-        history[1].Content.Should().StartWith("[本轮工具调用总结]");
-        history[2].Role.Should().Be("assistant");
-        history[2].Content.Should().Be("最终输出");
+        history[history.Count - 1].Role.Should().Be("assistant");
+        history[history.Count - 1].Content.Should().Be("最终输出");
+        history.Should().ContainSingle(m =>
+            m.Role == "system"
+            && m.Content != null
+            && m.Content.StartsWith("[本轮工具调用总结]", StringComparison.Ordinal));
 
         // 注入提示不再回放
         all.Should().NotContain(m => m.Content != null && m.Content.Contains("本计划共 4 步"));
@@ -225,7 +244,7 @@ public class ConversationContextManagerFoldTests
             && m.Content != null && m.Content.Contains("本计划共 4 步"));
         int stepIndex = history.FindIndex(m => m.Role == "user"
             && m.Content != null && m.Content.Contains("当前步骤 (2/4)"));
-        int summaryIndex = history.FindIndex(m => m.Role == "user"
+        int summaryIndex = history.FindIndex(m => m.Role == "system"
             && m.Content != null && m.Content.Contains("[本轮工具调用总结]"));
         int finalIndex = history.FindIndex(m => m.Role == "assistant" && m.Content == "最终输出");
 
@@ -272,12 +291,12 @@ public class ConversationContextManagerFoldTests
         manager.FoldTurnToolLoop(turnIndex, "第二阶段总结").Should().BeTrue();
 
         var all = manager.BuildApiMessages();
-        var history = all.Where(m => m.Role != "system").ToList();
+        var history = GetConversationMessages(manager);
 
         history.Should().HaveCount(3);
         history[0].Role.Should().Be("user");
         history[0].Content.Should().Contain("请搜索并读取文件");
-        history[1].Role.Should().Be("user");
+        history[1].Role.Should().Be("system");
         history[1].Content.Should().StartWith("[本轮工具调用总结]");
         history[1].Content.Should().Contain("第一阶段总结");
         history[1].Content.Should().Contain("第二阶段总结");
@@ -493,9 +512,10 @@ public class ConversationContextManagerFoldTests
 
         manager.FoldTurnToolLoop(turnIndex, "已确认 LoadSessions 调用范围并完成计划增量调整。").Should().BeTrue();
 
-        var afterPlanFold = manager.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        var afterPlanFold = GetConversationMessages(manager);
         afterPlanFold.Should().HaveCount(3);
         afterPlanFold[0].Role.Should().Be("user");
+        afterPlanFold[1].Role.Should().Be("system");
         afterPlanFold[1].Content.Should().StartWith("[本轮工具调用总结]");
         afterPlanFold[2].Role.Should().Be("assistant");
         afterPlanFold[2].Content.Should().Be(planOutput);
@@ -514,18 +534,50 @@ public class ConversationContextManagerFoldTests
 
         restored.FoldTurnToolLoop(turnIndex, "Edit 已读取实现并完成持久化调整。").Should().BeTrue();
 
-        var finalHistory = restored.BuildApiMessages().Where(m => m.Role != "system").ToList();
+        var finalHistory = GetConversationMessages(restored);
         finalHistory.Should().ContainSingle(m => m.Role == "assistant" && m.Content == planOutput);
         finalHistory.Should().ContainSingle(m => m.Role == "assistant" && m.Content == "Edit 已按调整后的计划完成修改。");
         finalHistory.Should().NotContain(m => m.Role == "tool");
         finalHistory.Should().NotContain(m => m.ToolCalls != null && m.ToolCalls.Count > 0);
         finalHistory[0].Role.Should().Be("user");
         finalHistory[0].Content.Should().Contain("调整计划：加载哪个读哪个");
-        finalHistory.Count(m => m.Role == "user" && m.Content != null
+        finalHistory[0].Content.Should().NotContain("[本轮工具调用总结]");
+        finalHistory.Count(m => m.Role == "system" && m.Content != null
             && m.Content.Contains("[本轮工具调用总结]", StringComparison.Ordinal))
             .Should().Be(1);
-        finalHistory.Single(m => m.Role == "user" && m.Content != null
+        finalHistory.Single(m => m.Role == "system" && m.Content != null
                 && m.Content.Contains("[本轮工具调用总结]", StringComparison.Ordinal))
             .Content.Should().Contain("Edit 已读取实现并完成持久化调整");
+    }
+
+    /// <summary>
+    /// 回归：折叠总结必须在快照恢复后仍保持独立 system 条目，
+    /// 不能因相邻 user 合并规则被永久拼进原始用户需求。
+    /// </summary>
+    [Fact]
+    public void FoldTurnToolLoop_AfterRestore_KeepsSummarySeparateFromUserMessage()
+    {
+        var manager = BuildToolLoopTurn(out int turnIndex);
+        manager.FoldTurnToolLoop(turnIndex, "本轮调用 grep_search 与 read_file。").Should().BeTrue();
+
+        var restored = new ConversationContextManager();
+        restored.Restore(manager.ExportSnapshot());
+
+        var messages = restored.BuildApiMessages();
+        var user = messages.Single(m => m.Role == "user");
+        user.Content.Should().Contain("请搜索并读取文件");
+        user.Content.Should().NotContain("[本轮工具调用总结]");
+
+        var summary = messages.Should().ContainSingle(m =>
+            m.Role == "system"
+            && m.Content != null
+            && m.Content.StartsWith("[本轮工具调用总结]", StringComparison.Ordinal))
+            .Subject;
+        summary.Content.Should().Contain("本轮调用 grep_search 与 read_file");
+
+        messages.FindIndex(m => ReferenceEquals(m, user))
+            .Should().BeLessThan(messages.FindIndex(m => ReferenceEquals(m, summary)));
+        messages.FindIndex(m => ReferenceEquals(m, summary))
+            .Should().BeLessThan(messages.FindIndex(m => m.Role == "assistant"));
     }
 }
