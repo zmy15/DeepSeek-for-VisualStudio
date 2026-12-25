@@ -160,6 +160,15 @@ def validate_suite_document(
         else:
             flow_names.add(flow_name)
             scenario_by_flow[flow_name] += 1
+        flow_profile = str(flow.get("harness_profile") or "").strip()
+        if flow_profile and not _resolve_reference(
+            suite_path.parent,
+            flow_profile,
+        ).is_file():
+            errors.append(
+                f"{flow_id or prefix}.harness_profile does not exist: "
+                f"{flow_profile}"
+            )
         errors.extend(
             _validate_agent_path(
                 flow.get("expected_path"),
@@ -192,6 +201,23 @@ def validate_suite_document(
                 errors.append(
                     f"{turn_prefix}.initial_agent has unknown Agent '{initial_agent}'"
                 )
+            context_budget = turn.get("context_token_budget")
+            if context_budget is not None and (
+                not isinstance(context_budget, int) or context_budget <= 0
+            ):
+                errors.append(
+                    f"{turn_prefix}.context_token_budget must be "
+                    "a positive integer"
+                )
+        required_compressions = flow.get("required_compressions")
+        if required_compressions is not None and (
+            not isinstance(required_compressions, int)
+            or required_compressions < 0
+        ):
+            errors.append(
+                f"{flow_id or prefix}.required_compressions must be "
+                "a non-negative integer"
+            )
 
         effect = flow.get("effect") or {}
         if not isinstance(effect, dict):
@@ -245,6 +271,41 @@ def validate_suite_document(
                     errors.append(f"{replace_prefix}.old must be a string")
                 if not isinstance(replacement.get("new"), str):
                     errors.append(f"{replace_prefix}.new must be a string")
+        generated_files = setup.get("generate_files") or []
+        if not isinstance(generated_files, list):
+            errors.append(
+                f"{flow_id or prefix}.setup.generate_files must be an array"
+            )
+        else:
+            for generated_index, generated in enumerate(generated_files):
+                generated_prefix = (
+                    f"{flow_id or prefix}.setup.generate_files"
+                    f"[{generated_index}]"
+                )
+                if not isinstance(generated, dict):
+                    errors.append(f"{generated_prefix} must be an object")
+                    continue
+                rel_path = str(generated.get("path") or "").strip()
+                if not rel_path:
+                    errors.append(f"{generated_prefix}.path is required")
+                else:
+                    candidate = Path(rel_path)
+                    if candidate.is_absolute() or ".." in candidate.parts:
+                        errors.append(
+                            f"{generated_prefix}.path must stay inside "
+                            "the workspace"
+                        )
+                lines = generated.get("lines")
+                if not isinstance(lines, int) or not 1 <= lines <= 5000:
+                    errors.append(
+                        f"{generated_prefix}.lines must be in [1, 5000]"
+                    )
+                line_text = generated.get("line_text")
+                if not isinstance(line_text, str) or not line_text.strip():
+                    errors.append(
+                        f"{generated_prefix}.line_text must be a non-empty "
+                        "string"
+                    )
 
     coverage = suite.get("coverage") or {}
     required_flows = coverage.get("required_flows") or []
@@ -329,6 +390,19 @@ def _selected_flows(
     return selected
 
 
+def _resolve_flow_profile(
+    suite_path: Path,
+    flow: dict[str, Any],
+    default_profile: Path,
+) -> Path:
+    profile_ref = str(flow.get("harness_profile") or "").strip()
+    return (
+        _resolve_reference(suite_path.parent, profile_ref)
+        if profile_ref
+        else default_profile
+    )
+
+
 def _fixture_context(
     suite: dict[str, Any],
     suite_path: Path,
@@ -410,6 +484,27 @@ def _apply_setup_replacements(
     workspace: Path,
     setup: dict[str, Any],
 ) -> None:
+    generated_files = setup.get("generate_files") or []
+    for generated in generated_files:
+        path = (workspace / str(generated["path"])).resolve()
+        try:
+            path.relative_to(workspace.resolve())
+        except ValueError as exc:
+            raise BacktestError(
+                f"Generated setup path escapes workspace: {generated['path']}"
+            ) from exc
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line_text = str(generated["line_text"]).strip()
+        lines = [
+            f"{line_text} [{index:04d}]"
+            for index in range(1, int(generated["lines"]) + 1)
+        ]
+        path.write_text(
+            "\n".join(lines) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
     replacements = setup.get("replace") or []
     for replacement in replacements:
         path = (workspace / str(replacement["path"])).resolve()
@@ -431,7 +526,7 @@ def _apply_setup_replacements(
                 f"found {occurrences}."
             )
         path.write_text(before.replace(old, new, 1), encoding="utf-8")
-    if replacements and (workspace / ".git").is_dir():
+    if (replacements or generated_files) and (workspace / ".git").is_dir():
         add = subprocess.run(
             ["git", "add", "-A"],
             cwd=str(workspace),
@@ -467,7 +562,7 @@ def _apply_setup_replacements(
                 or add.stdout.strip()
             )
             raise BacktestError(
-                "Failed to commit flow setup replacement: " + detail
+                "Failed to commit flow setup changes: " + detail
             )
 
 
@@ -794,6 +889,64 @@ def _extract_transcript_flow(
         if cacheable
         else None
     )
+    turn_context_debug: list[dict[str, Any]] = []
+    compressed_events = 0
+    triggered_turns: list[int] = []
+    for turn_document in transcript.get("turns") or []:
+        if not isinstance(turn_document, dict):
+            continue
+        turn = turn_document.get("turn") or {}
+        debug = (
+            (turn_document.get("conversation") or {}).get("context_debug")
+            or {}
+        )
+        turn_index = int(turn.get("turn_index") or 0)
+        delta = int(debug.get("compressed_turns_delta") or 0)
+        compressed_events += delta
+        if bool(debug.get("compression_triggered")):
+            triggered_turns.append(turn_index)
+        turn_context_debug.append(
+            {
+                "turn_index": turn_index,
+                "estimated_tokens": int(debug.get("estimated_tokens") or 0),
+                "token_budget": int(debug.get("token_budget") or 0),
+                "usage_percent": debug.get("usage_percent"),
+                "compressed_turns": int(debug.get("compressed_turns") or 0),
+                "compressed_turns_delta": delta,
+                "compression_triggered": bool(
+                    debug.get("compression_triggered")
+                ),
+                "compressed_summary_tokens": int(
+                    debug.get("compressed_summary_tokens") or 0
+                ),
+            }
+        )
+    last_debug = turn_context_debug[-1] if turn_context_debug else {}
+    compression = {
+        "token_budget": int(
+            telemetry.get("context_token_budget")
+            or last_debug.get("token_budget")
+            or 0
+        ),
+        "estimated_tokens": int(
+            telemetry.get("context_estimated_tokens")
+            or last_debug.get("estimated_tokens")
+            or 0
+        ),
+        "compressed_turns": int(
+            telemetry.get("context_compressed_turns")
+            or last_debug.get("compressed_turns")
+            or 0
+        ),
+        "compressed_summary_tokens": int(
+            telemetry.get("context_compressed_summary_tokens")
+            or last_debug.get("compressed_summary_tokens")
+            or 0
+        ),
+        "events": compressed_events,
+        "triggered_turns": triggered_turns,
+        "turns": turn_context_debug,
+    }
     return {
         "canonical_path": list(
             flow_summary.get("canonical_agent_path") or []
@@ -820,6 +973,7 @@ def _extract_transcript_flow(
             flow_summary.get("verification_effects") or []
         ),
         "usage": usage,
+        "compression": compression,
         "duration_ms": int(telemetry.get("duration_ms") or 0),
         "turn_count": int(telemetry.get("turn_count") or 0),
         "tool_call_count": int(telemetry.get("tool_call_count") or 0),
@@ -881,6 +1035,11 @@ def _run_one_trial(
         case_dir,
         metadata_dir,
     )
+    selected_profile = _resolve_flow_profile(
+        suite_path,
+        flow,
+        profile,
+    )
     before = _snapshot_workspace(case_dir)
     runner_command = [
         str(runner),
@@ -895,7 +1054,7 @@ def _run_one_trial(
         "--base-url",
         base_url,
         "--harness-profile",
-        str(profile),
+        str(selected_profile),
     ]
     started = time.monotonic()
     print(
@@ -928,6 +1087,7 @@ def _run_one_trial(
             "effect": None,
             "usage": {},
             "by_agent": {},
+            "compression": {},
             "artifacts": {
                 "case_dir": str(case_dir),
                 "archive": str(archive),
@@ -953,6 +1113,7 @@ def _run_one_trial(
             "effect": None,
             "usage": {},
             "by_agent": {},
+            "compression": {},
             "artifacts": {
                 "case_dir": str(case_dir),
                 "archive": str(archive),
@@ -982,6 +1143,11 @@ def _run_one_trial(
     subagents_match = (
         transcript_flow["subagent_call_count"] >= required_subagents
     )
+    required_compressions = int(flow.get("required_compressions") or 0)
+    compressions_match = (
+        transcript_flow["compression"]["compressed_turns"]
+        >= required_compressions
+    )
     failure_reasons: list[str] = []
     if not route_match:
         failure_reasons.append(
@@ -999,6 +1165,12 @@ def _run_one_trial(
         failure_reasons.append(
             f"expected at least {required_subagents} runSubagent call(s), "
             f"observed {transcript_flow['subagent_call_count']}"
+        )
+    if not compressions_match:
+        failure_reasons.append(
+            f"expected at least {required_compressions} compressed turn "
+            f"batch(es), observed "
+            f"{transcript_flow['compression']['compressed_turns']}"
         )
     if not effect["satisfied"]:
         if not effect["workspace_change_satisfied"]:
@@ -1029,6 +1201,7 @@ def _run_one_trial(
         "full_edges": transcript_flow["full_edges"],
         "route_match": route_match,
         "subagent_call_count": transcript_flow["subagent_call_count"],
+        "compression": transcript_flow["compression"],
         "api_request_count": transcript_flow["api_request_count"],
         "hop_count": transcript_flow["hop_count"],
         "turn_count": transcript_flow["turn_count"],
@@ -1043,6 +1216,7 @@ def _run_one_trial(
             "archive": str(archive),
             "transcript": str(transcript_path),
         },
+        "harness_profile": str(selected_profile),
     }
 
 
@@ -1080,6 +1254,10 @@ def _aggregate_flow(
         for trial in trials
         if (trial.get("usage") or {}).get("cache_hit_rate") is not None
     ]
+    compressed_counts = [
+        float((trial.get("compression") or {}).get("compressed_turns") or 0)
+        for trial in trials
+    ]
     pass_count = sum(
         1 for trial in trials if trial.get("outcome") == "pass"
     )
@@ -1105,6 +1283,9 @@ def _aggregate_flow(
             "cache_hit_tokens": _mean(hit_values),
             "cache_miss_tokens": _mean(miss_values),
             "cache_hit_rate": _mean(rates),
+        },
+        "mean_compression": {
+            "compressed_turns": _mean(compressed_counts),
         },
         "trials": trials,
     }
@@ -1153,6 +1334,14 @@ def _summarize_run(
         for trial in all_trials
     )
     cacheable = hit_total + miss_total
+    compressed_turns = sum(
+        int((trial.get("compression") or {}).get("compressed_turns") or 0)
+        for trial in all_trials
+    )
+    compression_events = sum(
+        int((trial.get("compression") or {}).get("events") or 0)
+        for trial in all_trials
+    )
     return {
         "flow_count": len(flow_results),
         "trial_count": len(all_trials),
@@ -1173,6 +1362,18 @@ def _summarize_run(
             "cache_miss_tokens": miss_total,
             "cache_hit_rate": (
                 round(hit_total / cacheable, 4) if cacheable else None
+            ),
+        },
+        "compression": {
+            "compressed_turns": compressed_turns,
+            "events": compression_events,
+            "trials_triggered": sum(
+                1
+                for trial in all_trials
+                if int(
+                    (trial.get("compression") or {}).get("events") or 0
+                )
+                > 0
             ),
         },
     }
@@ -1200,11 +1401,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Cache hit tokens: `{summary['usage']['cache_hit_tokens']:,}`",
         f"- Cache miss tokens: `{summary['usage']['cache_miss_tokens']:,}`",
         f"- Cache hit rate: `{summary['usage']['cache_hit_rate']}`",
+        f"- Compressed turn batches: "
+        f"`{summary['compression']['compressed_turns']}`",
         "",
         "## Flows",
         "",
-        "| Flow | Expected | Observed | Tokens | Cache | Files | Effect | Outcome |",
-        "|---|---|---|---:|---:|---:|---|---|",
+        "| Flow | Expected | Observed | Tokens | Cache | Compressed | Files | Effect | Outcome |",
+        "|---|---|---|---:|---:|---:|---:|---|---|",
     ]
     for flow in report["flows"]:
         trial = (flow.get("trials") or [{}])[0]
@@ -1212,6 +1415,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         prompt = int(usage.get("prompt_tokens") or 0)
         completion = int(usage.get("completion_tokens") or 0)
         cache_rate = usage.get("cache_hit_rate")
+        compressed = int(
+            (trial.get("compression") or {}).get("compressed_turns") or 0
+        )
         effect = trial.get("effect") or {}
         files = len(effect.get("changed_files") or [])
         observed = (
@@ -1224,6 +1430,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| {observed} "
             f"| {prompt + completion:,} "
             f"| {cache_rate if cache_rate is not None else 'n/a'} "
+            f"| {compressed} "
             f"| {files} "
             f"| {'pass' if effect.get('satisfied') else 'fail'} "
             f"| {flow['outcome']} |"
@@ -1336,7 +1543,7 @@ def run_backtest(args: argparse.Namespace) -> int:
                     archive,
                     transcript,
                     runner,
-                    profile,
+                    _resolve_flow_profile(suite_path, flow, profile),
                     model,
                     base_url,
                 )

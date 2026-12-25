@@ -1,0 +1,13 @@
+{
+  "id": "compression-late-window",
+  "description": "Unlimited early turns, then a per-turn 50k token window triggers automatic compression.",
+  "initial_agent": "Ask",
+  "auto_follow_handoffs": true,
+  "max_handoff_depth": 10,
+  "auto_compression": true,
+  "compression_threshold": 0.65,
+  "compression_target_ratio": 0.35,
+  "aggressive_compression_target_ratio": 0.20,
+  "thinking_enabled": false,
+  "thinking_effort": "high"
+}

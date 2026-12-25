@@ -139,3 +139,4 @@ Profiles make the runner configuration an explicit experimental variable:
 - `profiles/ask-no-handoff.json`: Ask without automatic handoffs.
 - `profiles/edit-direct.json`: Edit as the initial Agent.
 - `profiles/ask-shallow-handoff.json`: Ask with a handoff depth limit of two.
+- `profiles/compression-late-window.json`: automatic compression with per-turn 50k budget overrides in later turns.

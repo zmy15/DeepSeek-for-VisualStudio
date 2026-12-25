@@ -12,7 +12,7 @@ headless runner, one clean fixture workspace per scenario, and records:
 - workspace added/modified/deleted files and line churn;
 - build/test tool effects, post-run verification commands, and optional hidden oracle results.
 
-The default suite is [flows.v1.json](flows.v1.json). It contains 16 isolated
+The default suite is [flows.v1.json](flows.v1.json). It contains 17 isolated
 scenarios and 12 required semantic edges. The matrix covers:
 
 ```text
@@ -30,6 +30,7 @@ Build -> Ask                      automatic terminal summary
 Ask -> Edit -> Build              verification failure recovery
 Ask -> Plan -> Edit -> Build
 Build -> Edit                     model-requested large refactor handoff
+Ask x4                            small-window context compression
 Ask -> Explore
 Plan -> Explore
 ```
@@ -42,6 +43,34 @@ Scenarios whose expected path starts with `Ask->Plan` explicitly instruct Ask
 in the user prompt to call `request_handoff` with `targetAgent=Plan`. The Ask
 model makes the real tool call, and the production handoff path enters Plan;
 the benchmark does not override or synthesize the route.
+
+## Context Compression
+
+`context-compression-u` overrides the harness profile with
+[`compression-late-window.json`](../headless/profiles/compression-late-window.json):
+
+```text
+turns 1-3: default token window
+turns 4-5: 50,000 token window
+compression_threshold = 0.65
+compression_target_ratio = 0.35
+aggressive_compression_target_ratio = 0.20
+```
+
+The scenario generates four large read-only fixture documents, reads the
+first three under the default window, then switches turns 4-5 to a 50K window.
+At least one compressed turn batch is required for the trial to pass. The
+runner records `manifest.session_telemetry.context_compressed_turns`, summary
+tokens, final estimated context usage, and per-turn
+`conversation.context_debug.compression_triggered`.
+
+Run only the compression scenario:
+
+```powershell
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py run `
+  --case context-compression-u `
+  --output .\benchmark\backtest\artifacts\compression
+```
 
 The matrix covers the production system's prompt-directed and programmatic
 routes. `request_handoff` accepts a target enum at the raw tool-schema level,
@@ -110,6 +139,7 @@ Each run writes:
 - `expected_path`, `observed_path` (canonical), and `full_path` (including
   summary-only Ask);
 - `usage` and `by_agent`;
+- `compression` with token budget, compressed turn count, summary tokens, and triggered turns;
 - `api_request_count`, `hop_count`, `subagent_call_count`;
 - `effect.changed_files`, `effect.verification`, and `effect.oracle`;
 - pass/fail reasons and artifact paths.

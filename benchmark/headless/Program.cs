@@ -193,6 +193,34 @@ namespace BenchmarkRunner
             if (!string.IsNullOrWhiteSpace(gitContext))
                 ideContext += Environment.NewLine + Environment.NewLine + gitContext;
             contextManager.SetIdeContext(ideContext);
+            if (harnessProfile.ContextTokenBudget.HasValue)
+            {
+                contextManager.TokenBudget =
+                    harnessProfile.ContextTokenBudget.Value;
+            }
+            if (harnessProfile.AutoCompression)
+            {
+                contextManager.SetCompressor(new ContextCompressorService(
+                    async (messages, cancellationToken) =>
+                        await factory.AskAgent.CallAiWithMessagesAsync(
+                            messages.ToList(),
+                            cancellationToken,
+                            maxTokens: null,
+                            thinkingEnabled: false,
+                            includeTools: false),
+                    new CompressionConfig
+                    {
+                        CompressionThreshold =
+                            harnessProfile.CompressionThreshold,
+                        CompressionTargetRatio =
+                            harnessProfile.CompressionTargetRatio,
+                        AggressiveCompressionTargetRatio =
+                            harnessProfile
+                                .AggressiveCompressionTargetRatio,
+                        AutoCompressEnabled = true,
+                    }));
+            }
+            int defaultContextTokenBudget = contextManager.TokenBudget;
 
             var turnDocuments = new List<Dictionary<string, object?>>();
             var manifestTurns = new List<Dictionary<string, object?>>();
@@ -254,10 +282,16 @@ namespace BenchmarkRunner
                 if (string.IsNullOrWhiteSpace(prompt))
                     break;
                 string turnPrompt = prompt!;
+                int? turnTokenBudget =
+                    turnDefinition.ContextTokenBudget
+                    ?? harnessProfile.ContextTokenBudget;
+                contextManager.TokenBudget =
+                    turnTokenBudget ?? defaultContextTokenBudget;
 
                 List<ChatApiMessage> beforeTurn = contextManager.GetFullContext();
                 WorkspaceSnapshot beforeTurnSnapshot =
                     WorkspaceSnapshot.Capture(caseDir);
+                ContextStats beforeTurnStats = contextManager.GetStats();
                 long promptBefore = apiService.TotalPromptTokens;
                 long completionBefore = apiService.TotalCompletionTokens;
                 long hitBefore = apiService.TotalCacheHitTokens;
@@ -485,6 +519,7 @@ namespace BenchmarkRunner
                 long completionDelta = Math.Max(0, apiService.TotalCompletionTokens - completionBefore);
                 long hitDelta = Math.Max(0, apiService.TotalCacheHitTokens - hitBefore);
                 long missDelta = Math.Max(0, apiService.TotalCacheMissTokens - missBefore);
+                ContextStats afterTurnStats = contextManager.GetStats();
                 string turnFileName = $"turns/turn-{turnIndex:000}.json";
                 manifestTurns.Add(new Dictionary<string, object?>
                 {
@@ -509,6 +544,7 @@ namespace BenchmarkRunner
                     {
                         ["turn_index"] = turnIndex,
                         ["action"] = turnDefinition.Action,
+                        ["context_token_budget"] = turnTokenBudget,
                         ["user_simulated"] = userSimulation.Enabled && turnIndex > 1,
                         ["clarification"] = questionPolicy.TurnSummary(),
                         ["user"] = new Dictionary<string, object?>
@@ -552,7 +588,24 @@ namespace BenchmarkRunner
                         ["tool_trace"] = toolTrace,
                         ["context_debug"] = new
                         {
-                            estimated_tokens = contextManager.GetStats().EstimatedTokens,
+                            estimated_tokens = afterTurnStats.EstimatedTokens,
+                            token_budget = afterTurnStats.TokenBudget,
+                            usage_percent = Math.Round(
+                                afterTurnStats.UsagePercent,
+                                2),
+                            system_prompt_tokens =
+                                afterTurnStats.SystemPromptTokens,
+                            compressed_turns =
+                                afterTurnStats.CompressedTurns,
+                            compressed_turns_delta = Math.Max(
+                                0,
+                                afterTurnStats.CompressedTurns
+                                    - beforeTurnStats.CompressedTurns),
+                            compression_triggered =
+                                afterTurnStats.CompressedTurns
+                                > beforeTurnStats.CompressedTurns,
+                            compressed_summary_tokens =
+                                afterTurnStats.CompressedSummaryTokens,
                             message_count = afterTurn.Count,
                         },
                     },
@@ -601,6 +654,7 @@ namespace BenchmarkRunner
             }
 
             sessionStarted.Stop();
+            ContextStats finalContextStats = contextManager.GetStats();
             WorkspaceSnapshot finalSnapshot = WorkspaceSnapshot.Capture(caseDir);
             WorkspaceSnapshotDiff workspaceDiff = initialSnapshot.Diff(finalSnapshot);
             var manifest = new Dictionary<string, object?>
@@ -621,6 +675,16 @@ namespace BenchmarkRunner
                     initial_agent = harnessProfile.InitialAgent.ToString(),
                     auto_follow_handoffs = harnessProfile.AutoFollowHandoffs,
                     max_handoff_depth = harnessProfile.MaxHandoffDepth,
+                    context_token_budget =
+                        harnessProfile.ContextTokenBudget,
+                    auto_compression =
+                        harnessProfile.AutoCompression,
+                    compression_threshold =
+                        harnessProfile.CompressionThreshold,
+                    compression_target_ratio =
+                        harnessProfile.CompressionTargetRatio,
+                    aggressive_compression_target_ratio =
+                        harnessProfile.AggressiveCompressionTargetRatio,
                 },
                 ["user_simulation"] = userSimulation.Enabled
                     ? new
@@ -665,6 +729,14 @@ namespace BenchmarkRunner
                     ["cache_miss_tokens"] = apiService.TotalCacheMissTokens,
                     ["cache_hit_rate"] = apiService.TotalCacheHitRate,
                     ["duration_ms"] = sessionStarted.ElapsedMilliseconds,
+                    ["context_estimated_tokens"] =
+                        finalContextStats.EstimatedTokens,
+                    ["context_token_budget"] =
+                        finalContextStats.TokenBudget,
+                    ["context_compressed_turns"] =
+                        finalContextStats.CompressedTurns,
+                    ["context_compressed_summary_tokens"] =
+                        finalContextStats.CompressedSummaryTokens,
                     ["user_simulation_usage"] = userSimulator == null
                         ? null
                         : new
@@ -1294,6 +1366,8 @@ namespace BenchmarkRunner
 
             public bool ContinueHandoffs { get; set; }
 
+            public int? ContextTokenBudget { get; set; }
+
             public static TurnDefinition Parse(
                 JsonElement element,
                 int defaultTurn)
@@ -1322,6 +1396,15 @@ namespace BenchmarkRunner
                             $"Unknown initial_agent: {initialAgentText}");
                 }
 
+                int? contextTokenBudget = ReadOptionalInteger(
+                    element,
+                    "context_token_budget");
+                if (contextTokenBudget is <= 0)
+                {
+                    throw new InvalidOperationException(
+                        "context_token_budget must be positive.");
+                }
+
                 return new TurnDefinition
                 {
                     Turn = element.TryGetProperty(
@@ -1340,6 +1423,7 @@ namespace BenchmarkRunner
                         element,
                         "continue_handoffs",
                         false),
+                    ContextTokenBudget = contextTokenBudget,
                 };
             }
 
@@ -1367,6 +1451,19 @@ namespace BenchmarkRunner
                         || value.ValueKind == JsonValueKind.False)
                     ? value.GetBoolean()
                     : fallback;
+            }
+
+            private static int? ReadOptionalInteger(
+                JsonElement element,
+                string name)
+            {
+                return element.TryGetProperty(
+                        name,
+                        out JsonElement value)
+                    && value.ValueKind == JsonValueKind.Number
+                    && value.TryGetInt32(out int result)
+                    ? result
+                    : null;
             }
         }
 

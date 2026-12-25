@@ -33,6 +33,7 @@
       "ask-edit-build",
       "ask-plan-edit-build",
       "build-edit",
+      "context-compression",
       "ask-explore",
       "plan-explore"
     ],
@@ -358,6 +359,65 @@
       ],
       "effect": {
         "workspace_change": "any"
+      }
+    },
+    {
+      "id": "context-compression-u",
+      "flow": "context-compression",
+      "title": "Late 50k token window triggers automatic context compression",
+      "harness_profile": "../headless/profiles/compression-late-window.json",
+      "setup": {
+        "generate_files": [
+          {
+            "path": "docs/context-window-01.md",
+            "lines": 650,
+            "line_text": "OrderDesk context fixture alpha records read-only requirements, invariants, and verification notes for compression benchmarking."
+          },
+          {
+            "path": "docs/context-window-02.md",
+            "lines": 650,
+            "line_text": "OrderDesk context fixture beta records pricing boundaries, dependency ordering, and regression observations for compression benchmarking."
+          },
+          {
+            "path": "docs/context-window-03.md",
+            "lines": 650,
+            "line_text": "OrderDesk context fixture gamma records shipping rules, exact-threshold behavior, and call-chain evidence for compression benchmarking."
+          },
+          {
+            "path": "docs/context-window-04.md",
+            "lines": 650,
+            "line_text": "OrderDesk context fixture delta records orchestration flow, cross-file contracts, and acceptance notes for compression benchmarking."
+          }
+        ]
+      },
+      "expected_path": ["Ask", "Ask", "Ask", "Ask", "Ask"],
+      "required_compressions": 1,
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "只读使用 read_file 完整读取 docs/context-window-01.md，然后归纳其中的关键要求。不要修改任何文件，不要运行构建或测试。"
+        },
+        {
+          "turn": 2,
+          "prompt": "只读使用 read_file 完整读取 docs/context-window-02.md，然后归纳其中的关键要求。不要修改任何文件，不要运行构建或测试。"
+        },
+        {
+          "turn": 3,
+          "prompt": "只读使用 read_file 完整读取 docs/context-window-03.md，然后归纳其中的关键要求。不要修改任何文件，不要运行构建或测试。"
+        },
+        {
+          "turn": 4,
+          "context_token_budget": 50000,
+          "prompt": "只读使用 read_file 完整读取 docs/context-window-04.md，然后归纳其中的关键要求。不要修改任何文件，不要运行构建或测试。"
+        },
+        {
+          "turn": 5,
+          "context_token_budget": 50000,
+          "prompt": "基于前四轮已读取的上下文，汇总这四份文档共同表达的约束，并指出它们与 OrderDesk 调用关系的对应点。不要重新读取文件，不要修改任何文件，不要运行构建或测试。"
+        }
+      ],
+      "effect": {
+        "workspace_change": "forbidden"
       }
     },
     {

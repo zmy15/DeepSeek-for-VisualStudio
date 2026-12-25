@@ -53,6 +53,50 @@ class FlowBacktestTests(unittest.TestCase):
                     flow["id"],
                 )
 
+    def test_compression_scenario_uses_late_50k_window_profile(self) -> None:
+        flow = next(
+            item
+            for item in self.suite["flows"]
+            if item["id"] == "context-compression-u"
+        )
+
+        self.assertEqual(
+            flow["harness_profile"],
+            "../headless/profiles/compression-late-window.json",
+        )
+        self.assertGreaterEqual(flow["required_compressions"], 1)
+        profile = json.loads(
+            (
+                HERE
+                / ".."
+                / "headless"
+                / "profiles"
+                / "compression-late-window.json"
+            ).resolve().read_text(encoding="utf-8")
+        )
+        self.assertNotIn("context_token_budget", profile)
+        self.assertTrue(profile["auto_compression"])
+        budgets = [
+            turn.get("context_token_budget")
+            for turn in flow["turns"]
+        ]
+        self.assertEqual(budgets[:3], [None, None, None])
+        self.assertEqual(budgets[3:], [50000, 50000])
+
+        generated_paths = {
+            item["path"]
+            for item in flow["setup"]["generate_files"]
+        }
+        self.assertEqual(
+            generated_paths,
+            {
+                "docs/context-window-01.md",
+                "docs/context-window-02.md",
+                "docs/context-window-03.md",
+                "docs/context-window-04.md",
+            },
+        )
+
     def test_extract_transcript_keeps_full_and_canonical_paths(self) -> None:
         transcript = {
             "manifest": {
@@ -80,6 +124,10 @@ class FlowBacktestTests(unittest.TestCase):
                     "duration_ms": 4321,
                     "turn_count": 1,
                     "tool_call_count": 2,
+                    "context_token_budget": 50000,
+                    "context_estimated_tokens": 2400,
+                    "context_compressed_turns": 1,
+                    "context_compressed_summary_tokens": 350,
                 },
             }
         }
@@ -91,6 +139,12 @@ class FlowBacktestTests(unittest.TestCase):
         self.assertEqual(extracted["usage"]["prompt_tokens"], 1000)
         self.assertEqual(extracted["usage"]["cache_hit_rate"], 0.8)
         self.assertEqual(extracted["api_request_count"], 3)
+        self.assertEqual(extracted["compression"]["token_budget"], 50000)
+        self.assertEqual(extracted["compression"]["compressed_turns"], 1)
+        self.assertEqual(
+            extracted["compression"]["compressed_summary_tokens"],
+            350,
+        )
 
     def test_explore_coverage_is_derived_from_run_subagent(self) -> None:
         flow = {
@@ -169,6 +223,32 @@ class FlowBacktestTests(unittest.TestCase):
                         ]
                     },
                 )
+
+    def test_setup_generate_files_creates_deterministic_large_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            backtest._apply_setup_replacements(
+                workspace,
+                {
+                    "generate_files": [
+                        {
+                            "path": "docs/large-context.md",
+                            "lines": 3,
+                            "line_text": "fixture line",
+                        }
+                    ]
+                },
+            )
+
+            content = (
+                workspace / "docs" / "large-context.md"
+            ).read_text(encoding="utf-8")
+            self.assertEqual(
+                content,
+                "fixture line [0001]\n"
+                "fixture line [0002]\n"
+                "fixture line [0003]\n",
+            )
 
     def test_effect_gate_detects_forbidden_and_required_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
