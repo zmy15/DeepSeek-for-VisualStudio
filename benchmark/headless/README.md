@@ -64,6 +64,10 @@ session so each request's token/cache delta can be assigned to the active
 Agent hop without races from parallel `runSubagent` calls. Prompts, schemas,
 and Agent logic are unchanged.
 
+Pass `--compression-log <path>` to write compression-specific production log
+lines to an isolated sidecar file. The same lines are stored in the archive at
+`logs/compression.log` and in `manifest.compression_log`.
+
 The backtest suite under [../backtest/README.md](../backtest/README.md) drives
 the complete flow matrix and aggregates these fields.
 

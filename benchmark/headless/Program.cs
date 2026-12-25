@@ -106,6 +106,7 @@ namespace BenchmarkRunner
 
         private static async Task<int> RunAsync(RunnerOptions options, string apiKey)
         {
+            using var compressionLog = new CompressionLogRecorder();
             string caseDir = Path.GetFullPath(options.CaseDirectory);
             string metadataPath = caseDir.TrimEnd(
                 Path.DirectorySeparatorChar,
@@ -655,6 +656,8 @@ namespace BenchmarkRunner
 
             sessionStarted.Stop();
             ContextStats finalContextStats = contextManager.GetStats();
+            IReadOnlyList<string> compressionLogLines =
+                compressionLog.Snapshot();
             WorkspaceSnapshot finalSnapshot = WorkspaceSnapshot.Capture(caseDir);
             WorkspaceSnapshotDiff workspaceDiff = initialSnapshot.Diff(finalSnapshot);
             var manifest = new Dictionary<string, object?>
@@ -712,6 +715,12 @@ namespace BenchmarkRunner
                 ["flow_summary"] = flowObserver.BuildSessionSummary(
                     subagentCallCount,
                     verificationEffects),
+                ["compression_log"] = new Dictionary<string, object?>
+                {
+                    ["schema"] = "deepseek-vs.compression-log/1",
+                    ["entry_count"] = compressionLogLines.Count,
+                    ["lines"] = compressionLogLines,
+                },
                 ["session_telemetry"] = new Dictionary<string, object?>
                 {
                     ["turn_count"] = turnDocuments.Count,
@@ -756,7 +765,19 @@ namespace BenchmarkRunner
                 manifest,
                 turnDocuments,
                 finalSnapshot,
-                caseDir);
+                caseDir,
+                compressionLogLines);
+            if (!string.IsNullOrWhiteSpace(options.CompressionLogPath))
+            {
+                string compressionLogPath =
+                    Path.GetFullPath(options.CompressionLogPath);
+                Directory.CreateDirectory(
+                    Path.GetDirectoryName(compressionLogPath)!);
+                File.WriteAllLines(
+                    compressionLogPath,
+                    compressionLogLines,
+                    new UTF8Encoding(false));
+            }
             if (!string.IsNullOrWhiteSpace(options.TranscriptPath))
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(options.TranscriptPath))!);
@@ -1326,7 +1347,8 @@ namespace BenchmarkRunner
             Dictionary<string, object?> manifest,
             List<Dictionary<string, object?>> turns,
             WorkspaceSnapshot workspaceSnapshot,
-            string workspaceRoot)
+            string workspaceRoot,
+            IReadOnlyList<string> compressionLogLines)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(archivePath)!);
             if (File.Exists(archivePath))
@@ -1342,6 +1364,15 @@ namespace BenchmarkRunner
                     $"turns/turn-{index + 1:000}.json",
                     JsonSerializer.Serialize(turns[index], JsonOptions));
             }
+            WriteZipEntry(
+                archive,
+                "logs/compression.log",
+                compressionLogLines.Count == 0
+                    ? string.Empty
+                    : string.Join(
+                        Environment.NewLine,
+                        compressionLogLines)
+                        + Environment.NewLine);
             workspaceSnapshot.WriteToArchive(archive, workspaceRoot);
         }
 
@@ -1472,6 +1503,7 @@ namespace BenchmarkRunner
             public string CaseDirectory { get; private set; } = string.Empty;
             public string ArchivePath { get; private set; } = string.Empty;
             public string? TranscriptPath { get; private set; }
+            public string? CompressionLogPath { get; private set; }
             public string Model { get; private set; } = "deepseek-flash";
             public string BaseUrl { get; private set; } = "https://api.deepseek.com";
             public string? HarnessProfilePath { get; private set; }
@@ -1501,6 +1533,7 @@ namespace BenchmarkRunner
                     CaseDirectory = caseDir,
                     ArchivePath = archive,
                     TranscriptPath = GetValue(values, "transcript"),
+                    CompressionLogPath = GetValue(values, "compression-log"),
                     Model = GetValue(values, "model") ?? "deepseek-flash",
                     BaseUrl = GetValue(values, "base-url") ?? "https://api.deepseek.com",
                     HarnessProfilePath = GetValue(values, "harness-profile"),

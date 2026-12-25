@@ -946,6 +946,9 @@ def _extract_transcript_flow(
         "events": compressed_events,
         "triggered_turns": triggered_turns,
         "turns": turn_context_debug,
+        "log_entries": list(
+            (manifest.get("compression_log") or {}).get("lines") or []
+        ),
     }
     return {
         "canonical_path": list(
@@ -1028,6 +1031,9 @@ def _run_one_trial(
     transcript_path = (
         run_root / "transcripts" / f"{flow['id']}.json"
     )
+    compression_log_path = (
+        run_root / "logs" / f"{flow['id']}.compression.log"
+    )
     _prepare_case(
         suite_path,
         fixture,
@@ -1049,6 +1055,8 @@ def _run_one_trial(
         str(archive),
         "--transcript",
         str(transcript_path),
+        "--compression-log",
+        str(compression_log_path),
         "--model",
         model,
         "--base-url",
@@ -1092,6 +1100,7 @@ def _run_one_trial(
                 "case_dir": str(case_dir),
                 "archive": str(archive),
                 "transcript": str(transcript_path),
+                "compression_log": str(compression_log_path),
             },
         }
     if completed.returncode != 0:
@@ -1118,6 +1127,7 @@ def _run_one_trial(
                 "case_dir": str(case_dir),
                 "archive": str(archive),
                 "transcript": str(transcript_path),
+                "compression_log": str(compression_log_path),
             },
         }
 
@@ -1215,6 +1225,7 @@ def _run_one_trial(
             "case_dir": str(case_dir),
             "archive": str(archive),
             "transcript": str(transcript_path),
+            "compression_log": str(compression_log_path),
         },
         "harness_profile": str(selected_profile),
     }
@@ -1458,6 +1469,7 @@ def _runner_command_for_plan(
     case_dir: Path,
     archive: Path,
     transcript: Path,
+    compression_log: Path,
     runner: Path,
     profile: Path,
     model: str,
@@ -1471,6 +1483,8 @@ def _runner_command_for_plan(
         str(archive),
         "--transcript",
         str(transcript),
+        "--compression-log",
+        str(compression_log),
         "--model",
         model,
         "--base-url",
@@ -1524,6 +1538,10 @@ def run_backtest(args: argparse.Namespace) -> int:
                 transcript = (
                     run_root / "transcripts" / f"{flow['id']}.json"
                 )
+                compression_log = (
+                    run_root / "logs"
+                    / f"{flow['id']}.compression.log"
+                )
                 prepare = [
                     sys.executable,
                     str(REGRESSION_SCRIPT),
@@ -1542,6 +1560,7 @@ def run_backtest(args: argparse.Namespace) -> int:
                     case_dir,
                     archive,
                     transcript,
+                    compression_log,
                     runner,
                     _resolve_flow_profile(suite_path, flow, profile),
                     model,

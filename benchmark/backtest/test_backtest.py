@@ -129,6 +129,11 @@ class FlowBacktestTests(unittest.TestCase):
                     "context_compressed_turns": 1,
                     "context_compressed_summary_tokens": 350,
                 },
+                "compression_log": {
+                    "lines": [
+                        "[INFO] [ContextCompression] compressed turns 1-2"
+                    ]
+                },
             }
         }
 
@@ -144,6 +149,10 @@ class FlowBacktestTests(unittest.TestCase):
         self.assertEqual(
             extracted["compression"]["compressed_summary_tokens"],
             350,
+        )
+        self.assertEqual(
+            extracted["compression"]["log_entries"],
+            ["[INFO] [ContextCompression] compressed turns 1-2"],
         )
 
     def test_explore_coverage_is_derived_from_run_subagent(self) -> None:
