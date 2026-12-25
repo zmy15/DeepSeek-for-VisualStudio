@@ -7,7 +7,7 @@ The runner is split by responsibility:
 |---|---|
 | `Program.cs` | Session orchestration and existing Agent service wiring |
 | `BenchmarkObservation.cs` | Per-request token/cache capture, Agent hop trace, and request attribution |
-| `HarnessProfile.cs` | Initial Agent, handoff depth, and thinking profile |
+| `HarnessProfile.cs` | Initial Agent, handoff depth, compression, turn-fold, and thinking profile |
 | `WorkspaceSnapshot.cs` | Final workspace snapshot embedded in the session ZIP |
 | `UserSimulation.cs` | Dynamic multi-turn user messages for underspecified cases |
 | `ExecutionEnvironment.cs` | Runtime parity inventory recorded in each archive |
@@ -72,13 +72,34 @@ Pass `--full-log <path>` to write the complete scenario execution log. It
 includes runner console events and production Agent/tool/permission logs at
 Debug level. The same snapshot is stored in the archive at `logs/full.log`.
 
+Pass `--session-id <id>` to assign the same session identity to multiple
+runner invocations. Pass `--context-snapshot-out <path>` to persist the
+complete `ConversationContextManager` snapshot after a run, then pass that file
+as `--context-snapshot-in <path>` to the next invocation. The restored session
+keeps its message history, compression summaries, turn counters, frozen system
+prefix, and usage counters. Use `--turn-number-offset <n>` when the caller
+wants transcript turn numbers to remain unique across those invocations.
+
+The snapshot round trip can be checked without an API key:
+
+```powershell
+.\benchmark\headless\bin\Debug\net472\BenchmarkRunner.exe `
+  --self-test-session-snapshot
+```
+
 The headless runner enables `ApiDebugDumpService`. Every Agent API call writes
 the full request JSON and raw SSE response log using the standard API dump
-format under:
+format. By default they are written under:
 
 ```text
 %LocalAppData%\DeepSeekVS\api-dump\<yyyyMMdd>\
 ```
+
+Pass `--api-dump-dir <path>` to redirect the dump root into a benchmark output
+directory. Backtest runs use `run-001\api-dump\<session_id>` in the default
+single-session mode, so every request from the same session stays together
+inside the final result folder. Each request still gets a separate
+request/response file pair.
 
 The backtest suite under [../backtest/README.md](../backtest/README.md) drives
 the complete flow matrix and aggregates these fields.
@@ -119,9 +140,11 @@ The source case is never modified; destructive checks run in a temporary copy.
 
 ## Clarification requests
 
-Fixed-script cases never auto-select a question option. If the Agent calls
-`VisualStudio_askQuestions`, every answer is returned as `skipped=true`, and
-an automatic Edit/Build handoff is blocked for that turn.
+Fixed-script cases answer `VisualStudio_askQuestions` by selecting the first
+option marked as recommended (`推荐` / `recommended` / `preferred`), or the
+first option when none is marked. Multi-select picks all recommended options
+when present. Questions without options fall back to a short recommended-plan
+free-text answer.
 
 Dynamic cases with `user_simulation` use the separate simulator model to answer
 from the public objective and persona only. The transcript records the
@@ -156,3 +179,7 @@ Profiles make the runner configuration an explicit experimental variable:
 - `profiles/edit-direct.json`: Edit as the initial Agent.
 - `profiles/ask-shallow-handoff.json`: Ask with a handoff depth limit of two.
 - `profiles/compression-late-window.json`: automatic compression with per-turn 50k budget overrides in later turns.
+
+Profiles may also set `auto_turn_fold` (default `false`) to fold each completed
+turn's tool loop into an AI summary. `--turn-fold true|false` overrides the
+profile value for a single run.

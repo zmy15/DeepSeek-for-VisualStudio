@@ -1,16 +1,28 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import backtest
+
+
+def _restore_env(
+    name: str,
+    previous: str | None,
+) -> None:
+    if previous is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = previous
 
 
 class FlowBacktestTests(unittest.TestCase):
@@ -61,14 +73,240 @@ class FlowBacktestTests(unittest.TestCase):
             transcript=Path("transcript.json"),
             compression_log=Path("compression.log"),
             full_log=Path("full.log"),
+            api_dump_dir=Path("api-dump/case"),
             runner=Path("BenchmarkRunner.exe"),
             profile=Path("profile.json"),
             model="deepseek-flash",
             base_url="https://api.deepseek.com",
+            turn_fold=None,
         )
 
         index = command.index("--full-log")
         self.assertEqual(command[index + 1], "full.log")
+        api_dump_index = command.index("--api-dump-dir")
+        self.assertEqual(
+            command[api_dump_index + 1],
+            str(Path("api-dump/case")),
+        )
+
+    def test_runner_command_passes_turn_fold_switch(self) -> None:
+        command = backtest._runner_command_for_plan(
+            flow={},
+            case_dir=Path("case"),
+            archive=Path("archive.zip"),
+            transcript=Path("transcript.json"),
+            compression_log=Path("compression.log"),
+            full_log=Path("full.log"),
+            api_dump_dir=Path("api-dump/case"),
+            runner=Path("BenchmarkRunner.exe"),
+            profile=Path("profile.json"),
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com",
+            turn_fold=True,
+        )
+
+        index = command.index("--turn-fold")
+        self.assertEqual(command[index + 1], "true")
+
+    def test_runner_command_passes_shared_session_checkpoint(self) -> None:
+        command = backtest._runner_command_for_plan(
+            flow={},
+            case_dir=Path("case"),
+            archive=Path("archive.zip"),
+            transcript=Path("transcript.json"),
+            compression_log=Path("compression.log"),
+            full_log=Path("full.log"),
+            api_dump_dir=Path("api-dump/session"),
+            runner=Path("BenchmarkRunner.exe"),
+            profile=Path("profile.json"),
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com",
+            turn_fold=None,
+            session_id="headless-session-1",
+            context_snapshot_in=Path("session/in.json"),
+            context_snapshot_out=Path("session/out.json"),
+            turn_number_offset=4,
+        )
+
+        self.assertEqual(
+            command[command.index("--session-id") + 1],
+            "headless-session-1",
+        )
+        self.assertEqual(
+            command[command.index("--context-snapshot-in") + 1],
+            str(Path("session/in.json")),
+        )
+        self.assertEqual(
+            command[command.index("--context-snapshot-out") + 1],
+            str(Path("session/out.json")),
+        )
+        self.assertEqual(
+            command[command.index("--turn-number-offset") + 1],
+            "4",
+        )
+
+    def test_shared_workspace_reset_is_scoped_to_cases_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            cases_root = Path(temp) / "cases"
+            workspace = cases_root / "shared"
+            workspace.mkdir(parents=True)
+            marker = workspace / "marker.txt"
+            marker.write_text("old", encoding="utf-8")
+
+            backtest._reset_shared_workspace(workspace, cases_root)
+
+            self.assertFalse(workspace.exists())
+            outside = Path(temp) / "outside"
+            outside.mkdir()
+            with self.assertRaises(backtest.BacktestError):
+                backtest._reset_shared_workspace(outside, cases_root)
+            self.assertTrue(outside.exists())
+
+    def test_run_uses_one_session_snapshot_and_api_dump_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "shared-session-run"
+            runner = Path(temp) / "BenchmarkRunner.exe"
+            runner.write_text("", encoding="utf-8")
+            args = backtest.build_parser().parse_args(
+                [
+                    "run",
+                    "--suite",
+                    str(self.suite_path),
+                    "--runner",
+                    str(runner),
+                    "--output",
+                    str(output),
+                    "--case",
+                    "ask-only-u",
+                    "--case",
+                    "ask-edit-u",
+                ]
+            )
+            calls: list[dict] = []
+
+            def fake_run_one_trial(
+                suite_path: Path,
+                suite: dict,
+                flow: dict,
+                fixture: dict,
+                run_root: Path,
+                run_number: int,
+                *positional: object,
+                **kwargs: object,
+            ) -> dict:
+                calls.append(kwargs)
+                snapshot_out = kwargs.get("context_snapshot_out")
+                if isinstance(snapshot_out, Path):
+                    snapshot_out.parent.mkdir(
+                        parents=True,
+                        exist_ok=True,
+                    )
+                    snapshot_out.write_text("{}", encoding="utf-8")
+                full_log = (
+                    run_root / "logs" / f"{flow['id']}.log"
+                )
+                full_log.parent.mkdir(parents=True, exist_ok=True)
+                full_log.write_text(
+                    f"log for {flow['id']}\n",
+                    encoding="utf-8",
+                )
+                return {
+                    "run": run_number,
+                    "flow_id": flow["id"],
+                    "outcome": "pass",
+                    "route_match": True,
+                    "observed_path": flow["expected_path"],
+                    "observed_edges": backtest._expected_edges(flow),
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 10,
+                        "cache_hit_tokens": 80,
+                        "cache_miss_tokens": 20,
+                        "cache_hit_rate": 0.8,
+                    },
+                    "compression": {
+                        "compressed_turns": 0,
+                        "events": 0,
+                    },
+                    "effect": {
+                        "satisfied": True,
+                        "changed_files": [],
+                    },
+                    "artifacts": {
+                        "full_log": str(full_log),
+                        "api_dump_files": [],
+                        "turn_number_offset": kwargs.get(
+                            "turn_number_offset"
+                        ),
+                    },
+                }
+
+            previous_key = os.environ.get("DEEPSEEK_API_KEY")
+            os.environ["DEEPSEEK_API_KEY"] = "test-key"
+            try:
+                with mock.patch.object(
+                    backtest,
+                    "_run_one_trial",
+                    side_effect=fake_run_one_trial,
+                ):
+                    exit_code = backtest.run_backtest(args)
+            finally:
+                _restore_env(
+                    "DEEPSEEK_API_KEY",
+                    previous_key,
+                )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0]["session_id"], calls[1]["session_id"])
+            self.assertIsNone(calls[0]["context_snapshot_in"])
+            self.assertEqual(
+                calls[1]["context_snapshot_in"],
+                calls[0]["context_snapshot_out"],
+            )
+            self.assertEqual(
+                calls[0]["shared_workspace"],
+                calls[1]["shared_workspace"],
+            )
+            self.assertEqual(
+                calls[0]["shared_api_dump_dir"],
+                calls[1]["shared_api_dump_dir"],
+            )
+            self.assertEqual(calls[0]["turn_number_offset"], 0)
+            self.assertEqual(calls[1]["turn_number_offset"], 1)
+
+            report = json.loads(
+                (output / "backtest-run.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(report["session_mode"], "single")
+            self.assertEqual(len(report["sessions"]), 1)
+            session = report["sessions"][0]
+            self.assertEqual(session["flow_count"], 2)
+            self.assertTrue(
+                (
+                    output
+                    / "run-001"
+                    / "session"
+                    / f"{session['session_id']}.json"
+                ).is_file()
+            )
+            combined_log = Path(session["full_log"]).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("===== FLOW ask-only-u =====", combined_log)
+            self.assertIn("===== FLOW ask-edit-u =====", combined_log)
+
+    def test_parser_defaults_to_single_session_and_allows_isolated(self) -> None:
+        parser = backtest.build_parser()
+        default_args = parser.parse_args(["run"])
+        isolated_args = parser.parse_args(
+            ["run", "--isolated-sessions"]
+        )
+
+        self.assertEqual(default_args.session_mode, "single")
+        self.assertEqual(isolated_args.session_mode, "isolated")
 
     def test_compression_scenario_uses_late_50k_window_profile(self) -> None:
         flow = next(
@@ -170,6 +408,19 @@ class FlowBacktestTests(unittest.TestCase):
         self.assertEqual(
             extracted["compression"]["log_entries"],
             ["[INFO] [ContextCompression] compressed turns 1-2"],
+        )
+
+        transcript["manifest"]["session_telemetry"][
+            "context_compressed_turns"
+        ] = 5
+        transcript["manifest"]["session_telemetry"][
+            "context_compressed_turns_delta"
+        ] = 2
+        self.assertEqual(
+            backtest._extract_transcript_flow(transcript)[
+                "compression"
+            ]["compressed_turns"],
+            2,
         )
 
     def test_explore_coverage_is_derived_from_run_subagent(self) -> None:

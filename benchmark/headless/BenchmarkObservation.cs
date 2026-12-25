@@ -51,6 +51,27 @@ namespace BenchmarkRunner
             }
         }
 
+        public AgentHopObservation BeginInternalHop(
+            int turnIndex,
+            string label)
+        {
+            lock (_lock)
+            {
+                var hop = new AgentHopObservation
+                {
+                    HopIndex = _hops.Count + 1,
+                    TurnIndex = turnIndex,
+                    Agent = label,
+                    Trigger = "internal",
+                    SummaryOnly = true,
+                    IsInternal = true,
+                };
+                _hops.Add(hop);
+                _activeHop = hop;
+                return hop;
+            }
+        }
+
         public void EndHop(AgentResult result, long durationMs)
         {
             lock (_lock)
@@ -160,20 +181,25 @@ namespace BenchmarkRunner
             lock (_lock)
             {
                 List<AgentHopObservation> hops = _hops.ToList();
-                List<AgentHopObservation> canonicalHops = hops
+                List<AgentHopObservation> visibleHops = hops
+                    .Where(hop => !hop.IsInternal)
+                    .ToList();
+                List<AgentHopObservation> canonicalHops = visibleHops
                     .Where(hop => !hop.SummaryOnly)
                     .ToList();
 
                 return new Dictionary<string, object?>
                 {
                     ["schema"] = "deepseek-vs.agent-flow-trace/1",
-                    ["full_agent_path"] = hops.Select(hop => hop.Agent).ToArray(),
+                    ["full_agent_path"] = visibleHops
+                        .Select(hop => hop.Agent)
+                        .ToArray(),
                     ["canonical_agent_path"] = canonicalHops
                         .Select(hop => hop.Agent)
                         .ToArray(),
-                    ["full_edges"] = BuildEdges(hops),
+                    ["full_edges"] = BuildEdges(visibleHops),
                     ["canonical_edges"] = BuildEdges(canonicalHops),
-                    ["hop_count"] = hops.Count,
+                    ["hop_count"] = visibleHops.Count,
                     ["api_request_count"] = hops.Sum(hop => hop.Requests.Count),
                     ["subagent_call_count"] = subagentCallCount,
                     ["paused_handoffs"] = _pausedHandoffs.ToList(),
@@ -279,6 +305,9 @@ namespace BenchmarkRunner
 
         [JsonPropertyName("summary_only")]
         public bool SummaryOnly { get; set; }
+
+        [JsonIgnore]
+        public bool IsInternal { get; set; }
 
         [JsonPropertyName("chain_back")]
         public bool ChainBack { get; set; }

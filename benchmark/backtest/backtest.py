@@ -10,7 +10,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -566,6 +568,80 @@ def _apply_setup_replacements(
             )
 
 
+def _reset_shared_workspace(workspace: Path, cases_root: Path) -> None:
+    resolved_workspace = workspace.resolve()
+    resolved_root = cases_root.resolve()
+    try:
+        resolved_workspace.relative_to(resolved_root)
+    except ValueError as exc:
+        raise BacktestError(
+            f"Shared workspace escapes cases root: {resolved_workspace}"
+        ) from exc
+    if resolved_workspace == resolved_root:
+        raise BacktestError(
+            f"Refusing to reset the cases root itself: {resolved_root}"
+        )
+    if resolved_workspace.exists():
+        def remove_readonly(
+            function: Any,
+            path: str,
+            exc_info: Any,
+        ) -> None:
+            del exc_info
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+
+        try:
+            shutil.rmtree(
+                resolved_workspace,
+                onexc=remove_readonly,
+            )
+        except TypeError:
+            shutil.rmtree(
+                resolved_workspace,
+                onerror=lambda function, path, exc_info:
+                    remove_readonly(function, path, exc_info),
+            )
+
+
+def _session_id_for_run(output_root: Path, run_number: int) -> str:
+    safe_name = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "-",
+        output_root.name,
+    ).strip("-")
+    if not safe_name:
+        safe_name = "backtest"
+    return f"headless-{safe_name}-run-{run_number:03d}"
+
+
+def _file_listing(root: Path) -> set[str]:
+    if not root.exists():
+        return set()
+    return {
+        str(path.relative_to(root)).replace("\\", "/")
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def _write_session_log(
+    path: Path,
+    flow_logs: list[tuple[str, Path]],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as destination:
+        for flow_id, flow_log in flow_logs:
+            destination.write(
+                f"===== FLOW {flow_id} =====\n".encode("utf-8")
+            )
+            if flow_log.is_file():
+                destination.write(flow_log.read_bytes())
+            else:
+                destination.write(b"[no flow log was produced]\n")
+            destination.write(b"\n")
+
+
 def _snapshot_workspace(root: Path) -> dict[str, bytes]:
     snapshot: dict[str, bytes] = {}
     for path in sorted(root.rglob("*")):
@@ -934,7 +1010,9 @@ def _extract_transcript_flow(
             or 0
         ),
         "compressed_turns": int(
-            telemetry.get("context_compressed_turns")
+            telemetry.get("context_compressed_turns_delta")
+            if telemetry.get("context_compressed_turns_delta") is not None
+            else telemetry.get("context_compressed_turns")
             or last_debug.get("compressed_turns")
             or 0
         ),
@@ -1020,8 +1098,22 @@ def _run_one_trial(
     runner: Path,
     runner_timeout: int,
     verification_timeout: int,
+    turn_fold: bool | None,
+    session_id: str | None = None,
+    context_snapshot_in: Path | None = None,
+    context_snapshot_out: Path | None = None,
+    turn_number_offset: int | None = None,
+    shared_workspace: Path | None = None,
+    shared_api_dump_dir: Path | None = None,
 ) -> dict[str, Any]:
-    case_dir = run_root / "cases" / str(flow["id"])
+    if shared_workspace is not None:
+        _reset_shared_workspace(
+            shared_workspace,
+            run_root / "cases",
+        )
+        case_dir = shared_workspace
+    else:
+        case_dir = run_root / "cases" / str(flow["id"])
     metadata_dir = (
         case_dir.parent / f"{case_dir.name}.benchmark-meta"
     )
@@ -1037,6 +1129,9 @@ def _run_one_trial(
     full_log_path = (
         run_root / "logs" / f"{flow['id']}.log"
     )
+    api_dump_dir = shared_api_dump_dir or (
+        run_root / "api-dump" / str(flow["id"])
+    )
     _prepare_case(
         suite_path,
         fixture,
@@ -1050,30 +1145,56 @@ def _run_one_trial(
         profile,
     )
     before = _snapshot_workspace(case_dir)
-    runner_command = [
-        str(runner),
-        "--case-dir",
-        str(case_dir),
-        "--archive",
-        str(archive),
-        "--transcript",
-        str(transcript_path),
-        "--compression-log",
-        str(compression_log_path),
-        "--full-log",
-        str(full_log_path),
-        "--model",
+    api_dump_before = _file_listing(api_dump_dir)
+    runner_command = _runner_command_for_plan(
+        flow,
+        case_dir,
+        archive,
+        transcript_path,
+        compression_log_path,
+        full_log_path,
+        api_dump_dir,
+        runner,
+        selected_profile,
         model,
-        "--base-url",
         base_url,
-        "--harness-profile",
-        str(selected_profile),
-    ]
+        turn_fold,
+        session_id=session_id,
+        context_snapshot_in=context_snapshot_in,
+        context_snapshot_out=context_snapshot_out,
+        turn_number_offset=turn_number_offset,
+    )
     started = time.monotonic()
     print(
         f"[flow-backtest] run {run_number} "
         f"{flow['id']} ({' -> '.join(flow['expected_path'])})"
     )
+
+    def artifacts() -> dict[str, Any]:
+        return {
+            "case_dir": str(case_dir),
+            "archive": str(archive),
+            "transcript": str(transcript_path),
+            "compression_log": str(compression_log_path),
+            "full_log": str(full_log_path),
+            "api_dump_dir": str(api_dump_dir),
+            "api_dump_files": sorted(
+                _file_listing(api_dump_dir) - api_dump_before
+            ),
+            "session_id": session_id,
+            "context_snapshot_in": (
+                str(context_snapshot_in)
+                if context_snapshot_in is not None
+                else None
+            ),
+            "context_snapshot_out": (
+                str(context_snapshot_out)
+                if context_snapshot_out is not None
+                else None
+            ),
+            "turn_number_offset": turn_number_offset,
+        }
+
     try:
         completed = subprocess.run(
             runner_command,
@@ -1101,13 +1222,7 @@ def _run_one_trial(
             "usage": {},
             "by_agent": {},
             "compression": {},
-            "artifacts": {
-                "case_dir": str(case_dir),
-                "archive": str(archive),
-                "transcript": str(transcript_path),
-                "compression_log": str(compression_log_path),
-                "full_log": str(full_log_path),
-            },
+            "artifacts": artifacts(),
         }
     if completed.returncode != 0:
         return {
@@ -1129,13 +1244,7 @@ def _run_one_trial(
             "usage": {},
             "by_agent": {},
             "compression": {},
-            "artifacts": {
-                "case_dir": str(case_dir),
-                "archive": str(archive),
-                "transcript": str(transcript_path),
-                "compression_log": str(compression_log_path),
-                "full_log": str(full_log_path),
-            },
+            "artifacts": artifacts(),
         }
 
     transcript = read_json(transcript_path)
@@ -1166,6 +1275,29 @@ def _run_one_trial(
         >= required_compressions
     )
     failure_reasons: list[str] = []
+    manifest = transcript.get("manifest") or {}
+    observed_session_id = (
+        (manifest.get("source") or {}).get("session_id")
+    )
+    observed_turn_offset = (
+        (manifest.get("session") or {}).get("turn_number_offset")
+    )
+    if (
+        session_id is not None
+        and observed_session_id != session_id
+    ):
+        failure_reasons.append(
+            f"session mismatch: expected {session_id}, "
+            f"got {observed_session_id}"
+        )
+    if (
+        turn_number_offset is not None
+        and observed_turn_offset != turn_number_offset
+    ):
+        failure_reasons.append(
+            f"turn offset mismatch: expected {turn_number_offset}, "
+            f"got {observed_turn_offset}"
+        )
     if not route_match:
         failure_reasons.append(
             f"route mismatch: expected {expected_path}, got {observed_path}"
@@ -1228,13 +1360,8 @@ def _run_one_trial(
         "usage": transcript_flow["usage"],
         "by_agent": transcript_flow["by_agent"],
         "effect": effect,
-        "artifacts": {
-            "case_dir": str(case_dir),
-            "archive": str(archive),
-            "transcript": str(transcript_path),
-            "compression_log": str(compression_log_path),
-            "full_log": str(full_log_path),
-        },
+        "session_id": observed_session_id,
+        "artifacts": artifacts(),
         "harness_profile": str(selected_profile),
     }
 
@@ -1405,6 +1532,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- Suite: `{report['suite_id']}`",
         f"- Model: `{report['model']}`",
+        f"- Session mode: `{report.get('session_mode', 'isolated')}`",
         f"- Runs per scenario: `{report['runs']}`",
         f"- Flow scenarios: `{summary['flow_count']}`",
         f"- Trials passed: `{summary['pass_count']}/{summary['trial_count']}`",
@@ -1479,12 +1607,18 @@ def _runner_command_for_plan(
     transcript: Path,
     compression_log: Path,
     full_log: Path,
+    api_dump_dir: Path,
     runner: Path,
     profile: Path,
     model: str,
     base_url: str,
+    turn_fold: bool | None,
+    session_id: str | None = None,
+    context_snapshot_in: Path | None = None,
+    context_snapshot_out: Path | None = None,
+    turn_number_offset: int | None = None,
 ) -> list[str]:
-    return [
+    command = [
         str(runner),
         "--case-dir",
         str(case_dir),
@@ -1496,6 +1630,8 @@ def _runner_command_for_plan(
         str(compression_log),
         "--full-log",
         str(full_log),
+        "--api-dump-dir",
+        str(api_dump_dir),
         "--model",
         model,
         "--base-url",
@@ -1503,6 +1639,28 @@ def _runner_command_for_plan(
         "--harness-profile",
         str(profile),
     ]
+    if turn_fold is not None:
+        command.extend(
+            ["--turn-fold", "true" if turn_fold else "false"]
+        )
+    if session_id is not None:
+        command.extend(["--session-id", session_id])
+    if context_snapshot_in is not None:
+        command.extend([
+            "--context-snapshot-in",
+            str(context_snapshot_in),
+        ])
+    if context_snapshot_out is not None:
+        command.extend([
+            "--context-snapshot-out",
+            str(context_snapshot_out),
+        ])
+    if turn_number_offset is not None:
+        command.extend([
+            "--turn-number-offset",
+            str(turn_number_offset),
+        ])
+    return command
 
 
 def run_backtest(args: argparse.Namespace) -> int:
@@ -1524,6 +1682,14 @@ def run_backtest(args: argparse.Namespace) -> int:
         )
     )
     runner = Path(args.runner).resolve() if args.runner else DEFAULT_RUNNER
+    turn_fold: bool | None = args.turn_fold
+    session_mode = str(
+        getattr(args, "session_mode", None) or "single"
+    )
+    if session_mode not in {"single", "isolated"}:
+        raise BacktestError(
+            "session_mode must be 'single' or 'isolated'."
+        )
     runs = int(args.runs or defaults.get("runs") or 1)
     runner_timeout = int(
         args.runner_timeout
@@ -1537,14 +1703,41 @@ def run_backtest(args: argparse.Namespace) -> int:
     )
 
     if args.dry_run:
+        dry_output_root = (
+            Path(args.output).resolve()
+            if args.output
+            else HERE / "artifacts" / "dry-run"
+        )
         for run_number in range(1, runs + 1):
-            run_root = (
-                Path(args.output).resolve()
-                if args.output
-                else HERE / "artifacts" / "dry-run"
-            ) / f"run-{run_number:03d}"
-            for flow in selected:
-                case_dir = run_root / "cases" / str(flow["id"])
+            run_root = dry_output_root / f"run-{run_number:03d}"
+            shared = session_mode == "single"
+            session_id = (
+                _session_id_for_run(dry_output_root, run_number)
+                if shared
+                else None
+            )
+            shared_workspace = (
+                run_root / "cases" / session_id
+                if shared and session_id is not None
+                else None
+            )
+            shared_api_dump = (
+                run_root / "api-dump" / session_id
+                if shared and session_id is not None
+                else None
+            )
+            snapshot_path = (
+                run_root / "session"
+                / f"{session_id}.snapshot.json"
+                if shared and session_id is not None
+                else None
+            )
+            turn_offset = 0
+            for flow_index, flow in enumerate(selected):
+                if shared and shared_workspace is not None:
+                    case_dir = shared_workspace
+                else:
+                    case_dir = run_root / "cases" / str(flow["id"])
                 archive = run_root / "archives" / f"{flow['id']}.zip"
                 transcript = (
                     run_root / "transcripts" / f"{flow['id']}.json"
@@ -1556,6 +1749,9 @@ def run_backtest(args: argparse.Namespace) -> int:
                 full_log = (
                     run_root / "logs"
                     / f"{flow['id']}.log"
+                )
+                api_dump_dir = shared_api_dump or (
+                    run_root / "api-dump" / str(flow["id"])
                 )
                 prepare = [
                     sys.executable,
@@ -1577,10 +1773,26 @@ def run_backtest(args: argparse.Namespace) -> int:
                     transcript,
                     compression_log,
                     full_log,
+                    api_dump_dir,
                     runner,
                     _resolve_flow_profile(suite_path, flow, profile),
                     model,
                     base_url,
+                    turn_fold,
+                    session_id=session_id if shared else None,
+                    context_snapshot_in=(
+                        snapshot_path
+                        if shared
+                        and snapshot_path is not None
+                        and flow_index > 0
+                        else None
+                    ),
+                    context_snapshot_out=(
+                        snapshot_path if shared else None
+                    ),
+                    turn_number_offset=(
+                        turn_offset if shared else None
+                    ),
                 )
                 print(
                     f"[dry-run run={run_number} flow={flow['id']}] "
@@ -1590,9 +1802,10 @@ def run_backtest(args: argparse.Namespace) -> int:
                     f"[dry-run run={run_number} flow={flow['id']}] "
                     + subprocess.list2cmdline(execute)
                 )
+                turn_offset += len(flow.get("turns") or [])
         print(
             f"Dry run validated {len(selected)} flow scenarios, "
-            f"{runs} run(s), model={model}."
+            f"{runs} run(s), model={model}, session_mode={session_mode}."
         )
         return 0
 
@@ -1631,8 +1844,34 @@ def run_backtest(args: argparse.Namespace) -> int:
     flow_trials: dict[str, list[dict[str, Any]]] = {
         str(flow["id"]): [] for flow in selected
     }
+    sessions: list[dict[str, Any]] = []
     for run_number in range(1, runs + 1):
         run_root = output_root / f"run-{run_number:03d}"
+        shared = session_mode == "single"
+        session_id = (
+            _session_id_for_run(output_root, run_number)
+            if shared
+            else None
+        )
+        shared_workspace = (
+            run_root / "cases" / session_id
+            if shared and session_id is not None
+            else None
+        )
+        shared_api_dump = (
+            run_root / "api-dump" / session_id
+            if shared and session_id is not None
+            else None
+        )
+        snapshot_path = (
+            run_root / "session"
+            / f"{session_id}.snapshot.json"
+            if shared and session_id is not None
+            else None
+        )
+        current_snapshot_in: Path | None = None
+        turn_offset = 0
+        run_trials: list[dict[str, Any]] = []
         for flow in selected:
             trial = _run_one_trial(
                 suite_path,
@@ -1647,8 +1886,93 @@ def run_backtest(args: argparse.Namespace) -> int:
                 runner,
                 runner_timeout,
                 verification_timeout,
+                turn_fold,
+                session_id=session_id if shared else None,
+                context_snapshot_in=(
+                    current_snapshot_in if shared else None
+                ),
+                context_snapshot_out=(
+                    snapshot_path if shared else None
+                ),
+                turn_number_offset=(
+                    turn_offset if shared else None
+                ),
+                shared_workspace=(
+                    shared_workspace if shared else None
+                ),
+                shared_api_dump_dir=(
+                    shared_api_dump if shared else None
+                ),
             )
             flow_trials[str(flow["id"])].append(trial)
+            run_trials.append(trial)
+            if shared:
+                if snapshot_path is not None and snapshot_path.is_file():
+                    current_snapshot_in = snapshot_path
+                turn_offset += len(flow.get("turns") or [])
+
+        if shared and session_id is not None and snapshot_path is not None:
+            session_log_path = (
+                run_root / "logs" / f"{session_id}.log"
+            )
+            _write_session_log(
+                session_log_path,
+                [
+                    (
+                        str(trial["flow_id"]),
+                        Path(
+                            (trial.get("artifacts") or {}).get(
+                                "full_log",
+                                "",
+                            )
+                        ),
+                    )
+                    for trial in run_trials
+                ],
+            )
+            for trial in run_trials:
+                artifacts = trial.setdefault("artifacts", {})
+                artifacts["session_full_log"] = str(session_log_path)
+
+            session_manifest = {
+                "schema": "deepseek-vs.backtest-session/1",
+                "session_id": session_id,
+                "session_mode": "single",
+                "run": run_number,
+                "flow_count": len(run_trials),
+                "flow_ids": [
+                    str(trial["flow_id"])
+                    for trial in run_trials
+                ],
+                "workspace": str(shared_workspace),
+                "workspace_reset_between_flows": True,
+                "context_snapshot": str(snapshot_path),
+                "api_dump_dir": str(shared_api_dump),
+                "full_log": str(session_log_path),
+                "flows": [
+                    {
+                        "flow_id": trial["flow_id"],
+                        "outcome": trial.get("outcome"),
+                        "turn_number_offset": (
+                            (trial.get("artifacts") or {}).get(
+                                "turn_number_offset"
+                            )
+                        ),
+                        "api_dump_files": list(
+                            (trial.get("artifacts") or {}).get(
+                                "api_dump_files"
+                            )
+                            or []
+                        ),
+                    }
+                    for trial in run_trials
+                ],
+            }
+            session_manifest_path = (
+                run_root / "session" / f"{session_id}.json"
+            )
+            write_json(session_manifest_path, session_manifest)
+            sessions.append(session_manifest)
 
     flow_results = [
         _aggregate_flow(flow, flow_trials[str(flow["id"])])
@@ -1664,6 +1988,9 @@ def run_backtest(args: argparse.Namespace) -> int:
         "profile": str(profile),
         "runner": str(runner),
         "runs": runs,
+        "turn_fold": turn_fold,
+        "session_mode": session_mode,
+        "sessions": sessions,
         "flows": flow_results,
         "summary": summary,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -1909,6 +2236,40 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--verification-timeout", type=int)
     run_parser.add_argument("--build-runner", action="store_true")
     run_parser.add_argument("--dry-run", action="store_true")
+    session_group = run_parser.add_mutually_exclusive_group()
+    session_group.add_argument(
+        "--single-session",
+        dest="session_mode",
+        action="store_const",
+        const="single",
+        help=(
+            "Execute all selected flows in one conversation session "
+            "(default). Workspaces are reset between flows while the "
+            "conversation history is preserved."
+        ),
+    )
+    session_group.add_argument(
+        "--isolated-sessions",
+        dest="session_mode",
+        action="store_const",
+        const="isolated",
+        help="Execute every flow in an isolated conversation session.",
+    )
+    run_parser.set_defaults(session_mode="single")
+    turn_fold_group = run_parser.add_mutually_exclusive_group()
+    turn_fold_group.add_argument(
+        "--turn-fold",
+        dest="turn_fold",
+        action="store_true",
+        default=None,
+        help="Enable production-style per-turn tool-loop folding.",
+    )
+    turn_fold_group.add_argument(
+        "--no-turn-fold",
+        dest="turn_fold",
+        action="store_false",
+        help="Force the original unfolded context path.",
+    )
     run_parser.add_argument(
         "--strict",
         action="store_true",

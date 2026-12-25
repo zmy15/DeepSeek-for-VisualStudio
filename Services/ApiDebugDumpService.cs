@@ -62,10 +62,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         private static string? _rootOverride;
 
         /// <summary>
-        /// 转储根目录覆盖（仅测试用；生产环境使用 %LocalAppData%\DeepSeekVS\api-dump）。
+        /// 转储根目录覆盖（测试或 harness 使用；null 时使用
+        /// %LocalAppData%\DeepSeekVS\api-dump）。
         /// 置为 null 恢复默认目录。
         /// </summary>
-        internal static string? RootOverride
+        public static string? RootOverride
         {
             get => _rootOverride;
             set => _rootOverride = string.IsNullOrWhiteSpace(value) ? null : value;

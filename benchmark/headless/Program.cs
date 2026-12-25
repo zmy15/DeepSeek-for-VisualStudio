@@ -24,6 +24,12 @@ namespace BenchmarkRunner
             WriteIndented = true,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         };
+        private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        };
 
         public static async Task<int> Main(string[] args)
         {
@@ -51,6 +57,15 @@ namespace BenchmarkRunner
                         args.Length > 1
                             ? args.Skip(1).ToArray()
                             : Array.Empty<string>());
+                }
+
+                if (args.Length > 0
+                    && string.Equals(
+                        args[0],
+                        "--self-test-session-snapshot",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return RunSessionSnapshotSelfTest();
                 }
 
                 RegisterVisualStudioAssemblyResolver();
@@ -111,8 +126,16 @@ namespace BenchmarkRunner
                 string.IsNullOrWhiteSpace(options.FullLogPath)
                     ? null
                     : new ScenarioLogRecorder(options.FullLogPath!);
+            if (!string.IsNullOrWhiteSpace(options.ApiDumpDirectory))
+            {
+                ApiDebugDumpService.RootOverride =
+                    Path.GetFullPath(options.ApiDumpDirectory);
+            }
             ApiDebugDumpService.Enabled = true;
             string caseDir = Path.GetFullPath(options.CaseDirectory);
+            string sessionId = string.IsNullOrWhiteSpace(options.SessionId)
+                ? $"headless-{Path.GetFileName(caseDir)}"
+                : options.SessionId!.Trim();
             string metadataPath = caseDir.TrimEnd(
                 Path.DirectorySeparatorChar,
                 Path.AltDirectorySeparatorChar) + ".benchmark-meta"
@@ -130,6 +153,8 @@ namespace BenchmarkRunner
             JsonElement turns = caseElement.GetProperty("turns");
             string solutionPath = FindSolution(caseDir);
             HarnessProfile harnessProfile = HarnessProfile.Load(options.HarnessProfilePath);
+            bool autoTurnFold =
+                options.TurnFoldOverride ?? harnessProfile.AutoTurnFold;
             UserSimulationConfig userSimulation = UserSimulationConfig.FromCase(
                 caseElement,
                 options.MaxTurns);
@@ -172,6 +197,14 @@ namespace BenchmarkRunner
                 proxyHost.Manager,
                 memoryService: null,
                 deepSeekSpecific: deepSeekProvider);
+            using TurnFoldRunner? turnFoldRunner = autoTurnFold
+                ? new TurnFoldRunner(
+                    apiService,
+                    flowObserver,
+                    builtInTools,
+                    proxyHost.Manager,
+                    solutionPath)
+                : null;
             using UserSimulator? userSimulator = userSimulation.Enabled
                 ? new UserSimulator(
                     apiKey,
@@ -187,6 +220,21 @@ namespace BenchmarkRunner
             {
                 CurrentModel = options.Model,
             };
+            if (!string.IsNullOrWhiteSpace(options.ContextSnapshotIn))
+            {
+                string snapshotPath =
+                    Path.GetFullPath(options.ContextSnapshotIn!);
+                SessionHistorySnapshot snapshot =
+                    JsonSerializer.Deserialize<SessionHistorySnapshot>(
+                        File.ReadAllText(snapshotPath),
+                        SnapshotJsonOptions)
+                    ?? throw new InvalidOperationException(
+                        $"Session snapshot is empty: {snapshotPath}");
+                contextManager.Restore(snapshot);
+            }
+            int turnNumberOffset =
+                options.TurnNumberOffset
+                ?? Math.Max(0, contextManager.CurrentTurnIndex);
             contextManager.SetSolutionPath(solutionPath);
             var gitContextProvider = new GitContextProvider();
             string? gitContext = gitContextProvider.BuildPromptBlock(
@@ -227,11 +275,17 @@ namespace BenchmarkRunner
                     }));
             }
             int defaultContextTokenBudget = contextManager.TokenBudget;
+            ContextStats initialContextStats =
+                contextManager.GetStats();
 
             var turnDocuments = new List<Dictionary<string, object?>>();
             var manifestTurns = new List<Dictionary<string, object?>>();
             int totalToolCalls = 0;
             int subagentCallCount = 0;
+            int turnFoldPending = 0;
+            int turnFoldCompleted = 0;
+            int turnFoldFailed = 0;
+            var foldedTurnIndexes = new List<int>();
             long totalDurationMs = 0;
             AgentTaskPlan? carriedPlan = null;
             AgentHandoff? pendingHandoff = null;
@@ -254,9 +308,11 @@ namespace BenchmarkRunner
 
             for (int turnPosition = 0; turnPosition < maxTurns; turnPosition++)
             {
-                int turnIndex = userSimulation.Enabled
+                int localTurnIndex = userSimulation.Enabled
                     ? turnPosition + 1
                     : fixedTurns[turnPosition].Turn;
+                int turnIndex =
+                    turnNumberOffset + localTurnIndex;
                 string? prompt;
                 TurnDefinition turnDefinition;
                 if (userSimulation.Enabled && turnPosition > 0)
@@ -271,7 +327,7 @@ namespace BenchmarkRunner
                         break;
                     turnDefinition = new TurnDefinition
                     {
-                        Turn = turnIndex,
+                        Turn = localTurnIndex,
                         Prompt = prompt!,
                     };
                 }
@@ -279,7 +335,7 @@ namespace BenchmarkRunner
                 {
                     turnDefinition = turnPosition < fixedTurns.Count
                         ? fixedTurns[turnPosition]
-                        : new TurnDefinition { Turn = turnIndex };
+                        : new TurnDefinition { Turn = localTurnIndex };
                     prompt = turnPosition < fixedTurns.Count
                         ? fixedTurns[turnPosition].Prompt
                         : null;
@@ -495,14 +551,42 @@ namespace BenchmarkRunner
 
                 lastCompletedResult = result;
                 simulatedHistory.Add((turnPrompt, result.Content ?? string.Empty));
-                List<ChatApiMessage> afterTurn = contextManager.GetFullContext();
-                List<ChatApiMessage> turnMessages = afterTurn
+                List<ChatApiMessage> afterTurnBeforeFold =
+                    contextManager.GetFullContext();
+                List<ChatApiMessage> turnMessagesBeforeFold =
+                    afterTurnBeforeFold
                     .Skip(beforeTurn.Count)
                     .ToList();
-                List<Dictionary<string, object?>> toolTrace = BuildToolTrace(turnMessages);
+                List<Dictionary<string, object?>> toolTrace =
+                    BuildToolTrace(turnMessagesBeforeFold);
                 List<Dictionary<string, object?>> turnVerificationEffects =
                     ExtractVerificationEffects(toolTrace);
                 verificationEffects.AddRange(turnVerificationEffects);
+                TurnFoldTurnResult? turnFoldResult = null;
+                if (turnFoldRunner != null)
+                {
+                    turnFoldResult = await turnFoldRunner
+                        .FoldPendingTurnsAsync(turnIndex, contextManager);
+                    turnFoldPending += turnFoldResult.PendingTurns;
+                    turnFoldCompleted += turnFoldResult.FoldedTurns;
+                    turnFoldFailed += turnFoldResult.FailedTurns;
+                    foldedTurnIndexes.AddRange(
+                        turnFoldResult.FoldedTurnIndexes);
+                    if (turnFoldResult.PendingTurns > 0)
+                    {
+                        Console.WriteLine(
+                            $"  turn fold: pending={turnFoldResult.PendingTurns} "
+                            + $"folded={turnFoldResult.FoldedTurns} "
+                            + $"failed={turnFoldResult.FailedTurns}");
+                    }
+                }
+                List<ChatApiMessage> afterTurn =
+                    turnFoldResult?.FoldedTurns > 0
+                        ? contextManager.GetFullContext()
+                        : afterTurnBeforeFold;
+                List<ChatApiMessage> turnMessages = afterTurn
+                    .Skip(beforeTurn.Count)
+                    .ToList();
                 totalDurationMs += turnStopwatch.ElapsedMilliseconds;
                 WorkspaceSnapshot afterTurnSnapshot =
                     WorkspaceSnapshot.Capture(caseDir);
@@ -537,7 +621,8 @@ namespace BenchmarkRunner
                         caseDir,
                         solutionPath,
                         options.Model,
-                        harnessProfile),
+                        harnessProfile,
+                        sessionId),
                     ["turn"] = new Dictionary<string, object?>
                     {
                         ["turn_index"] = turnIndex,
@@ -605,23 +690,47 @@ namespace BenchmarkRunner
                             compressed_summary_tokens =
                                 afterTurnStats.CompressedSummaryTokens,
                             message_count = afterTurn.Count,
+                            raw_message_count_before_fold =
+                                afterTurnBeforeFold.Count,
                         },
                     },
                     ["agent_flow"] = new Dictionary<string, object?>
                     {
                         ["path"] = turnHops
+                            .Where(hop => !hop.IsInternal)
                             .Select(hop => hop.Agent)
                             .ToArray(),
                         ["canonical_path"] = BuildCanonicalAgentPath(
-                            turnHops),
-                        ["edges"] = AgentFlowObserver.BuildEdges(turnHops),
+                            turnHops
+                                .Where(hop => !hop.IsInternal)
+                                .ToList()),
+                        ["edges"] = AgentFlowObserver.BuildEdges(
+                            turnHops
+                                .Where(hop => !hop.IsInternal)
+                                .ToList()),
                         ["canonical_edges"] = AgentFlowObserver.BuildEdges(
                             turnHops
-                                .Where(hop => !hop.SummaryOnly)
+                                .Where(hop =>
+                                    !hop.IsInternal
+                                    && !hop.SummaryOnly)
                                 .ToList()),
                         ["hops"] = turnHops,
                         ["paused_handoffs"] = turnPausedHandoffs,
                     },
+                    ["turn_fold"] = turnFoldResult == null
+                        ? null
+                        : new
+                        {
+                            enabled = true,
+                            pending_turns =
+                                turnFoldResult.PendingTurns,
+                            folded_turns =
+                                turnFoldResult.FoldedTurns,
+                            failed_turns =
+                                turnFoldResult.FailedTurns,
+                            folded_turn_indexes =
+                                turnFoldResult.FoldedTurnIndexes,
+                        },
                     ["workspace_effects"] = new Dictionary<string, object?>
                     {
                         ["added"] = turnWorkspaceDiff.Added,
@@ -669,7 +778,8 @@ namespace BenchmarkRunner
                     caseDir,
                     solutionPath,
                     options.Model,
-                    harnessProfile),
+                    harnessProfile,
+                    sessionId),
                 ["harness_profile"] = new
                 {
                     id = harnessProfile.Id,
@@ -681,6 +791,7 @@ namespace BenchmarkRunner
                         harnessProfile.ContextTokenBudget,
                     auto_compression =
                         harnessProfile.AutoCompression,
+                    auto_turn_fold = autoTurnFold,
                     compression_threshold =
                         harnessProfile.CompressionThreshold,
                     compression_target_ratio =
@@ -709,8 +820,32 @@ namespace BenchmarkRunner
                     file_count = finalSnapshot.FileCount,
                     changes = workspaceDiff,
                 },
-                ["execution_environment"] = ExecutionEnvironment.Describe(harnessProfile),
+                ["execution_environment"] = ExecutionEnvironment.Describe(
+                    harnessProfile,
+                    autoTurnFold),
+                ["session"] = new
+                {
+                    id = sessionId,
+                    mode = options.ContextSnapshotIn != null
+                        || options.ContextSnapshotOut != null
+                        ? "shared"
+                        : "isolated",
+                    turn_number_offset = turnNumberOffset,
+                    context_snapshot_in = options.ContextSnapshotIn,
+                    context_snapshot_out = options.ContextSnapshotOut,
+                    current_turn_index = contextManager.CurrentTurnIndex,
+                    conversation_message_count =
+                        contextManager.GetFullContext().Count,
+                },
                 ["turns"] = manifestTurns,
+                ["turn_fold"] = new
+                {
+                    enabled = autoTurnFold,
+                    pending_turns = turnFoldPending,
+                    folded_turns = turnFoldCompleted,
+                    failed_turns = turnFoldFailed,
+                    folded_turn_indexes = foldedTurnIndexes,
+                },
                 ["flow_summary"] = flowObserver.BuildSessionSummary(
                     subagentCallCount,
                     verificationEffects),
@@ -743,6 +878,11 @@ namespace BenchmarkRunner
                         finalContextStats.TokenBudget,
                     ["context_compressed_turns"] =
                         finalContextStats.CompressedTurns,
+                    ["context_compressed_turns_delta"] =
+                        Math.Max(
+                            0,
+                            finalContextStats.CompressedTurns
+                                - initialContextStats.CompressedTurns),
                     ["context_compressed_summary_tokens"] =
                         finalContextStats.CompressedSummaryTokens,
                     ["user_simulation_usage"] = userSimulator == null
@@ -788,10 +928,29 @@ namespace BenchmarkRunner
                     {
                         schema = "deepseek-vs.headless-transcript/1",
                         case_id = caseId,
+                        session_id = sessionId,
+                        session_mode = options.ContextSnapshotIn != null
+                            || options.ContextSnapshotOut != null
+                            ? "shared"
+                            : "isolated",
+                        turn_number_offset = turnNumberOffset,
                         model = options.Model,
                         manifest,
                         turns = turnDocuments,
                     }, JsonOptions),
+                    new UTF8Encoding(false));
+            }
+            if (!string.IsNullOrWhiteSpace(options.ContextSnapshotOut))
+            {
+                string snapshotOut =
+                    Path.GetFullPath(options.ContextSnapshotOut!);
+                Directory.CreateDirectory(
+                    Path.GetDirectoryName(snapshotOut)!);
+                File.WriteAllText(
+                    snapshotOut,
+                    JsonSerializer.Serialize(
+                        contextManager.ExportSnapshot(),
+                        SnapshotJsonOptions),
                     new UTF8Encoding(false));
             }
 
@@ -1303,18 +1462,78 @@ namespace BenchmarkRunner
             string caseDir,
             string solutionPath,
             string model,
-            HarnessProfile harnessProfile)
+            HarnessProfile harnessProfile,
+            string sessionId)
         {
             return new Dictionary<string, object?>
             {
                 ["extension_version"] = typeof(DeepSeekProvider).Assembly.GetName().Version?.ToString(),
-                ["session_id"] = $"headless-{Path.GetFileName(caseDir)}",
+                ["session_id"] = sessionId,
                 ["session_title"] = Path.GetFileName(caseDir),
                 ["model"] = model,
                 ["workspace_name"] = Path.GetFileName(caseDir),
                 ["solution_path"] = solutionPath,
                 ["harness_profile"] = harnessProfile.Id,
             };
+        }
+
+        private static int RunSessionSnapshotSelfTest()
+        {
+            string tempDir = Path.Combine(
+                Path.GetTempPath(),
+                "deepseek-vs-session-snapshot-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string snapshotPath = Path.Combine(tempDir, "session.json");
+                var source = new ConversationContextManager
+                {
+                    CurrentModel = "snapshot-self-test",
+                };
+                source.SetSolutionPath(
+                    Path.Combine(tempDir, "Sample.sln"));
+                source.SetIdeContext("[snapshot self-test]");
+                source.AddUserMessage("first request");
+                source.AddAssistantMessage("first response");
+
+                File.WriteAllText(
+                    snapshotPath,
+                    JsonSerializer.Serialize(
+                        source.ExportSnapshot(),
+                        SnapshotJsonOptions),
+                    new UTF8Encoding(false));
+
+                SessionHistorySnapshot loaded =
+                    JsonSerializer.Deserialize<SessionHistorySnapshot>(
+                        File.ReadAllText(snapshotPath),
+                        SnapshotJsonOptions)
+                    ?? throw new InvalidOperationException(
+                        "Snapshot self-test deserialized null.");
+                var restored = new ConversationContextManager
+                {
+                    CurrentModel = "snapshot-self-test",
+                };
+                restored.Restore(loaded);
+                restored.AddUserMessage("second request");
+
+                if (restored.CurrentTurnIndex != 2
+                    || restored.GetFullContext().Count != 3)
+                {
+                    throw new InvalidOperationException(
+                        "Snapshot self-test did not preserve session state: "
+                        + $"turn={restored.CurrentTurnIndex}, "
+                        + $"messages={restored.GetFullContext().Count}");
+                }
+                Console.WriteLine(
+                    "Session snapshot self-test passed: "
+                    + "serialized, restored, and continued the same conversation.");
+                return 0;
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                    Directory.Delete(tempDir, recursive: true);
+            }
         }
 
         private static Task<string?> ReadFileAsync(string path)
@@ -1527,11 +1746,17 @@ namespace BenchmarkRunner
             public string? TranscriptPath { get; private set; }
             public string? CompressionLogPath { get; private set; }
             public string? FullLogPath { get; private set; }
+            public string? ApiDumpDirectory { get; private set; }
+            public string? SessionId { get; private set; }
+            public string? ContextSnapshotIn { get; private set; }
+            public string? ContextSnapshotOut { get; private set; }
+            public int? TurnNumberOffset { get; private set; }
             public string Model { get; private set; } = "deepseek-flash";
             public string BaseUrl { get; private set; } = "https://api.deepseek.com";
             public string? HarnessProfilePath { get; private set; }
             public string? UserSimModel { get; private set; }
             public int? MaxTurns { get; private set; }
+            public bool? TurnFoldOverride { get; private set; }
 
             public static RunnerOptions Parse(string[] args)
             {
@@ -1558,11 +1783,25 @@ namespace BenchmarkRunner
                     TranscriptPath = GetValue(values, "transcript"),
                     CompressionLogPath = GetValue(values, "compression-log"),
                     FullLogPath = GetValue(values, "full-log"),
+                    ApiDumpDirectory = GetValue(values, "api-dump-dir"),
+                    SessionId = GetValue(values, "session-id"),
+                    ContextSnapshotIn = GetValue(
+                        values,
+                        "context-snapshot-in"),
+                    ContextSnapshotOut = GetValue(
+                        values,
+                        "context-snapshot-out"),
+                    TurnNumberOffset = ParseOptionalInteger(
+                        values,
+                        "turn-number-offset"),
                     Model = GetValue(values, "model") ?? "deepseek-flash",
                     BaseUrl = GetValue(values, "base-url") ?? "https://api.deepseek.com",
                     HarnessProfilePath = GetValue(values, "harness-profile"),
                     UserSimModel = GetValue(values, "user-sim-model"),
                     MaxTurns = ParseOptionalInteger(values, "max-turns"),
+                    TurnFoldOverride = ParseOptionalBoolean(
+                        values,
+                        "turn-fold"),
                 };
             }
 
@@ -1583,6 +1822,36 @@ namespace BenchmarkRunner
                 return int.TryParse(value, out int parsed)
                     ? parsed
                     : throw new ArgumentException($"--{key} must be an integer.");
+            }
+
+            private static bool? ParseOptionalBoolean(
+                Dictionary<string, string> values,
+                string key)
+            {
+                string? value = GetValue(values, key);
+                if (string.IsNullOrWhiteSpace(value))
+                    return null;
+
+                string normalized = value!.Trim();
+                if (string.Equals(
+                    normalized,
+                    "1",
+                    StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                if (string.Equals(
+                    normalized,
+                    "0",
+                    StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                return bool.TryParse(normalized, out bool parsed)
+                    ? parsed
+                    : throw new ArgumentException(
+                        $"--{key} must be true or false.");
             }
         }
     }

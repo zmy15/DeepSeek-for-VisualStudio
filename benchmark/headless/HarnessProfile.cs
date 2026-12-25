@@ -21,6 +21,8 @@ namespace BenchmarkRunner
 
         public bool AutoCompression { get; private set; }
 
+        public bool AutoTurnFold { get; private set; }
+
         public double CompressionThreshold { get; private set; } = 0.85;
 
         public double CompressionTargetRatio { get; private set; } = 0.20;
@@ -59,6 +61,10 @@ namespace BenchmarkRunner
                 AutoCompression = ReadBoolean(
                     root,
                     "auto_compression",
+                    false),
+                AutoTurnFold = ReadBoolean(
+                    root,
+                    "auto_turn_fold",
                     false),
                 CompressionThreshold = ReadDouble(
                     root,

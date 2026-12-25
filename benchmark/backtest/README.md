@@ -1,7 +1,8 @@
 # Agent Flow Backtest
 
 `benchmark/backtest/backtest.py` executes the real Agent stack through the
-headless runner, one clean fixture workspace per scenario, and records:
+headless runner, by default putting every selected task into one conversation
+session, and records:
 
 - full Agent path and canonical path (terminal summary-only Ask hops removed);
 - every API request: prompt/completion tokens, cache hit/miss, request size, and duration;
@@ -12,7 +13,7 @@ headless runner, one clean fixture workspace per scenario, and records:
 - workspace added/modified/deleted files and line churn;
 - build/test tool effects, post-run verification commands, and optional hidden oracle results.
 
-The default suite is [flows.v1.json](flows.v1.json). It contains 17 isolated
+The default suite is [flows.v1.json](flows.v1.json). It contains 17 task
 scenarios and 12 required semantic edges. The matrix covers:
 
 ```text
@@ -38,6 +39,24 @@ Plan -> Explore
 `Ask->Plan->Edit` and `Plan->Edit` use a `continue_handoff` turn to simulate
 clicking the UI "execute current plan" button. `Ask->Plan->Ask` and
 `Ask->Plan->Ask->Plan` exercise the persisted pending-plan follow-up path.
+
+## Single-Session Execution
+
+Batch runs use one session by default:
+
+- every selected flow shares one `session_id`;
+- the conversation snapshot is saved after each flow and restored before the
+  next flow, so the model receives the complete accumulated session history;
+- each HTTP model call still produces its own request/response file pair, as
+  expected within one multi-turn session;
+- the shared workspace path is reset to the clean fixture before each task so
+  code edits and task-specific setup do not leak into the next task;
+- each task still gets its own transcript, archive, effect check, token delta,
+  and pass/fail result.
+
+`--isolated-sessions` restores the old behavior where every scenario gets a
+separate `ConversationContextManager`, `session_id`, workspace, and API dump
+directory.
 
 Scenarios whose expected path starts with `Ask->Plan` explicitly instruct Ask
 in the user prompt to call `request_handoff` with `targetAgent=Plan`. The Ask
@@ -112,12 +131,46 @@ Run the full matrix:
   --output .\benchmark\backtest\artifacts\full
 ```
 
+The command above runs the complete matrix in one session. To compare against
+the old isolated execution:
+
+```powershell
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py run `
+  --isolated-sessions `
+  --build-runner `
+  --runs 1 `
+  --output .\benchmark\backtest\artifacts\full-isolated
+```
+
 The full matrix intentionally exercises multi-stage Plan and multi-Agent chains,
 so it can issue substantially more model calls than a normal regression run.
 Use `--case` to sample one scenario before running the whole suite.
 
 Use `--strict` to exit `3` when any scenario does not observe its expected
 route/effect or when required flow/edge coverage is missing.
+
+Compare the original unfolded history against production-style per-turn tool
+loop folding:
+
+```powershell
+# Original unfolded path
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py run `
+  --case ask-plan-edit-u `
+  --no-turn-fold `
+  --output .\benchmark\backtest\artifacts\turn-fold-off
+
+# Folded path
+.\benchmark\.venv\Scripts\python.exe .\benchmark\backtest\backtest.py run `
+  --case ask-plan-edit-u `
+  --turn-fold `
+  --output .\benchmark\backtest\artifacts\turn-fold-on
+```
+
+Folding is disabled by default, preserving the original path. When enabled,
+the runner performs the same end-of-turn tool-loop summary and
+`FoldTurnToolLoop` operation as production. Fold summary calls are included in
+Token, cache and request totals. Transcripts expose `manifest.turn_fold` and
+per-turn `turn_fold` details.
 
 The script automatically builds `BenchmarkRunner.csproj` if the executable is
 missing. `--build-runner` forces a rebuild.
@@ -127,9 +180,14 @@ missing. `--build-runner` forces a rebuild.
 Each run writes:
 
 ```text
-<output>\run-001\cases\<scenario>\
+<output>\run-001\cases\<session_id>\          # default single-session mode
 <output>\run-001\archives\<scenario>.zip
 <output>\run-001\transcripts\<scenario>.json
+<output>\run-001\api-dump\<session_id>\<yyyyMMdd>\*-request.json
+<output>\run-001\api-dump\<session_id>\<yyyyMMdd>\*-response.log
+<output>\run-001\session\<session_id>.snapshot.json
+<output>\run-001\session\<session_id>.json
+<output>\run-001\logs\<session_id>.log
 <output>\run-001\logs\<scenario>.log
 <output>\run-001\logs\<scenario>.compression.log
 <output>\backtest-run.json
@@ -140,10 +198,21 @@ Each run writes:
 Agent, tool, permission and compression log lines. Each scenario archive also
 contains this data as `logs/full.log`.
 
+`<session_id>.log` concatenates the complete logs of all tasks in the shared
+session in execution order. `<session_id>.json` records the session mode,
+snapshot path, shared API dump root, per-flow turn offsets, and the API dump
+files produced by each flow.
+
 `<scenario>.compression.log` remains the compression-only sidecar. Each
 scenario archive contains `logs/compression.log`, and the transcript manifest
 includes the same lines under `compression_log.lines`. The sidecar file is
 passed explicitly through `BenchmarkRunner --compression-log`.
+
+In the default single-session mode, all API dump files are written under
+`run-001\api-dump\<session_id>\<yyyyMMdd>\` using the same request JSON and raw
+response log format as the normal API debug dump. Multiple request/response
+pairs under that directory belong to the same session; each pair is one model
+HTTP call.
 
 `backtest-run.json` contains per-trial:
 
@@ -153,9 +222,17 @@ passed explicitly through `BenchmarkRunner --compression-log`.
 - `compression` with token budget, compressed turn count, summary tokens, and triggered turns;
 - `compression.log_entries` with the isolated production compression log lines;
 - `artifacts.full_log` pointing to the complete per-scenario execution log;
+- `artifacts.api_dump_dir` pointing to the scenario's API dump root;
+- `artifacts.api_dump_files` listing the request/response files created during
+  that task;
+- `artifacts.session_full_log` pointing to the combined session log;
 - `api_request_count`, `hop_count`, `subagent_call_count`;
 - `effect.changed_files`, `effect.verification`, and `effect.oracle`;
 - pass/fail reasons and artifact paths.
+
+The top-level report also records `session_mode` and `sessions`; in
+single-session mode `sessions` contains one entry per run with the shared
+`session_id`, snapshot, API dump directory, and ordered flow list.
 
 The unchanged fixture cases use [OrderDesk](../regression/fixtures/OrderDesk)
 and the hidden OrderDesk oracle when `oracle_case` is present.

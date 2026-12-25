@@ -5,7 +5,9 @@ namespace BenchmarkRunner
 {
     internal static class ExecutionEnvironment
     {
-        public static Dictionary<string, object?> Describe(HarnessProfile profile)
+        public static Dictionary<string, object?> Describe(
+            HarnessProfile profile,
+            bool autoTurnFold)
         {
             return new Dictionary<string, object?>
             {
@@ -27,6 +29,7 @@ namespace BenchmarkRunner
                 ["approval_policy"] = "headless workspace allowlist",
                 ["workflow"] = "headless Agent/handoff loop",
                 ["harness_profile"] = profile.Id,
+                ["turn_fold"] = autoTurnFold,
                 ["thinking_enabled"] = profile.ThinkingEnabled,
                 ["thinking_effort"] = profile.ThinkingEffort,
             };
