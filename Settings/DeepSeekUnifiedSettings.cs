@@ -380,6 +380,13 @@ namespace DeepSeek_v4_for_VisualStudio
             };
 
         [VisualStudioContribution]
+        internal static Setting.Boolean EnableTurnFold { get; } =
+            new("deepseekEnableTurnFold", "%DeepSeek.Chat.settings.enableTurnFold.displayName%", GeneralCategory, defaultValue: Settings.DeepSeekOptionsPage.DefaultEnableTurnFold)
+            {
+                Description = "%DeepSeek.Chat.settings.enableTurnFold.description%",
+            };
+
+        [VisualStudioContribution]
         internal static Setting.Integer CompressionThreshold { get; } =
             new("deepseekCompressionThreshold", "%DeepSeek.Chat.settings.compressionThreshold.displayName%", GeneralCategory, defaultValue: 85)
             {

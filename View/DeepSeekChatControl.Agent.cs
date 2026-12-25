@@ -1979,12 +1979,18 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 //     Plan 最终输出通过 PreserveOnFold 保留，后续点击执行的增量折叠不会隐藏它；
                 //     待折轮次取「全部仍含工具循环的轮次」而不只当前 turnIndex：
                 //     用户在任务执行中追加引导会开启新轮次，旧轮次若只按当前轮折叠就会永久残留整段工具记录。
+                //     用户关闭「启用轮次工具折叠」时保留完整工具/思考历史，不创建折叠子任务。
+                bool enableTurnFold =
+                    _options?.EnableTurnFold ?? true;
                 var foldTargets = new List<(int TurnIndex, string Transcript)>();
-                foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
+                if (enableTurnFold)
                 {
-                    string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
-                    if (!string.IsNullOrWhiteSpace(transcript))
-                        foldTargets.Add((pendingTurn, transcript));
+                    foreach (int pendingTurn in manager.GetTurnIndexesPendingFold())
+                    {
+                        string transcript = BuildTurnToolLoopTranscript(manager, pendingTurn);
+                        if (!string.IsNullOrWhiteSpace(transcript))
+                            foldTargets.Add((pendingTurn, transcript));
+                    }
                 }
                 bool runFold = foldTargets.Count > 0;
 

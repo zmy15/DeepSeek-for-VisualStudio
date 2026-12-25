@@ -129,6 +129,24 @@ public class RuntimeSettingsSnapshotTests
     }
 
     [Fact]
+    public void TurnFoldChange_RefreshesTurnFoldOnly()
+    {
+        var previous = CreateSnapshot();
+        var current = previous with { EnableTurnFold = false };
+
+        var changes = RuntimeSettingsChangeSet.Between(previous, current);
+
+        changes.TurnFoldChanged.Should().BeTrue();
+        changes.HasChanges.Should().BeTrue();
+        changes.CompressionChanged.Should().BeFalse();
+        changes.ContextChanged.Should().BeFalse();
+        changes.EndpointChanged.Should().BeFalse();
+        changes.ModelControlsChanged.Should().BeFalse();
+        changes.ThinkingChanged.Should().BeFalse();
+        changes.LayoutChanged.Should().BeFalse();
+    }
+
+    [Fact]
     public void LlmTimeoutChange_RefreshesTimeoutOnly()
     {
         var previous = CreateSnapshot();

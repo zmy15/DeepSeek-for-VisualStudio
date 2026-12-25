@@ -306,7 +306,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     $"autoSkillRouting={changes.AutoSkillRoutingChanged}, ocr={changes.OcrChanged}, " +
                     $"webSearch={changes.WebSearchChanged}, layout={changes.LayoutChanged}, " +
                     $"developer={changes.DeveloperChanged}, compression={changes.CompressionChanged}, " +
-                    $"llmTimeout={changes.LlmTimeoutChanged}");
+                    $"llmTimeout={changes.LlmTimeoutChanged}, turnFold={changes.TurnFoldChanged}");
 
                 ExecuteWithoutCoreControlEvents(() => ApplyRuntimeSettingsChanges(changes));
                 _lastAppliedSettings = current;
@@ -330,6 +330,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             if (changes.CompressionChanged)
                 InitializeContextServices();
+
+            if (changes.TurnFoldChanged)
+            {
+                Logger.Info(
+                    "[Settings] 轮次工具折叠已切换 → "
+                    + ((_options?.EnableTurnFold ?? true)
+                        ? "开启"
+                        : "关闭（保留完整工具历史）"));
+            }
 
             if (changes.LlmTimeoutChanged)
                 _apiService?.UpdateRequestTimeout(_options?.LlmTimeoutSeconds ?? 300);
