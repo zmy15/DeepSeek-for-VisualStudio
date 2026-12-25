@@ -235,6 +235,10 @@ namespace BenchmarkRunner
             int turnNumberOffset =
                 options.TurnNumberOffset
                 ?? Math.Max(0, contextManager.CurrentTurnIndex);
+            contextManager.ResetFrozenSystemPrompt();
+            contextManager.SetSystemPrompt(
+                BuildHeadlessSystemPrompt(solutionPath));
+            contextManager.FreezeSystemPrompt();
             contextManager.SetSolutionPath(solutionPath);
             var gitContextProvider = new GitContextProvider();
             string? gitContext = gitContextProvider.BuildPromptBlock(
@@ -1475,6 +1479,36 @@ namespace BenchmarkRunner
                 ["solution_path"] = solutionPath,
                 ["harness_profile"] = harnessProfile.Id,
             };
+        }
+
+        private static string BuildHeadlessSystemPrompt(
+            string solutionPath)
+        {
+            string systemPrompt = AiPrompts.DefaultSystemPrompt;
+            systemPrompt += "\n\n" + AiPrompts.MultiAgentSystemPromptFragment;
+            systemPrompt += "\n\n" + AiPrompts.MemoryInstructionsFragment;
+
+            string workspaceRoot = solutionPath;
+            try
+            {
+                if (File.Exists(workspaceRoot)
+                    && Path.GetExtension(workspaceRoot).StartsWith(
+                        ".sln",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    workspaceRoot =
+                        Path.GetDirectoryName(workspaceRoot)
+                        ?? workspaceRoot;
+                }
+            }
+            catch
+            {
+                // Keep the original path if it cannot be inspected.
+            }
+            systemPrompt += string.Format(
+                LocalizationService.Instance["system.workspaceInfo"],
+                workspaceRoot);
+            return systemPrompt;
         }
 
         private static int RunSessionSnapshotSelfTest()

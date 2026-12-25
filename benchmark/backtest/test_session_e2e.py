@@ -214,6 +214,12 @@ class SharedSessionIntegrationTests(unittest.TestCase):
                 self.assertEqual(report["session_mode"], "single")
                 session = report["sessions"][0]
                 self.assertEqual(session["flow_count"], 2)
+                first_system = _MockModelHandler.requests[0][
+                    "messages"
+                ][0]["content"]
+                self.assertGreater(len(first_system), 2000)
+                self.assertIn("run_in_terminal", first_system)
+                self.assertIn(session["workspace"], first_system)
                 api_root = Path(session["api_dump_dir"])
                 request_dumps = list(
                     api_root.rglob("*-request.json")
