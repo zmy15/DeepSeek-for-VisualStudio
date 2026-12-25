@@ -14,7 +14,7 @@ The runner is split by responsibility:
 | `HeadlessBuildService.cs` | CLI-only dotnet/CMake build backend |
 | `HeadlessTestService.cs` | CLI-only dotnet/CTest test backend |
 | `ToolchainProcess.cs` | Shared process execution and timeout layer |
-| `QuestionPolicy.cs` | Clarification handling without fabricated user answers |
+| `QuestionPolicy.cs` | Select recommended/first clarification options; user simulation when enabled |
 | `HeadlessToolAudit.cs` | End-to-end smoke checks for registered built-in tools |
 | `ToolAuditWorkspace.cs` | Isolated workspace and fixtures for destructive checks |
 | `ToolAuditReport.cs` | Markdown/JSON tool compatibility report |

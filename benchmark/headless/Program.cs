@@ -499,14 +499,6 @@ namespace BenchmarkRunner
                     .Skip(beforeTurn.Count)
                     .ToList();
                 List<Dictionary<string, object?>> toolTrace = BuildToolTrace(turnMessages);
-                totalToolCalls += toolTrace.Count;
-                subagentCallCount += toolTrace.Count(item =>
-                    string.Equals(
-                        item.TryGetValue("tool_name", out object? toolName)
-                            ? Convert.ToString(toolName)
-                            : string.Empty,
-                        "runSubagent",
-                        StringComparison.OrdinalIgnoreCase));
                 List<Dictionary<string, object?>> turnVerificationEffects =
                     ExtractVerificationEffects(toolTrace);
                 verificationEffects.AddRange(turnVerificationEffects);
@@ -659,6 +651,8 @@ namespace BenchmarkRunner
             }
 
             sessionStarted.Stop();
+            totalToolCalls = apiService.ObservedToolCallCount;
+            subagentCallCount = apiService.ObservedSubagentCallCount;
             ContextStats finalContextStats = contextManager.GetStats();
             IReadOnlyList<string> compressionLogLines =
                 compressionLog.Snapshot();
@@ -705,7 +699,7 @@ namespace BenchmarkRunner
                 {
                     mode = userSimulation.Enabled
                         ? "user_simulator"
-                        : "skip_unanswered",
+                        : "recommended_or_first",
                     fixed_case_questions_are_never_invented = true,
                 },
                 ["workspace_snapshot"] = new
@@ -1168,6 +1162,7 @@ namespace BenchmarkRunner
                     Console.WriteLine(
                         $"  question policy: requests={summary["requests"]} "
                         + $"simulated={summary["simulated_answers"]} "
+                        + $"default={summary["default_answers"]} "
                         + $"skipped={summary["skipped_answers"]}");
                     captured.RespondToQuestions(
                         request.RequestId,

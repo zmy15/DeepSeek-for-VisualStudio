@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -530,6 +531,8 @@ namespace BenchmarkRunner
         private readonly IChatCompletionProvider _inner;
         private readonly AgentFlowObserver _observer;
         private readonly SemaphoreSlim _requestGate = new(1, 1);
+        private int _observedToolCallCount;
+        private int _observedSubagentCallCount;
         private bool _disposed;
 
         public BenchmarkObservingProvider(
@@ -554,6 +557,10 @@ namespace BenchmarkRunner
         public string CurrentModel => _inner.CurrentModel;
         public bool CurrentIsVision => _inner.CurrentIsVision;
         public bool CurrentIsCustom => _inner.CurrentIsCustom;
+        public int ObservedToolCallCount =>
+            Volatile.Read(ref _observedToolCallCount);
+        public int ObservedSubagentCallCount =>
+            Volatile.Read(ref _observedSubagentCallCount);
 
         public PrefixCacheManager? PrefixCache
         {
@@ -622,6 +629,7 @@ namespace BenchmarkRunner
             long missBefore = _inner.TotalCacheMissTokens;
             var stopwatch = Stopwatch.StartNew();
             bool completed = false;
+            var streamToolNames = new Dictionary<int, string>();
             try
             {
                 await foreach (string chunk in _inner.ChatStreamAsync(
@@ -635,6 +643,7 @@ namespace BenchmarkRunner
                     thinkingEnabled,
                     requestConversationTitle).ConfigureAwait(false))
                 {
+                    ObserveToolCallChunk(chunk, streamToolNames);
                     yield return chunk;
                 }
                 completed = true;
@@ -642,6 +651,19 @@ namespace BenchmarkRunner
             finally
             {
                 stopwatch.Stop();
+                if (completed && streamToolNames.Count > 0)
+                {
+                    Interlocked.Add(
+                        ref _observedToolCallCount,
+                        streamToolNames.Count);
+                    Interlocked.Add(
+                        ref _observedSubagentCallCount,
+                        streamToolNames.Values.Count(name =>
+                            string.Equals(
+                                name,
+                                "runSubagent",
+                                StringComparison.OrdinalIgnoreCase)));
+                }
                 _observer.RecordRequest(
                     Math.Max(0, _inner.TotalPromptTokens - promptBefore),
                     Math.Max(0, _inner.TotalCompletionTokens - completionBefore),
@@ -655,6 +677,37 @@ namespace BenchmarkRunner
                     completed,
                     model ?? _inner.CurrentModel);
                 _requestGate.Release();
+            }
+        }
+
+        private static void ObserveToolCallChunk(
+            string chunk,
+            Dictionary<int, string> streamToolNames)
+        {
+            const string prefix = "[TOOL_CALL]";
+            if (string.IsNullOrEmpty(chunk)
+                || !chunk.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            try
+            {
+                List<ToolCallDelta>? deltas =
+                    JsonSerializer.Deserialize<List<ToolCallDelta>>(
+                        chunk.Substring(prefix.Length));
+                if (deltas == null)
+                    return;
+                foreach (ToolCallDelta delta in deltas)
+                {
+                    string? name = delta.Function?.Name;
+                    if (!string.IsNullOrWhiteSpace(name))
+                        streamToolNames[delta.Index] = name!.Trim();
+                }
+            }
+            catch (JsonException)
+            {
+                // Match BaseAgent's tolerant handling of partial tool-call chunks.
             }
         }
 
