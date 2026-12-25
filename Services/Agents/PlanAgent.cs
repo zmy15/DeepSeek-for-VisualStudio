@@ -434,7 +434,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 //  使用统一工具白名单（不再按阶段过滤 tools JSON，由客户端拦截保证安全）
                 await CallAiWithToolLoopAsync(
                     messages,
-                    workspaceRoot: context.SolutionPath,
+                    workspaceRoot: ResolveToolWorkspaceRoot(context),
                     ct: context.CancellationToken,
                     onThinking: context.OnThinkingChunk,
                     maxToolRounds: DiscoveryMaxToolRounds);
@@ -555,10 +555,11 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 sb.AppendLine(L["agent.plan.discoveryNoExploreNeeded"]);
             }
 
-            if (!string.IsNullOrEmpty(context.SolutionPath))
+            string toolWorkspaceRoot = ResolveToolWorkspaceRoot(context);
+            if (!string.IsNullOrEmpty(toolWorkspaceRoot))
             {
                 sb.AppendLine();
-                sb.AppendLine($"Workspace root: {context.SolutionPath}");
+                sb.AppendLine($"Workspace root: {toolWorkspaceRoot}");
             }
 
             sb.AppendLine();
@@ -675,7 +676,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 //  使用统一工具白名单（不再按阶段过滤 tools JSON，由客户端拦截保证安全）
                 string alignmentResult = await CallAiWithToolLoopAsync(
                     alignmentMessages,
-                    context.SolutionPath,
+                    ResolveToolWorkspaceRoot(context),
                     ct,
                     onThinking: context.OnThinkingChunk,
                     onContent: (chunk) =>
@@ -751,7 +752,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             AddLog("INFO", L["agent.log.planGeneratingJson"]);
             string json = await CallAiWithToolLoopAsync(
                 messages,
-                context.SolutionPath,
+                ResolveToolWorkspaceRoot(context),
                 ct,
                 toolWhitelist: CreateReadOnlyTextPhaseToolWhitelist(),
                 temperature: 0.0,
@@ -963,6 +964,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
                 },
             };
         }
+
+        /// <summary>
+        /// 工具循环需要的是工作区目录，而不是可能指向 .sln/.slnx 文件的 SolutionPath。
+        /// </summary>
+        internal static string ResolveToolWorkspaceRoot(AgentContext context)
+            => GetWorkspaceRoot(context);
 
         /// <summary>
         /// 构建计划创建的 user prompt（仅包含任务描述和指令，不含动态发现内容）。
@@ -1298,7 +1305,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             AddLog("INFO", L["agent.log.planGeneratingMd"]);
             string markdown = await CallAiWithToolLoopAsync(
                 mdMessages,
-                context.SolutionPath,
+                ResolveToolWorkspaceRoot(context),
                 ct,
                 toolWhitelist: CreateReadOnlyTextPhaseToolWhitelist(),
                 toolChoiceOverride: "auto",
@@ -1458,7 +1465,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             {
                 string response = await CallAiWithToolLoopAsync(
                     messages,
-                    context.SolutionPath,
+                    ResolveToolWorkspaceRoot(context),
                     ct,
                     // 调整模式不委派子代理（runSubagent）：只允许直接调用只读工具做定向核对，
                     // 避免为了改一处计划又触发一整个探索流程；这里不限制工具轮数，

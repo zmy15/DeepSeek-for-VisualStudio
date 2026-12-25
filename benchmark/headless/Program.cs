@@ -1132,10 +1132,27 @@ namespace BenchmarkRunner
                 BaseAgent captured = agent;
                 captured.PermissionRequested += request =>
                 {
-                    bool approved = IsSafePermission(request, workspaceRoot);
+                    bool redirectToDedicatedGuard =
+                        string.Equals(
+                            request.ActionType,
+                            "terminal_command",
+                            StringComparison.OrdinalIgnoreCase)
+                        && HeadlessToolBridge.IsBuildOrTestCommand(request.Command);
+                    bool approved = redirectToDedicatedGuard
+                        || IsSafePermission(request, workspaceRoot);
+                    string evidence = (request.Command ?? string.Empty)
+                        .Replace('\r', ' ')
+                        .Replace('\n', ' ')
+                        .Trim();
+                    if (evidence.Length > 600)
+                        evidence = evidence.Substring(0, 600) + "...";
+                    string decision = redirectToDedicatedGuard
+                        ? "redirected to dedicated-tool guard"
+                        : approved ? "approved" : "denied";
                     Console.WriteLine(
-                        $"  permission {(approved ? "approved" : "denied")}: "
-                        + $"{request.ActionType} {request.Title}");
+                        $"  permission {decision}: "
+                        + $"{request.ActionType} {request.Title}"
+                        + (evidence.Length > 0 ? $" [{evidence}]" : string.Empty));
                     captured.RespondToPermission(request.RequestId, approved);
                 };
                 captured.QuestionsRequested += request =>
