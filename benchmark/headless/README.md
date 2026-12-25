@@ -68,6 +68,10 @@ Pass `--compression-log <path>` to write compression-specific production log
 lines to an isolated sidecar file. The same lines are stored in the archive at
 `logs/compression.log` and in `manifest.compression_log`.
 
+Pass `--full-log <path>` to write the complete scenario execution log. It
+includes runner console events and production Agent/tool/permission logs at
+Debug level. The same snapshot is stored in the archive at `logs/full.log`.
+
 The backtest suite under [../backtest/README.md](../backtest/README.md) drives
 the complete flow matrix and aggregates these fields.
 

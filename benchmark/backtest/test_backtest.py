@@ -53,6 +53,23 @@ class FlowBacktestTests(unittest.TestCase):
                     flow["id"],
                 )
 
+    def test_runner_command_includes_full_log_path(self) -> None:
+        command = backtest._runner_command_for_plan(
+            flow={},
+            case_dir=Path("case"),
+            archive=Path("archive.zip"),
+            transcript=Path("transcript.json"),
+            compression_log=Path("compression.log"),
+            full_log=Path("full.log"),
+            runner=Path("BenchmarkRunner.exe"),
+            profile=Path("profile.json"),
+            model="deepseek-flash",
+            base_url="https://api.deepseek.com",
+        )
+
+        index = command.index("--full-log")
+        self.assertEqual(command[index + 1], "full.log")
+
     def test_compression_scenario_uses_late_50k_window_profile(self) -> None:
         flow = next(
             item

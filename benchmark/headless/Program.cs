@@ -107,6 +107,10 @@ namespace BenchmarkRunner
         private static async Task<int> RunAsync(RunnerOptions options, string apiKey)
         {
             using var compressionLog = new CompressionLogRecorder();
+            using ScenarioLogRecorder? scenarioLog =
+                string.IsNullOrWhiteSpace(options.FullLogPath)
+                    ? null
+                    : new ScenarioLogRecorder(options.FullLogPath!);
             string caseDir = Path.GetFullPath(options.CaseDirectory);
             string metadataPath = caseDir.TrimEnd(
                 Path.DirectorySeparatorChar,
@@ -760,13 +764,15 @@ namespace BenchmarkRunner
             };
 
             string archivePath = Path.GetFullPath(options.ArchivePath);
+            string fullLogText = scenarioLog?.Snapshot() ?? string.Empty;
             WriteSessionArchive(
                 archivePath,
                 manifest,
                 turnDocuments,
                 finalSnapshot,
                 caseDir,
-                compressionLogLines);
+                compressionLogLines,
+                fullLogText);
             if (!string.IsNullOrWhiteSpace(options.CompressionLogPath))
             {
                 string compressionLogPath =
@@ -1365,7 +1371,8 @@ namespace BenchmarkRunner
             List<Dictionary<string, object?>> turns,
             WorkspaceSnapshot workspaceSnapshot,
             string workspaceRoot,
-            IReadOnlyList<string> compressionLogLines)
+            IReadOnlyList<string> compressionLogLines,
+            string fullLogText)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(archivePath)!);
             if (File.Exists(archivePath))
@@ -1390,6 +1397,8 @@ namespace BenchmarkRunner
                         Environment.NewLine,
                         compressionLogLines)
                         + Environment.NewLine);
+            if (!string.IsNullOrWhiteSpace(fullLogText))
+                WriteZipEntry(archive, "logs/full.log", fullLogText);
             workspaceSnapshot.WriteToArchive(archive, workspaceRoot);
         }
 
@@ -1521,6 +1530,7 @@ namespace BenchmarkRunner
             public string ArchivePath { get; private set; } = string.Empty;
             public string? TranscriptPath { get; private set; }
             public string? CompressionLogPath { get; private set; }
+            public string? FullLogPath { get; private set; }
             public string Model { get; private set; } = "deepseek-flash";
             public string BaseUrl { get; private set; } = "https://api.deepseek.com";
             public string? HarnessProfilePath { get; private set; }
@@ -1551,6 +1561,7 @@ namespace BenchmarkRunner
                     ArchivePath = archive,
                     TranscriptPath = GetValue(values, "transcript"),
                     CompressionLogPath = GetValue(values, "compression-log"),
+                    FullLogPath = GetValue(values, "full-log"),
                     Model = GetValue(values, "model") ?? "deepseek-flash",
                     BaseUrl = GetValue(values, "base-url") ?? "https://api.deepseek.com",
                     HarnessProfilePath = GetValue(values, "harness-profile"),

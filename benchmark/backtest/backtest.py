@@ -1034,6 +1034,9 @@ def _run_one_trial(
     compression_log_path = (
         run_root / "logs" / f"{flow['id']}.compression.log"
     )
+    full_log_path = (
+        run_root / "logs" / f"{flow['id']}.log"
+    )
     _prepare_case(
         suite_path,
         fixture,
@@ -1057,6 +1060,8 @@ def _run_one_trial(
         str(transcript_path),
         "--compression-log",
         str(compression_log_path),
+        "--full-log",
+        str(full_log_path),
         "--model",
         model,
         "--base-url",
@@ -1101,6 +1106,7 @@ def _run_one_trial(
                 "archive": str(archive),
                 "transcript": str(transcript_path),
                 "compression_log": str(compression_log_path),
+                "full_log": str(full_log_path),
             },
         }
     if completed.returncode != 0:
@@ -1128,6 +1134,7 @@ def _run_one_trial(
                 "archive": str(archive),
                 "transcript": str(transcript_path),
                 "compression_log": str(compression_log_path),
+                "full_log": str(full_log_path),
             },
         }
 
@@ -1226,6 +1233,7 @@ def _run_one_trial(
             "archive": str(archive),
             "transcript": str(transcript_path),
             "compression_log": str(compression_log_path),
+            "full_log": str(full_log_path),
         },
         "harness_profile": str(selected_profile),
     }
@@ -1470,6 +1478,7 @@ def _runner_command_for_plan(
     archive: Path,
     transcript: Path,
     compression_log: Path,
+    full_log: Path,
     runner: Path,
     profile: Path,
     model: str,
@@ -1485,6 +1494,8 @@ def _runner_command_for_plan(
         str(transcript),
         "--compression-log",
         str(compression_log),
+        "--full-log",
+        str(full_log),
         "--model",
         model,
         "--base-url",
@@ -1542,6 +1553,10 @@ def run_backtest(args: argparse.Namespace) -> int:
                     run_root / "logs"
                     / f"{flow['id']}.compression.log"
                 )
+                full_log = (
+                    run_root / "logs"
+                    / f"{flow['id']}.log"
+                )
                 prepare = [
                     sys.executable,
                     str(REGRESSION_SCRIPT),
@@ -1561,6 +1576,7 @@ def run_backtest(args: argparse.Namespace) -> int:
                     archive,
                     transcript,
                     compression_log,
+                    full_log,
                     runner,
                     _resolve_flow_profile(suite_path, flow, profile),
                     model,

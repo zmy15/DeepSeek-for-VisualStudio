@@ -130,14 +130,20 @@ Each run writes:
 <output>\run-001\cases\<scenario>\
 <output>\run-001\archives\<scenario>.zip
 <output>\run-001\transcripts\<scenario>.json
+<output>\run-001\logs\<scenario>.log
 <output>\run-001\logs\<scenario>.compression.log
 <output>\backtest-run.json
 <output>\REPORT.md
 ```
 
-Each scenario archive also contains `logs/compression.log`, and the transcript
-manifest includes the same lines under `compression_log.lines`. The sidecar
-file is passed explicitly through `BenchmarkRunner --compression-log`.
+`<scenario>.log` is the complete execution log: runner events plus production
+Agent, tool, permission and compression log lines. Each scenario archive also
+contains this data as `logs/full.log`.
+
+`<scenario>.compression.log` remains the compression-only sidecar. Each
+scenario archive contains `logs/compression.log`, and the transcript manifest
+includes the same lines under `compression_log.lines`. The sidecar file is
+passed explicitly through `BenchmarkRunner --compression-log`.
 
 `backtest-run.json` contains per-trial:
 
@@ -146,6 +152,7 @@ file is passed explicitly through `BenchmarkRunner --compression-log`.
 - `usage` and `by_agent`;
 - `compression` with token budget, compressed turn count, summary tokens, and triggered turns;
 - `compression.log_entries` with the isolated production compression log lines;
+- `artifacts.full_log` pointing to the complete per-scenario execution log;
 - `api_request_count`, `hop_count`, `subagent_call_count`;
 - `effect.changed_files`, `effect.verification`, and `effect.oracle`;
 - pass/fail reasons and artifact paths.
