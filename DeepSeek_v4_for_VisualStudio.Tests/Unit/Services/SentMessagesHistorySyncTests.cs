@@ -115,6 +115,112 @@ public class SentMessagesHistorySyncTests
     }
 
     [Fact]
+    public void Sync_MissingMessageBeforeExistingTail_InsertsAtAnchorWithoutCascade()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        var round1Calls = new List<ToolCall> { Call("call_round_1") };
+        mgr.AddAssistantMessage("第一轮工具调用", null, round1Calls);
+        mgr.AddToolResult("call_round_1", "read_file", "r1");
+
+        var sent = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("user", "[当前任务目标] Edit 步骤提示"),
+            new ChatApiMessage
+            {
+                Role = "assistant",
+                Content = "第一轮工具调用",
+                ToolCalls = round1Calls,
+            },
+            new ChatApiMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_round_1",
+                Name = "read_file",
+                Content = "r1",
+            });
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(1,
+            "只应补写发送列表中缺失的步骤提示，不能把后面的已落库工具链再补一份");
+
+        var full = mgr.GetFullContext();
+        full.Count(m => m.Role == "assistant" && m.Content == "第一轮工具调用")
+            .Should().Be(1, "已存在且位于脱节消息之后的历史消息不得被级联复制");
+        full.Count(m => m.Role == "tool" && m.ToolCallId == "call_round_1")
+            .Should().Be(1, "后续工具结果不得被级联复制");
+
+        int stepPromptIndex = full.FindIndex(m =>
+            m.Role == "user" && m.Content == "[当前任务目标] Edit 步骤提示");
+        int assistantIndex = full.FindIndex(m =>
+            m.Role == "assistant" && m.Content == "第一轮工具调用");
+        stepPromptIndex.Should().BeGreaterThanOrEqualTo(0);
+        stepPromptIndex.Should().BeLessThan(assistantIndex,
+            "缺失消息必须插到后续已存在消息之前，以保持发送顺序");
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "修复后重复对账必须保持幂等");
+
+        var round2Calls = new List<ToolCall> { Call("call_round_2") };
+        mgr.AddAssistantMessage("第二轮工具调用", null, round2Calls);
+        mgr.AddToolResult("call_round_2", "read_file", "r2");
+        sent.Add(new ChatApiMessage
+        {
+            Role = "assistant",
+            Content = "第二轮工具调用",
+            ToolCalls = round2Calls,
+        });
+        sent.Add(new ChatApiMessage
+        {
+            Role = "tool",
+            ToolCallId = "call_round_2",
+            Name = "read_file",
+            Content = "r2",
+        });
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0,
+            "下一轮工具调用只新增 2 条已落库消息，对账不得再复制整段尾巴");
+    }
+
+    [Fact]
+    public void Sync_MissingToolChainBeforeExistingTail_InsertsInOrder()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage("已落库的后续回复");
+
+        var missingCalls = new List<ToolCall> { Call("call_missing") };
+        var sent = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            new ChatApiMessage
+            {
+                Role = "assistant",
+                Content = "缺失的 assistant 声明",
+                ToolCalls = missingCalls,
+            },
+            new ChatApiMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_missing",
+                Name = "read_file",
+                Content = "missing result",
+            },
+            Msg("assistant", "已落库的后续回复"));
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(2,
+            "缺失的 assistant 声明与其工具结果都应补写");
+
+        var full = mgr.GetFullContext();
+        full.FindIndex(m => m.Role == "assistant" && m.Content == "缺失的 assistant 声明")
+            .Should().BeGreaterThanOrEqualTo(0);
+        full.FindIndex(m => m.Role == "tool" && m.ToolCallId == "call_missing")
+            .Should().Be(full.FindIndex(m => m.Role == "assistant" && m.Content == "缺失的 assistant 声明") + 1,
+                "工具结果必须紧跟声明它的 assistant");
+        full.FindIndex(m => m.Role == "assistant" && m.Content == "已落库的后续回复")
+            .Should().BeGreaterThan(full.FindIndex(m => m.Role == "tool" && m.ToolCallId == "call_missing"));
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0);
+    }
+
+    [Fact]
     public void Sync_RepeatedSyncAcrossRequests_DoesNotDuplicateHistory()
     {
         var mgr = new ConversationContextManager();

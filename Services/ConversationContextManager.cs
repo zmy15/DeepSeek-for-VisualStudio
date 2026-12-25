@@ -1269,7 +1269,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         ///
         /// ── 对账算法 ──
         /// 以「角色 + 内容（assistant 另比 tool_calls id 集合、tool 另比 tool_call_id）」做
-        /// 贪心顺序匹配：为每条已发出消息找到匹配条目即前移；找不到匹配的即为脱节消息，补写为新条目。
+        /// 贪心顺序匹配：为每条已发出消息找到匹配条目即前移；找不到匹配的即为脱节消息。
+        /// 补写前先向后寻找仍能在 <c>_entries</c> 中命中的发送消息：存在后续锚点时就插到该条目之前，
+        /// 不存在时才追加到末尾。这样既维持发送顺序，也不会因游标跳到末尾而把后续历史整段重复补写。
         /// 结构性前缀（稳定 system / 动态块）不参与条目匹配，天然被跳过。
         ///
         /// 幂等：同一条消息重复对账不会重复写入（第二次会匹配到已补写的条目）。
@@ -1351,10 +1353,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // ── 空壳消息（无内容、无工具调用）不落库，与 BuildApiMessagesSnapshot 的跳过规则一致 ──
                 //    用 IsNullOrWhiteSpace：仅含空格/换行的占位 user 同样不落库，
                 //    否则会在历史中留下空白 user，干扰同角色合并与轮次统计。
-                bool hasBody = !string.IsNullOrWhiteSpace(msg.Content)
-                    || (msg.MultimodalContent is { Count: > 0 })
-                    || (msg.ToolCalls is { Count: > 0 })
-                    || (msg.Role == "tool" && !string.IsNullOrEmpty(msg.ToolCallId));
+                bool hasBody = HasMessageBody(msg);
                 if (!hasBody)
                     continue;
 
@@ -1378,16 +1377,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     }
 
                     cursor = matchedWholeEntry ? matched + 1 : matched;
-                    continue;
-                }
-
-                // tool 结果写入历史前必须确实属于当前紧邻的 assistant(tool_calls) 声明链。
-                // 对账失配时宁可拒绝补写，也不能把旧工具结果追加到 user/重复声明之后。
-                if (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
-                    && !HasActiveToolCallDeclaration(msg.ToolCallId))
-                {
-                    Logger.Warn(
-                        $"[ContextManager] 对账拒绝补写错序 tool 消息: tool_call_id={msg.ToolCallId ?? "<null>"}");
                     continue;
                 }
 
@@ -1458,7 +1447,54 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     {
                         // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，因此不传增量
                         _history.InsertEntry(foldedSummaryIndex, foldedTurnEntry!);
-                        cursor = _entries.Count;
+                        // 插入后总结及其后条目整体后移一位。游标停在插入条目之后，
+                        // 后续已存在的历史仍可继续顺序匹配，不能直接跳到末尾。
+                        entryLimit++;
+                        cursor = foldedSummaryIndex + 1;
+                        appended++;
+                    }
+                    continue;
+                }
+
+                // ── 后续仍有已落库消息时，按锚点插入而不是追加到末尾 ──
+                //     对账扫描游标只能前进，不能因某条脱节消息补写而越过后面尚未核对的现有条目。
+                //     否则本次请求余下消息都会被误判为缺失并重复写入，且下一轮会复制更长的尾巴。
+                int insertionAnchor = FindNextMatchingAnchor(
+                    sentMessages,
+                    i + 1,
+                    cursor,
+                    entryLimit);
+
+                // tool 结果写入历史前必须确实属于插入点之前紧邻的 assistant(tool_calls) 声明链。
+                // 对账失配时宁可拒绝补写，也不能把旧工具结果追加到 user/重复声明之后。
+                int toolDeclarationBoundary = insertionAnchor >= 0 ? insertionAnchor : _entries.Count;
+                if (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
+                    && !HasActiveToolCallDeclaration(msg.ToolCallId, toolDeclarationBoundary))
+                {
+                    Logger.Warn(
+                        $"[ContextManager] 对账拒绝补写错序 tool 消息: tool_call_id={msg.ToolCallId ?? "<null>"}");
+                    continue;
+                }
+
+                if (insertionAnchor >= 0)
+                {
+                    if (TryCreateEntry(out var anchoredEntry,
+                        Role: msg.Role,
+                        Content: msg.Content,
+                        MultimodalContent: CloneContentParts(msg.MultimodalContent),
+                        ReasoningContent: msg.ReasoningContent,
+                        ToolCalls: CloneToolCalls(msg.ToolCalls),
+                        HasToolCalls: msg.ToolCalls is { Count: > 0 },
+                        ToolCallId: msg.ToolCallId,
+                        Name: msg.Name,
+                        TurnIndex: currentTurn,
+                        IsVolatileSnapshot: isVolatile,
+                        Replay: !isTailSystem))
+                    {
+                        // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，因此不传增量
+                        _history.InsertEntry(insertionAnchor, anchoredEntry!);
+                        entryLimit++;
+                        cursor = insertionAnchor + 1;
                         appended++;
                     }
                     continue;
@@ -1567,6 +1603,54 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
 
             return appended;
+        }
+
+        /// <summary>
+        /// 判断发送消息是否有可供对账落库的正文或工具结构。
+        /// </summary>
+        private static bool HasMessageBody(ChatApiMessage msg)
+        {
+            return !string.IsNullOrWhiteSpace(msg.Content)
+                || msg.MultimodalContent is { Count: > 0 }
+                || msg.ToolCalls is { Count: > 0 }
+                || (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(msg.ToolCallId));
+        }
+
+        /// <summary>
+        /// 从发送列表当前位置向后查找第一个能在历史中命中的条目，作为脱节消息的插入锚点。
+        /// </summary>
+        /// <param name="sentMessages">本次实际发送的完整消息列表。</param>
+        /// <param name="startSentIndex">从该发送消息下标（含）开始向后查找。</param>
+        /// <param name="fromEntryIndex">历史扫描起始下标。</param>
+        /// <param name="entryLimit">参与匹配的历史上界（不含）。</param>
+        /// <returns>命中条目下标；后续已无已落库消息时返回 -1。</returns>
+        private int FindNextMatchingAnchor(
+            IReadOnlyList<ChatApiMessage> sentMessages,
+            int startSentIndex,
+            int fromEntryIndex,
+            int entryLimit)
+        {
+            for (int sentIndex = startSentIndex; sentIndex < sentMessages.Count; sentIndex++)
+            {
+                var candidate = sentMessages[sentIndex];
+                if (candidate == null
+                    || string.IsNullOrEmpty(candidate.Role)
+                    || !HasMessageBody(candidate))
+                {
+                    continue;
+                }
+
+                int matched = FindMatchingEntryIndex(
+                    candidate,
+                    fromEntryIndex,
+                    entryLimit,
+                    out _);
+                if (matched >= 0)
+                    return matched;
+            }
+
+            return -1;
         }
 
         #region Core API — 轮次工具循环折叠
@@ -2057,16 +2141,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 判断 tool_call_id 是否属于当前紧邻的 assistant(tool_calls) 声明链。
+        /// 判断 tool_call_id 是否属于指定插入位置之前紧邻的 assistant(tool_calls) 声明链。
         /// 非重放条目不进入 API 历史，扫描时跳过；遇到 tool 继续向前，
         /// 遇到第一条可重放的 assistant 时只认其声明的 ID，遇到其他角色即判定为孤立。
         /// </summary>
-        private bool HasActiveToolCallDeclaration(string? toolCallId)
+        /// <param name="toolCallId">待校验的工具调用 ID。</param>
+        /// <param name="beforeIndexExclusive">向前扫描的边界（不含）；尾追加时传 <c>_entries.Count</c>。</param>
+        private bool HasActiveToolCallDeclaration(string? toolCallId, int beforeIndexExclusive)
         {
             if (string.IsNullOrEmpty(toolCallId))
                 return false;
 
-            for (int i = _entries.Count - 1; i >= 0; i--)
+            int startIndex = Math.Min(beforeIndexExclusive, _entries.Count) - 1;
+            for (int i = startIndex; i >= 0; i--)
             {
                 var entry = _entries[i];
                 if (entry == null || !entry.Replay)
