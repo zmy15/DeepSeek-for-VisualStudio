@@ -22,21 +22,6 @@ namespace DeepSeek_v4_for_VisualStudio.Models
     }
 
     /// <summary>
-    /// 任务规模分类：用于决定走 Plan Agent（大型）还是 Edit Agent 直接处理（中小型）。
-    /// </summary>
-    public enum TaskSize
-    {
-        /// <summary>小任务：单文件、简单修改（如改配置、修一行 bug）</summary>
-        Small,
-
-        /// <summary>中任务：跨 2-5 个文件、非结构性改动；多步计划由 Ask 的 editSteps 提供</summary>
-        Medium,
-
-        /// <summary>大任务：新功能、跨模块重构、架构变更</summary>
-        Large,
-    }
-
-    /// <summary>
     /// 计划来源：区分计划是由 Plan Agent 产出还是 Edit Agent 自拆分。
     /// </summary>
     public enum PlanSource

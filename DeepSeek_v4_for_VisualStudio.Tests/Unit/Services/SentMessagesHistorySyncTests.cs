@@ -104,13 +104,120 @@ public class SentMessagesHistorySyncTests
 
         // 真实用户轮次在落库时已写入「本轮用户需求」前缀，故只有任务提示属于脱节内容。
         // 任务提示与末条 user 同角色，写入侧会合并而非新增条目，因此补写数为 0——但内容不得丢失。
-        mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "同角色的脱节内容应合并进末条 user，而不是新增条目");
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(1,
+            "当前任务目标属于轮内注入，必须与真实用户原文保持为两条独立 user");
 
         var rebuilt = mgr.BuildApiMessages();
-        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("[当前任务目标] Edit 步骤提示"))
-            .Should().Be(1, "合并后的内容必须仍在历史里");
+        rebuilt.Count(m => m.Role == "user" && m.Content == "[当前任务目标] Edit 步骤提示")
+            .Should().Be(1, "轮内注入必须以独立消息保留");
 
         mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "重复对账不得重复写入");
+    }
+
+    [Fact]
+    public void Sync_MissingMessageBeforeExistingTail_InsertsAtAnchorWithoutCascade()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        var round1Calls = new List<ToolCall> { Call("call_round_1") };
+        mgr.AddAssistantMessage("第一轮工具调用", null, round1Calls);
+        mgr.AddToolResult("call_round_1", "read_file", "r1");
+
+        var sent = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            Msg("user", "[当前任务目标] Edit 步骤提示"),
+            new ChatApiMessage
+            {
+                Role = "assistant",
+                Content = "第一轮工具调用",
+                ToolCalls = round1Calls,
+            },
+            new ChatApiMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_round_1",
+                Name = "read_file",
+                Content = "r1",
+            });
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(1,
+            "只应补写发送列表中缺失的步骤提示，不能把后面的已落库工具链再补一份");
+
+        var full = mgr.GetFullContext();
+        full.Count(m => m.Role == "assistant" && m.Content == "第一轮工具调用")
+            .Should().Be(1, "已存在且位于脱节消息之后的历史消息不得被级联复制");
+        full.Count(m => m.Role == "tool" && m.ToolCallId == "call_round_1")
+            .Should().Be(1, "后续工具结果不得被级联复制");
+
+        int stepPromptIndex = full.FindIndex(m =>
+            m.Role == "user" && m.Content == "[当前任务目标] Edit 步骤提示");
+        int assistantIndex = full.FindIndex(m =>
+            m.Role == "assistant" && m.Content == "第一轮工具调用");
+        stepPromptIndex.Should().BeGreaterThanOrEqualTo(0);
+        stepPromptIndex.Should().BeLessThan(assistantIndex,
+            "缺失消息必须插到后续已存在消息之前，以保持发送顺序");
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0, "修复后重复对账必须保持幂等");
+
+        var round2Calls = new List<ToolCall> { Call("call_round_2") };
+        mgr.AddAssistantMessage("第二轮工具调用", null, round2Calls);
+        mgr.AddToolResult("call_round_2", "read_file", "r2");
+        sent.Add(new ChatApiMessage
+        {
+            Role = "assistant",
+            Content = "第二轮工具调用",
+            ToolCalls = round2Calls,
+        });
+        sent.Add(new ChatApiMessage
+        {
+            Role = "tool",
+            ToolCallId = "call_round_2",
+            Name = "read_file",
+            Content = "r2",
+        });
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0,
+            "下一轮工具调用只新增 2 条已落库消息，对账不得再复制整段尾巴");
+    }
+
+    [Fact]
+    public void Sync_MissingToolChainBeforeExistingTail_InsertsInOrder()
+    {
+        var mgr = new ConversationContextManager();
+        mgr.AddUserMessage("原始提问");
+        mgr.AddAssistantMessage("已落库的后续回复");
+
+        var missingCalls = new List<ToolCall> { Call("call_missing") };
+        var sent = RequestWith(mgr,
+            Msg("user", "[本轮用户需求] 原始提问"),
+            new ChatApiMessage
+            {
+                Role = "assistant",
+                Content = "缺失的 assistant 声明",
+                ToolCalls = missingCalls,
+            },
+            new ChatApiMessage
+            {
+                Role = "tool",
+                ToolCallId = "call_missing",
+                Name = "read_file",
+                Content = "missing result",
+            },
+            Msg("assistant", "已落库的后续回复"));
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(2,
+            "缺失的 assistant 声明与其工具结果都应补写");
+
+        var full = mgr.GetFullContext();
+        full.FindIndex(m => m.Role == "assistant" && m.Content == "缺失的 assistant 声明")
+            .Should().BeGreaterThanOrEqualTo(0);
+        full.FindIndex(m => m.Role == "tool" && m.ToolCallId == "call_missing")
+            .Should().Be(full.FindIndex(m => m.Role == "assistant" && m.Content == "缺失的 assistant 声明") + 1,
+                "工具结果必须紧跟声明它的 assistant");
+        full.FindIndex(m => m.Role == "assistant" && m.Content == "已落库的后续回复")
+            .Should().BeGreaterThan(full.FindIndex(m => m.Role == "tool" && m.ToolCallId == "call_missing"));
+
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(0);
     }
 
     [Fact]
@@ -204,12 +311,12 @@ public class SentMessagesHistorySyncTests
     }
 
     /// <summary>
-    /// 回归：连续注入的步骤清单与任务目标会被写时合并成一条历史 user，
-    /// 下一轮请求仍按两条独立 user 发送。对账必须识别合并条目里的每个原始段，
-    /// 否则整段历史会被重复补写，并把后补的 tool 结果排到声明之前，最终触发 HTTP 400。
+    /// 回归：步骤清单与当前任务目标在同一步骤首轮请求中是两条独立 user。
+    /// 对账必须原样保留为两条历史条目，不能在步骤推进、从历史重建请求时合并，
+    /// 否则该位置的前缀会从“步骤清单”变成“步骤清单 + 任务目标”，导致 Prefix Cache 从该处断裂。
     /// </summary>
     [Fact]
-    public void Sync_MergedInjectedUsersFollowedByToolRounds_DoesNotDuplicateOrMisorderHistory()
+    public void Sync_InjectedUsersFollowedByToolRounds_StaySeparateAndPreservePrefix()
     {
         var mgr = new ConversationContextManager();
         mgr.AddUserMessage("原始提问");
@@ -225,8 +332,8 @@ public class SentMessagesHistorySyncTests
         sent.Add(Msg("user", "[当前任务目标] 步骤 1/2"));
         sent.Add(Msg("system", "Edit 模式尾部指令"));
 
-        mgr.SyncSentMessagesToHistory(sent).Should().Be(2,
-            "步骤清单首次落库，任务目标与上一条 user 写时合并，尾部 system 只登记");
+        mgr.SyncSentMessagesToHistory(sent).Should().Be(3,
+            "步骤清单与任务目标必须各自落库，尾部 system 只登记");
 
         // 第一轮工具调用：assistant 与两条 tool 结果插入尾部 system 之前。
         var round1Calls = new List<ToolCall> { Call("call_r1_a"), Call("call_r1_b") };
@@ -243,7 +350,7 @@ public class SentMessagesHistorySyncTests
         sent.InsertRange(sent.Count - 1, round1Messages);
 
         mgr.SyncSentMessagesToHistory(sent).Should().Be(0,
-            "已落库的 assistant/tool 必须通过合并 user 段继续向前匹配，不能整段重复补写");
+            "已落库的 assistant/tool 必须继续向前匹配，不能整段重复补写");
 
         // 第二轮工具调用继续追加，验证游标没有因上一轮失配而永久跳到列表末尾。
         var round2Calls = new List<ToolCall> { Call("call_r2_a"), Call("call_r2_b") };
@@ -263,8 +370,10 @@ public class SentMessagesHistorySyncTests
             "后续工具轮次也不得因前一次失配而重复进入历史");
 
         var rebuilt = mgr.BuildApiMessages();
-        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("步骤清单 1/2")).Should().Be(1);
-        rebuilt.Count(m => (m.Content ?? string.Empty).Contains("[当前任务目标] 步骤 1/2")).Should().Be(1);
+        rebuilt.Count(m => m.Role == "user" && m.Content == "步骤清单 1/2").Should().Be(1);
+        rebuilt.Count(m => m.Role == "user" && m.Content == "[当前任务目标] 步骤 1/2").Should().Be(1);
+        rebuilt.Should().NotContain(m =>
+            m.Role == "user" && m.Content != null && m.Content.Contains("---"));
         rebuilt.Count(m => m.Content == "第一轮工具调用").Should().Be(1);
         rebuilt.Count(m => m.Content == "第二轮工具调用").Should().Be(1);
         rebuilt.FindAll(m => m.Role == "tool").Select(m => m.ToolCallId)

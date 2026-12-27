@@ -1492,7 +1492,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     {
                         await ResolveSolutionPathAsync();
                         await InitializeSkillsAsync();
-                        LoadInputHistory();  // 加载该项目的历史输入（路径依赖 _solutionPath）
+                        // 输入历史是磁盘/JSON 读取，放后台执行，避免阻塞工具窗口首帧。
+                        await Task.Run(LoadInputHistory);
                         await LoadAndShowAsync();
                     });
 

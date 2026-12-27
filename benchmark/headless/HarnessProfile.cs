@@ -17,7 +17,18 @@ namespace BenchmarkRunner
 
         public int MaxHandoffDepth { get; private set; } = 10;
 
-        public TaskSize PreClassifiedTaskSize { get; private set; } = TaskSize.Small;
+        public int? ContextTokenBudget { get; private set; }
+
+        public bool AutoCompression { get; private set; }
+
+        public bool AutoTurnFold { get; private set; }
+
+        public double CompressionThreshold { get; private set; } = 0.85;
+
+        public double CompressionTargetRatio { get; private set; } = 0.20;
+
+        public double AggressiveCompressionTargetRatio { get; private set; } =
+            0.10;
 
         public bool ThinkingEnabled { get; private set; }
 
@@ -44,10 +55,29 @@ namespace BenchmarkRunner
                     "initial_agent"),
                 AutoFollowHandoffs = ReadBoolean(root, "auto_follow_handoffs", true),
                 MaxHandoffDepth = ReadInteger(root, "max_handoff_depth", 10),
-                PreClassifiedTaskSize = ParseEnum(
-                    ReadString(root, "pre_classified_task_size", "Small"),
-                    TaskSize.Small,
-                    "pre_classified_task_size"),
+                ContextTokenBudget = ReadOptionalInteger(
+                    root,
+                    "context_token_budget"),
+                AutoCompression = ReadBoolean(
+                    root,
+                    "auto_compression",
+                    false),
+                AutoTurnFold = ReadBoolean(
+                    root,
+                    "auto_turn_fold",
+                    false),
+                CompressionThreshold = ReadDouble(
+                    root,
+                    "compression_threshold",
+                    0.85),
+                CompressionTargetRatio = ReadDouble(
+                    root,
+                    "compression_target_ratio",
+                    0.20),
+                AggressiveCompressionTargetRatio = ReadDouble(
+                    root,
+                    "aggressive_compression_target_ratio",
+                    0.10),
                 ThinkingEnabled = ReadBoolean(root, "thinking_enabled", false),
                 ThinkingEffort = ReadString(root, "thinking_effort", "high"),
             };
@@ -55,6 +85,28 @@ namespace BenchmarkRunner
             if (profile.MaxHandoffDepth < 0 || profile.MaxHandoffDepth > 32)
                 throw new InvalidOperationException(
                     "harness profile max_handoff_depth must be between 0 and 32.");
+            if (profile.ContextTokenBudget is <= 0)
+                throw new InvalidOperationException(
+                    "harness profile context_token_budget must be positive.");
+            if (profile.CompressionThreshold <= 0
+                || profile.CompressionThreshold > 1)
+            {
+                throw new InvalidOperationException(
+                    "harness profile compression_threshold must be in (0, 1].");
+            }
+            if (profile.CompressionTargetRatio <= 0
+                || profile.CompressionTargetRatio > 1)
+            {
+                throw new InvalidOperationException(
+                    "harness profile compression_target_ratio must be in (0, 1].");
+            }
+            if (profile.AggressiveCompressionTargetRatio <= 0
+                || profile.AggressiveCompressionTargetRatio > 1)
+            {
+                throw new InvalidOperationException(
+                    "harness profile aggressive_compression_target_ratio "
+                    + "must be in (0, 1].");
+            }
 
             return profile;
         }
@@ -82,6 +134,29 @@ namespace BenchmarkRunner
             return root.TryGetProperty(name, out JsonElement value)
                 && value.ValueKind == JsonValueKind.Number
                 && value.TryGetInt32(out int result)
+                ? result
+                : fallback;
+        }
+
+        private static int? ReadOptionalInteger(
+            JsonElement root,
+            string name)
+        {
+            return root.TryGetProperty(name, out JsonElement value)
+                && value.ValueKind == JsonValueKind.Number
+                && value.TryGetInt32(out int result)
+                ? result
+                : null;
+        }
+
+        private static double ReadDouble(
+            JsonElement root,
+            string name,
+            double fallback)
+        {
+            return root.TryGetProperty(name, out JsonElement value)
+                && value.ValueKind == JsonValueKind.Number
+                && value.TryGetDouble(out double result)
                 ? result
                 : fallback;
         }

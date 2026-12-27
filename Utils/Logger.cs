@@ -76,6 +76,12 @@ namespace DeepSeek_v4_for_VisualStudio.Utils
         private static DateTime _lastCleanupDate = DateTime.MinValue;
         private static bool _logDirectoryEnsured;
 
+        /// <summary>
+        /// 每写入一条格式化日志后触发，供诊断或专项采集使用。
+        /// 订阅方异常不会影响主流程。
+        /// </summary>
+        public static event Action<string>? LogWritten;
+
         // ── 输出窗口写入委托（避免直接引用 IVsOutputWindowPane 导致 Interop 程序集加载）──
         private static readonly object _paneLock = new object();
         private static volatile Action<string>? _outputWindowWriter;
@@ -182,6 +188,16 @@ namespace DeepSeek_v4_for_VisualStudio.Utils
 
             string log = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] [{member}] {message}";
             System.Diagnostics.Debug.WriteLine(log);
+            Action<string>? subscribers = LogWritten;
+            if (subscribers != null)
+            {
+                foreach (Delegate subscriber
+                    in subscribers.GetInvocationList())
+                {
+                    try { ((Action<string>)subscriber)(log); }
+                    catch { /* 日志订阅方失败不影响主流程 */ }
+                }
+            }
 
             // ── VS 输出窗口（通过预编译委托，避免直接引用 IVsOutputWindowPane）──
             if (_writeToOutputWindow)

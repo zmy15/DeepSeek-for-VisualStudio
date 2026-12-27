@@ -36,6 +36,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         string ActiveCustomEndpointId = "",
         string OfficialOcrPurpose = "",
         bool EnableAutoCompression = true,
+        bool EnableTurnFold = true,
         int CompressionThreshold = 85,
         int PreserveRecentTurns = 3,
         int LlmTimeoutSeconds = 300)
@@ -76,6 +77,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                 options.ActiveCustomEndpointId ?? string.Empty,
                 options.OfficialOcrPurpose ?? string.Empty,
                 options.EnableAutoCompression,
+                options.EnableTurnFold,
                 options.CompressionThreshold,
                 options.PreserveRecentTurns,
                 options.LlmTimeoutSeconds);
@@ -98,7 +100,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         bool LayoutChanged,
         bool DeveloperChanged,
         bool CompressionChanged = false,
-        bool LlmTimeoutChanged = false)
+        bool LlmTimeoutChanged = false,
+        bool TurnFoldChanged = false)
     {
         public bool HasChanges =>
             EndpointChanged ||
@@ -113,7 +116,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             LayoutChanged ||
             DeveloperChanged ||
             CompressionChanged ||
-            LlmTimeoutChanged;
+            LlmTimeoutChanged ||
+            TurnFoldChanged;
 
         public static RuntimeSettingsChangeSet All { get; } = new(
             EndpointChanged: true,
@@ -128,7 +132,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             LayoutChanged: true,
             DeveloperChanged: true,
             CompressionChanged: true,
-            LlmTimeoutChanged: true);
+            LlmTimeoutChanged: true,
+            TurnFoldChanged: true);
 
         public static RuntimeSettingsChangeSet Between(
             RuntimeSettingsSnapshot previous,
@@ -150,6 +155,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                 previous.EnableAutoCompression != current.EnableAutoCompression ||
                 previous.CompressionThreshold != current.CompressionThreshold ||
                 previous.PreserveRecentTurns != current.PreserveRecentTurns;
+            bool turnFoldChanged =
+                previous.EnableTurnFold != current.EnableTurnFold;
 
             return new RuntimeSettingsChangeSet(
                 EndpointChanged:
@@ -184,7 +191,8 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
                     previous.EnableEvaluationExport != current.EnableEvaluationExport,
                 CompressionChanged: compressionChanged,
                 LlmTimeoutChanged:
-                    previous.LlmTimeoutSeconds != current.LlmTimeoutSeconds);
+                    previous.LlmTimeoutSeconds != current.LlmTimeoutSeconds,
+                TurnFoldChanged: turnFoldChanged);
         }
 
         private static bool Changed(string left, string right)

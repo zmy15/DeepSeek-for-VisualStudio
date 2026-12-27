@@ -482,16 +482,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     if (TryCompleteCancelledGeneration(streamingCts))
                         return;
 
-                    // ── 预分类任务规模，Large 任务提前路由到 Plan Agent ──
-                    var taskSize = Services.Agents.EditAgent.ClassifyTaskSize(effectiveUserText);
-                    Logger.Info($"[TaskSize] \"{effectiveUserText.Truncate(60)}\" → {taskSize}");
-
                     var routing = explicitRoute ?? new AgentRoutingResult
                     {
                         TargetAgent = AgentType.Ask,
                         Confidence = "high",
-                        NeedsPlanning = taskSize == TaskSize.Large,
-                        TaskSize = taskSize,
+                        NeedsPlanning = false,
                     };
 
                     // ── 上下文感知意图覆盖：当存在待处理计划时的特殊路由 ──

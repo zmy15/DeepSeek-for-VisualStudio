@@ -38,6 +38,14 @@ public class EditAgentTests
         act.Should().Throw<ArgumentNullException>();
     }
 
+    [Fact]
+    public void HeuristicTaskSizeClassification_IsNotPartOfAgentApi()
+    {
+        typeof(EditAgent).GetMethod("ClassifyTaskSize").Should().BeNull();
+        typeof(AgentContext).GetProperty("PreClassifiedTaskSize").Should().BeNull();
+        typeof(AgentRoutingResult).GetProperty("TaskSize").Should().BeNull();
+    }
+
     [Theory]
     [InlineData("", false)]
     [InlineData("   ", false)]

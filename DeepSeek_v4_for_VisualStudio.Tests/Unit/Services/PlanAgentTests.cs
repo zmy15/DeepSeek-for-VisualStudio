@@ -1,5 +1,6 @@
 using DeepSeek_v4_for_VisualStudio.Services.Providers;
 using DeepSeek_v4_for_VisualStudio.Services.Agents;
+using System.IO;
 using System.Text;
 
 namespace DeepSeek_v4_for_VisualStudio.Tests.Unit.Services;
@@ -209,6 +210,29 @@ public class PlanAgentTests
         var result = BuildUnifiedDiscoveryPromptPublic(userMessage, context);
 
         result.Should().Contain("D:\\Code\\MyProject");
+    }
+
+    [Fact]
+    public void ResolveToolWorkspaceRoot_WithSolutionFile_ReturnsParentDirectory()
+    {
+        string workspace = Path.Combine(
+            Path.GetTempPath(),
+            "dsv-plan-root-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        string solutionPath = Path.Combine(workspace, "OrderDesk.slnx");
+        File.WriteAllText(solutionPath, "<Solution />");
+
+        try
+        {
+            var context = new AgentContext { SolutionPath = solutionPath };
+
+            PlanAgent.ResolveToolWorkspaceRoot(context)
+                .Should().Be(Path.GetFullPath(workspace));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
     }
 
     /// <summary>

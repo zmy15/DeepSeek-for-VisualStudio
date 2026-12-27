@@ -306,7 +306,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                     $"autoSkillRouting={changes.AutoSkillRoutingChanged}, ocr={changes.OcrChanged}, " +
                     $"webSearch={changes.WebSearchChanged}, layout={changes.LayoutChanged}, " +
                     $"developer={changes.DeveloperChanged}, compression={changes.CompressionChanged}, " +
-                    $"llmTimeout={changes.LlmTimeoutChanged}");
+                    $"llmTimeout={changes.LlmTimeoutChanged}, turnFold={changes.TurnFoldChanged}");
 
                 ExecuteWithoutCoreControlEvents(() => ApplyRuntimeSettingsChanges(changes));
                 _lastAppliedSettings = current;
@@ -330,6 +330,15 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
             if (changes.CompressionChanged)
                 InitializeContextServices();
+
+            if (changes.TurnFoldChanged)
+            {
+                Logger.Info(
+                    "[Settings] 轮次工具折叠已切换 → "
+                    + ((_options?.EnableTurnFold ?? true)
+                        ? "开启"
+                        : "关闭（保留完整工具历史）"));
+            }
 
             if (changes.LlmTimeoutChanged)
                 _apiService?.UpdateRequestTimeout(_options?.LlmTimeoutSeconds ?? 300);
@@ -510,7 +519,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             try
             {
                 // 从独立的配置文件加载 MCP 服务器配置
-                var mcpConfigs = McpConfigStore.Load();
+                var mcpConfigs = await Task.Run(() => McpConfigStore.Load()).ConfigureAwait(true);
                 var enabledConfigs = mcpConfigs.Where(c => c.Enabled).ToList();
 
                 if (enabledConfigs.Count == 0)
@@ -1281,7 +1290,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
 
         /// <summary>
-        /// 触发代码索引：在后台线程执行，不阻塞 UI。
+        /// 加载当前解决方案的会话并刷新界面。磁盘读取与 JSON 反序列化切到线程池，
+        /// UI 线程只保留控件字段更新、消息同步和 WebView 导航。
+        /// </summary>
         private async Task LoadAndShowAsync()
         {
             var requestedSequence = Interlocked.Increment(ref _loadAndShowSequence);
@@ -1329,16 +1340,22 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _messagesHtml.Clear();
             _lastRenderedMessagesLength = 0;
 
-            // 加载所有会话
-            _sessionsContainer = ChatPersistenceService.LoadSessions(_solutionPath);
+            // 索引、活跃会话和 UI 树都是同步磁盘/JSON 操作，放到线程池执行；
+            // 否则首次打开工具窗口或启动自动恢复时会在 await WebView2 之前直接卡住 UI 线程。
+            string? solutionPath = _solutionPath;
+            var (sessionsContainer, activeSession) = await Task.Run(() =>
+            {
+                var container = ChatPersistenceService.LoadSessions(solutionPath);
+                var active = ResolveActiveSession(container);
+                if (active != null)
+                    ChatPersistenceService.LoadSessionInto(solutionPath, active);
+                return (container, active);
+            }).ConfigureAwait(true);
+            _sessionsContainer = sessionsContainer;
+            _activeSession = activeSession;
 
             // 记录「这份对话属于哪个解决方案」：解决方案事件处理靠它识别「同一解决方案重载」。
-            _boundSolutionPath = _solutionPath;
-
-            // 必须基于刚加载的容器重新选择活跃会话。
-            // 不能沿用上一个解决方案的 _activeSession：文件缺失、损坏或为空容器时，
-            // 旧会话会成为“容器外的幽灵会话”，后续每次保存都写成 0 个会话并覆盖磁盘历史。
-            _activeSession = ResolveActiveSession(_sessionsContainer);
+            _boundSolutionPath = solutionPath;
 
             // 如果没有会话，创建默认会话
             if (_activeSession == null)
@@ -1356,8 +1373,9 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _contextManager.Clear();
             ClearEditTransientState();
 
-            // 统一快照：新格式优先，旧格式惰性迁移（幂等，不回写旧字段）
-            var activeSnapshot = _activeSession.History ?? _activeSession.UpgradeLegacyHistory();
+            // 统一快照：LoadSessionInto 已做旧格式惰性迁移，这里直接取 History；
+            // 仍为 null（空会话）时给一个空快照兜底，后续恢复逻辑无需判空。
+            var activeSnapshot = _activeSession.History ?? new SessionHistorySnapshot();
 
             // 新快照有条目，或存在有效树数据，都算「有数据」。
             // 注意不能再直接读旧字段：改造后保存只写 History，旧字段恒为空。
@@ -1373,21 +1391,45 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 // ── 从快照中的树数据恢复树状结构（UI 展示用）──
                 if (!string.IsNullOrWhiteSpace(activeSnapshot?.TreeDataJson))
                 {
-                    try
+                    string treeDataJson = activeSnapshot!.TreeDataJson!;
+                    ConversationTree? restoredTree = null;
+                    int restoredNodeCount = 0;
+                    string? restoreError = null;
+                    await Task.Run(() =>
                     {
-                        var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
-                            activeSnapshot!.TreeDataJson,
-                            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
-                        if (treeData != null)
+                        try
                         {
-                            _tree = ConversationTree.Deserialize(treeData);
-                            SyncMessagesFromTree();
-                            Logger.Info($"[Tree] LoadConversation 从 TreeData 恢复 (节点数: {treeData.Nodes.Count})");
+                            var treeData = System.Text.Json.JsonSerializer.Deserialize<TreePersistenceData>(
+                                treeDataJson,
+                                new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                            if (treeData != null)
+                            {
+                                restoredTree = ConversationTree.Deserialize(treeData);
+                                restoredNodeCount = treeData.Nodes.Count;
+                            }
                         }
-                    }
-                    catch (Exception ex)
+                        catch (Exception ex)
+                        {
+                            restoreError = ex.Message;
+                        }
+                    }).ConfigureAwait(true);
+
+                    if (restoreError != null)
                     {
-                        Logger.Warn($"[Tree] LoadConversation TreeData 反序列化失败: {ex.Message}");
+                        Logger.Warn($"[Tree] LoadConversation TreeData 反序列化失败: {restoreError}");
+                    }
+                    else if (restoredTree != null)
+                    {
+                        try
+                        {
+                            _tree = restoredTree;
+                            SyncMessagesFromTree();
+                            Logger.Info($"[Tree] LoadConversation 从 TreeData 恢复 (节点数: {restoredNodeCount})");
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warn($"[Tree] LoadConversation TreeData 反序列化失败: {ex.Message}");
+                        }
                     }
                 }
 
@@ -1396,7 +1438,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 {
                     try
                     {
-                        _contextManager.Restore(activeSnapshot);
+                        await Task.Run(() => _contextManager.Restore(activeSnapshot)).ConfigureAwait(true);
                         Logger.Info($"[Context] 从快照恢复上下文成功 ({activeSnapshot.Entries.Count} 条条目, "
                             + $"turnCount={_contextManager.TurnCount}, estimatedTokens={_contextManager.EstimatedTokens})");
 

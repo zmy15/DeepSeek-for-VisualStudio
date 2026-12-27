@@ -35,6 +35,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         internal const int MaxWebView2ZoomPercent = 300;
         internal const int DefaultWebView2ZoomPercent = 100;
         internal const bool DefaultEnableAutoSkillRouting = false;
+        internal const bool DefaultEnableTurnFold = true;
         internal const AppendMessageMode DefaultAppendMessageMode = Models.AppendMessageMode.Queue;
         internal const int DefaultTokenBudgetPercent = ModelTokenLimitService.DefaultBudgetPercent;
         internal const int MinApiMaxRetryCount = 0;
@@ -1273,6 +1274,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             AutoCompleteContinueAfterAccept = true;
             TokenBudget = DefaultTokenBudgetPercent;
             EnableAutoCompression = true;
+            EnableTurnFold = DefaultEnableTurnFold;
             CompressionThreshold = 85;
             PreserveRecentTurns = 3;
             ShowContextStats = true;
@@ -1508,6 +1510,12 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
         [LocalizedDescription("settings.enableAutoCompression.description")]
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
         public bool EnableAutoCompression { get; set; } = true;
+
+        [LocalizedCategory("settings.category.context")]
+        [LocalizedDisplayName("settings.enableTurnFold.displayName")]
+        [LocalizedDescription("settings.enableTurnFold.description")]
+        [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
+        public bool EnableTurnFold { get; set; } = DefaultEnableTurnFold;
 
         [LocalizedCategory("settings.category.context")]
         [LocalizedDisplayName("settings.compressionThreshold.displayName")]

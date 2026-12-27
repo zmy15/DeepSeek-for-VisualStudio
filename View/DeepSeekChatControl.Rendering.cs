@@ -365,6 +365,8 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 导致仅凭一次未经确认的异常就误触发重挂控件。
             if (e.NewValue is not bool visible || !visible)
             {
+                // 面板隐藏是「最后一次保存」：控件仍在内存但可能长期不再保存，主动落盘一次
+                SaveSessionOnPanelHidden();
                 return;
             }
 
@@ -372,6 +374,40 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 ScheduleWebViewRestoreAfterReload();
 
             ScheduleCompositionHealthCheck();
+        }
+
+        /// <summary>上一次「面板隐藏自动保存」的时间戳，用于抑制两个可见性入口的重复保存。</summary>
+        private DateTime _lastPanelHiddenSaveUtc = DateTime.MinValue;
+
+        /// <summary>
+        /// 面板转为不可见时主动保存一次。
+        /// <para>
+        /// 兜底保存此前只在 <c>Dispose</c> 中发生，但用户把工具窗切走/关闭后 VS 仍运行，
+        /// 控件不会释放，这期间修改的树快照、LastActiveAt、累计用量都不会落盘。
+        /// </para>
+        /// </summary>
+        private void SaveSessionOnPanelHidden()
+        {
+            if (_disposed)
+                return;
+
+            // 宿主与 WebView 的隐藏事件总是成对触发，1 秒内只保存一次，避免重复整树序列化
+            DateTime now = DateTime.UtcNow;
+            if ((now - _lastPanelHiddenSaveUtc).TotalSeconds < 1)
+                return;
+            _lastPanelHiddenSaveUtc = now;
+
+            try
+            {
+                // 草稿与活跃会话一起存：两者都只存在于内存，隐藏后可能再无保存时机
+                SaveActiveSessionInputDraft();
+                SaveCurrentSession();
+            }
+            catch (Exception ex)
+            {
+                // 隐藏是后台时机，保存失败不能打断可见性处理流程
+                Logger.Warn($"[会话] 面板隐藏时保存失败: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -388,6 +424,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             // 与控件侧一致：隐藏时清零停摆计数，避免跨隐藏前后累加导致误判
             if (e.NewValue is not bool visible || !visible)
             {
+                SaveSessionOnPanelHidden();
                 return;
             }
 

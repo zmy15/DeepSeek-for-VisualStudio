@@ -20,6 +20,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
         private const string UnsavedKey = "_unsaved";
 
+        /// <summary>解决方案会话目录内的索引文件名。</summary>
+        public const string IndexFileName = "index.json";
+
+        /// <summary>单个会话主数据文件的后缀。</summary>
+        public const string SessionFileExtension = ".json";
+
+        /// <summary>单个会话 UI 树文件的后缀。</summary>
+        public const string SessionUiFileExtension = ".ui.json";
+
+        /// <summary>旧单文件迁移后保留的备份后缀。</summary>
+        public const string LegacyBackupSuffix = ".bak";
+
         /// <summary>%LocalAppData%\DeepSeekVS</summary>
         public static string RootDirectory => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -57,10 +69,92 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         public static string ProjectFilePath(string baseDirectory, string? solutionPath)
             => Path.Combine(baseDirectory, ProjectKey(solutionPath) + ".json");
 
+        /// <summary>
+        /// 某个解决方案的会话目录（目录布局下的根，内含 index.json 与各会话文件）。
+        /// </summary>
+        /// <param name="baseDirectory">会话根目录，通常为 <see cref="ConversationsDirectory"/>。</param>
+        /// <param name="solutionPath">解决方案路径；为空白时对应未保存解决方案。</param>
+        /// <returns>该解决方案的会话目录绝对路径。</returns>
+        public static string ProjectDirectory(string baseDirectory, string? solutionPath)
+            => Path.Combine(baseDirectory, ProjectKey(solutionPath));
+
+        /// <summary>
+        /// 会话目录内索引文件的完整路径。
+        /// </summary>
+        /// <param name="projectDirectory">会话目录，通常由 <see cref="ProjectDirectory"/> 得到。</param>
+        /// <returns>index.json 的绝对路径。</returns>
+        public static string IndexFilePath(string projectDirectory)
+            => Path.Combine(projectDirectory, IndexFileName);
+
+        /// <summary>
+        /// 单个会话主数据文件（元数据 + 历史快照）的完整路径。
+        /// </summary>
+        /// <param name="projectDirectory">会话目录。</param>
+        /// <param name="sessionId">会话 Id，用作文件名主体。</param>
+        /// <returns>会话文件的绝对路径。</returns>
+        /// <exception cref="ArgumentException"><paramref name="sessionId"/> 为空或空白。</exception>
+        public static string SessionFilePath(string projectDirectory, string sessionId)
+        {
+            // 空 Id 会退化成 ".json" 这种无名文件，宁可尽早失败也不写脏文件
+            if (string.IsNullOrWhiteSpace(sessionId))
+                throw new ArgumentException("会话 Id 不能为空", nameof(sessionId));
+
+            return Path.Combine(projectDirectory, sessionId + SessionFileExtension);
+        }
+
+        /// <summary>
+        /// 单个会话 UI 树文件的完整路径。
+        /// </summary>
+        /// <param name="projectDirectory">会话目录。</param>
+        /// <param name="sessionId">会话 Id，用作文件名主体。</param>
+        /// <returns>会话 UI 文件的绝对路径。</returns>
+        /// <exception cref="ArgumentException"><paramref name="sessionId"/> 为空或空白。</exception>
+        public static string SessionUiFilePath(string projectDirectory, string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId))
+                throw new ArgumentException("会话 Id 不能为空", nameof(sessionId));
+
+            return Path.Combine(projectDirectory, sessionId + SessionUiFileExtension);
+        }
+
+        /// <summary>
+        /// 旧单文件迁移完成后保留的备份路径（原路径 + <see cref="LegacyBackupSuffix"/>）。
+        /// </summary>
+        /// <param name="filePath">旧文件的原始路径。</param>
+        /// <returns>备份文件路径。</returns>
+        public static string LegacyBackupPath(string filePath)
+            => filePath + LegacyBackupSuffix;
+
+        /// <summary>
+        /// 输入区草稿根目录。刻意与会话目录 <see cref="ConversationsDirectory"/> 分开，
+        /// 避免草稿文件被会话文件枚举/迁移逻辑误当成会话数据读取。
+        /// </summary>
+        public static string DraftsDirectory => Path.Combine(RootDirectory, "drafts");
+
+        /// <summary>某个解决方案的草稿目录（必要时可交给 Directory.CreateDirectory）。</summary>
+        /// <param name="solutionPath">解决方案路径；为空白时对应未保存解决方案。</param>
+        public static string DraftDirectory(string? solutionPath)
+            => Path.Combine(DraftsDirectory, ProjectKey(solutionPath));
+
+        /// <summary>
+        /// 单个会话的草稿文件完整路径（<c>草稿目录\{sessionId}.draft.json</c>）。
+        /// </summary>
+        /// <param name="draftDirectory">草稿目录，通常由 <see cref="DraftDirectory"/> 得到。</param>
+        /// <param name="sessionId">会话 Id，用作文件名主体。</param>
+        /// <returns>草稿文件的绝对路径。</returns>
+        /// <exception cref="ArgumentException"><paramref name="sessionId"/> 为空或空白。</exception>
+        public static string DraftFilePath(string draftDirectory, string sessionId)
+        {
+            // 空 Id 会退化成 ".draft.json" 这种无名文件，宁可尽早失败也不写脏文件
+            if (string.IsNullOrWhiteSpace(sessionId))
+                throw new ArgumentException("会话 Id 不能为空", nameof(sessionId));
+
+            return Path.Combine(draftDirectory, sessionId + ".draft.json");
+        }
+
         /// <summary>某个解决方案的计划目录（必要时可交给 Directory.CreateDirectory）。</summary>
         public static string PlanDirectory(string? solutionPath)
             => Path.Combine(PlansDirectory, ProjectKey(solutionPath));
-
         /// <summary>某个解决方案的 plan.md 路径。</summary>
         public static string PlanFilePath(string? solutionPath)
             => Path.Combine(PlanDirectory(solutionPath), "plan.md");

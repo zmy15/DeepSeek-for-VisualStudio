@@ -126,12 +126,16 @@ namespace BenchmarkRunner
             }
         }
 
-        private static bool IsBuildOrTestCommand(string command)
+        internal static bool IsBuildOrTestCommand(string? command)
         {
-            string normalized = command.Trim().ToLowerInvariant();
+            string normalized = (command ?? string.Empty)
+                .Trim()
+                .ToLowerInvariant();
             string[] markers =
             {
                 "dotnet build", "dotnet test", "dotnet msbuild",
+                "dotnet publish", "dotnet restore", "dotnet pack",
+                "dotnet run",
                 "msbuild", "cmake --build", "ctest", "ninja",
                 "g++ ", "gcc ", "clang", "cl ", "make ",
             };

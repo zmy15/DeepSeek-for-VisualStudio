@@ -66,6 +66,8 @@
   "DeepSeek.Chat.settings.restoreDefaults.displayName": "恢复默认设置",
   "DeepSeek.Chat.settings.enableAutoCompression.description": "当上下文接近 Token 预算时，自动将早期对话压缩为摘要，\n而非直接删除旧消息。关闭后回退到旧的截断行为。",
   "DeepSeek.Chat.settings.enableAutoCompression.displayName": "启用自动压缩",
+  "DeepSeek.Chat.settings.enableTurnFold.description": "开启后，每轮结束时调用模型把工具调用与中间过程整理成一条独立的 system 摘要，再用于后续上下文，适合降低长会话 Token。关闭后保留完整工具调用、工具结果和思考记录，不额外发起折叠请求；上下文更完整，但 Token 消耗更高。默认开启。",
+  "DeepSeek.Chat.settings.enableTurnFold.displayName": "启用轮次工具折叠",
   "DeepSeek.Chat.settings.enableIdeContextInjection.description": "每条消息发送时，将当前活动文件、光标位置、选中代码与当前文件的错误/警告摘要自动提供给 AI（注入为易变上下文，不影响缓存命中）。深度查询仍可通过 get_errors 等工具完成。",
   "DeepSeek.Chat.settings.enableIdeContextInjection.displayName": "注入编辑器上下文",
   "DeepSeek.Chat.settings.enableRag.description": "启用检索增强生成（RAG），在对话前自动从知识库检索相关文档。\n需要配置 RAG 提供者（如本地向量数据库）。",

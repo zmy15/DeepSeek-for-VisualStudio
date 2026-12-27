@@ -35,7 +35,7 @@
 |---|---|---|
 | `AskAgent` | `Services/Agents/AskAgent.cs` | :23 |
 | `PlanAgent` | `Services/Agents/PlanAgent.cs` | :28 |
-| `EditAgent` | `Services/Agents/EditAgent.cs` + `EditAgent.AutoSplit.cs` | :31 |
+| `EditAgent` | `Services/Agents/EditAgent.cs` | :31 |
 | `BuildAgent` | `Services/Agents/BuildAgent.cs` | :30 |
 | `ExploreAgent` | `Services/Agents/ExploreAgent.cs` | :29 |
 

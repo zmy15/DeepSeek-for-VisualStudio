@@ -229,25 +229,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services.Agents
             }
             else
             {
-                // ── 使用首次路由时预分类的 TaskSize，避免对 handoff 长消息重复分类 ──
-                var taskSize = context.PreClassifiedTaskSize;
-                AddLog("INFO", string.Format(LocalizationService.Instance["agent.log.editTaskSize"], taskSize));
-
-                if (taskSize == TaskSize.Large)
-                {
-                    if (context.IsExplicitRoute)
-                    {
-                        // 用户显式 @edit 时尊重其选择，直接按单步执行，不由 Edit 自行拆分。
-                        AddLog("INFO", LocalizationService.Instance["agent.log.editExplicitRouteSkipHandoff"]);
-                    }
-                    else
-                    {
-                        // ── Large 任务：移交 Plan Agent 进行深入规划 ──
-                        AddLog("INFO", LocalizationService.Instance["agent.log.editLargeTaskHandoff"]);
-                        return BuildLargeTaskHandoffResult(userMessage);
-                    }
-                }
-
                 // 多步骤计划统一由 Ask 在 request_handoff.editSteps 中提供；
                 // Edit 不再调用模型自行拆分，没有 editSteps 时按单步执行。
                 AddLog("INFO", LocalizationService.Instance["agent.log.editNoPlan"]);

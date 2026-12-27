@@ -52,7 +52,19 @@ public class ApiDebugDumpServiceTests : IDisposable
             ApiDebugDumpService.AppendResponseLine(scope, "data: [DONE]");
             ApiDebugDumpService.WriteSummary(scope, "outcome=stream-done\ncacheHitTokens=100");
 
-            File.ReadAllText(scope.RequestPath!).Should().Be(requestJson);
+            string storedRequest = File.ReadAllText(scope.RequestPath!);
+            storedRequest.Should().Contain("\n");
+            using (var requestDocument = System.Text.Json.JsonDocument.Parse(storedRequest))
+            {
+                requestDocument.RootElement
+                    .GetProperty("model")
+                    .GetString()
+                    .Should().Be("deepseek-chat");
+                requestDocument.RootElement
+                    .GetProperty("stream")
+                    .GetBoolean()
+                    .Should().BeTrue();
+            }
 
             string response = File.ReadAllText(scope.ResponsePath!);
             response.Should().Contain("data: {\"choices\":[]}");
@@ -173,6 +185,8 @@ public class ApiDebugDumpServiceTests : IDisposable
             "{\"messages\":[{\"role\":\"user\",\"content\":\"\\u4f60\\u597d\\u0022\\u4e16\\u754c\"}]}");
 
         prepared.Should().Contain("你好");
+        prepared.Should().Contain("\n  \"messages\"");
+        prepared.Should().Contain("\n");
         using var document = System.Text.Json.JsonDocument.Parse(prepared);
         document.RootElement
             .GetProperty("messages")[0]

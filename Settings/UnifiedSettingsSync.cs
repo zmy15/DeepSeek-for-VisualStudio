@@ -66,6 +66,7 @@ namespace DeepSeek_v4_for_VisualStudio.Settings
             (CategoryPrefix + "deepseekIdeContext", p => p.EnableIdeContextInjection, (p, v) => p.EnableIdeContextInjection = (bool)v!),
             (CategoryPrefix + "deepseekTelemetryExport", p => p.EnableTelemetryExport, (p, v) => p.EnableTelemetryExport = (bool)v!),
             (CategoryPrefix + "deepseekAutoCompression", p => p.EnableAutoCompression, (p, v) => p.EnableAutoCompression = (bool)v!),
+            (CategoryPrefix + "deepseekEnableTurnFold", p => p.EnableTurnFold, (p, v) => p.EnableTurnFold = (bool)v!),
             (CategoryPrefix + "deepseekTokenBudget", p => p.TokenBudget, (p, v) => p.TokenBudget = (int)v!),
             (CategoryPrefix + "deepseekCompressionThreshold", p => p.CompressionThreshold, (p, v) => p.CompressionThreshold = (int)v!),
             (CategoryPrefix + "deepseekPreserveRecentTurns", p => p.PreserveRecentTurns, (p, v) => p.PreserveRecentTurns = (int)v!),

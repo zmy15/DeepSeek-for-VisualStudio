@@ -127,4 +127,29 @@ public class ContextWriteInvariantsTests
         assistants[0].ToolCalls.Should().HaveCount(2, "合并时必须取 tool_calls 并集");
         messages.Count(m => m.Role == "tool").Should().Be(2, "两个 tool 结果都应保留，不因合并变孤儿");
     }
+
+    /// <summary>
+    /// 步骤清单与当前任务目标是两条独立的轮内注入 user；恢复会话时不得重新合并，
+    /// 否则下一步从历史重建请求会改变该段前缀并打断缓存。
+    /// </summary>
+    [Fact]
+    public void RestoreFullContext_PreservesSeparateTurnInjectionUsers()
+    {
+        var manager = new ConversationContextManager();
+        var legacy = new List<ChatApiMessage>
+        {
+            new() { Role = "user", Content = "原始提问" },
+            new() { Role = "user", Content = "步骤清单 1/2" },
+            new() { Role = "user", Content = "[当前任务目标] 步骤 1/2" },
+        };
+
+        manager.RestoreFullContext(legacy);
+
+        var users = manager.BuildApiMessages().Where(m => m.Role == "user").ToList();
+        users.Should().HaveCount(3);
+        users.Select(m => m.Content).Should().Equal(
+            "原始提问",
+            "步骤清单 1/2",
+            "[当前任务目标] 步骤 1/2");
+    }
 }

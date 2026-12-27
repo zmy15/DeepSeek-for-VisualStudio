@@ -27,7 +27,7 @@
 |---|---------|-----------|------|
 | A1 | UI 为 WinUI，存在流式刷新性能问题，是第一优先级 | UI 为 **WPF + WebView2**，流式已是双端缓冲架构（见 §3.1） | 报告第一优先级基本已完成，降级为"补指标验证" |
 | A2 | 编辑为整文件覆盖，缺 Patch 与版本检查 | 已有 6 种结构化编辑工具 + 四级匹配 + Healing + 快照版本 Preflight（见 §3.5/3.6） | 报告第八/九节为"维持性工作"，无需新建 |
-| A3 | Agent Runtime 处于简单 Tool Loop，Planner/MultiAgent 应暂缓 | Ask/Explore/Plan/Edit/Edit.AutoSplit/Build 六个 Agent + Handoff + runSubagent + PlanBuildOutcomeReconciler 均已存在 | 该建议方向正确但对象错位；实际风险是 View 层编排过重（见 §3.2） |
+| A3 | Agent Runtime 处于简单 Tool Loop，Planner/MultiAgent 应暂缓 | Ask/Explore/Plan/Edit/Build 五个 Agent + Handoff + runSubagent + PlanBuildOutcomeReconciler 均已存在 | 该建议方向正确但对象错位；实际风险是 View 层编排过重（见 §3.2） |
 
 **结论：不应照搬报告的执行顺序，应以第 5 节的重排路线为准。**
 

@@ -46,6 +46,7 @@ public class UnifiedSettingsCoverageTests
         (nameof(DeepSeekOptionsPage.AutoCompleteContinueAfterAccept), "deepseekAutoCompleteContinueAfterAccept"),
         (nameof(DeepSeekOptionsPage.TokenBudget), "deepseekTokenBudget"),
         (nameof(DeepSeekOptionsPage.EnableAutoCompression), "deepseekAutoCompression"),
+        (nameof(DeepSeekOptionsPage.EnableTurnFold), "deepseekEnableTurnFold"),
         (nameof(DeepSeekOptionsPage.CompressionThreshold), "deepseekCompressionThreshold"),
         (nameof(DeepSeekOptionsPage.PreserveRecentTurns), "deepseekPreserveRecentTurns"),
         (nameof(DeepSeekOptionsPage.ShowContextStats), "deepseekContextStats"),
@@ -80,7 +81,7 @@ public class UnifiedSettingsCoverageTests
         var declaredIds = GetDeclaredSettingIds();
         var boundMonikers = GetBoundMonikers();
 
-        declaredIds.Should().HaveCount(53);
+        declaredIds.Should().HaveCount(54);
         foreach (var guideSettingId in GuideSettingIds)
             declaredIds.Should().Contain(guideSettingId);
 
@@ -88,8 +89,8 @@ public class UnifiedSettingsCoverageTests
             .Where(id => !GuideSettingIds.Contains(id, StringComparer.Ordinal))
             .ToList();
 
-        synchronizedIds.Should().HaveCount(47);
-        boundMonikers.Should().HaveCount(47);
+        synchronizedIds.Should().HaveCount(48);
+        boundMonikers.Should().HaveCount(48);
         declaredIds.GroupBy(id => id, StringComparer.Ordinal).Should().OnlyContain(group => group.Count() == 1);
         boundMonikers.GroupBy(id => id, StringComparer.Ordinal).Should().OnlyContain(group => group.Count() == 1);
 
@@ -103,7 +104,7 @@ public class UnifiedSettingsCoverageTests
     [Fact]
     public void UnifiedSettings_CoverLegacyNonSensitiveOptions()
     {
-        ExpectedCoverage.Should().HaveCount(47);
+        ExpectedCoverage.Should().HaveCount(48);
 
         var optionProperties = typeof(DeepSeekOptionsPage)
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
@@ -132,6 +133,12 @@ public class UnifiedSettingsCoverageTests
     {
         DeepSeekOptionsPage.DefaultAppendMessageMode.Should().Be(
             DeepSeek_v4_for_VisualStudio.Models.AppendMessageMode.Queue);
+    }
+
+    [Fact]
+    public void EnableTurnFold_DefaultsToEnabled()
+    {
+        DeepSeekOptionsPage.DefaultEnableTurnFold.Should().BeTrue();
     }
 
     [Fact]

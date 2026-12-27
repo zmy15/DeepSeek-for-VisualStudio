@@ -530,7 +530,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
             bool Replay = true,
-            ContextEntryKind Kind = ContextEntryKind.Unknown)
+            ContextEntryKind Kind = ContextEntryKind.Unknown,
+            bool PreserveOnFold = false)
         {
             return new ContextEntry
             {
@@ -549,6 +550,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex = TurnIndex,
                 IsVolatileSnapshot = IsVolatileSnapshot,
                 Replay = Replay,
+                PreserveOnFold = PreserveOnFold,
                 // 未显式指定时在写入侧推断一次：读取侧的折叠/注入判定只消费 Kind，
                 // 不再反复解释内容（哨兵字符串与 UI 文案都会随版本变化）。
                 Kind = Kind != ContextEntryKind.Unknown
@@ -579,6 +581,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="IsVolatileSnapshot">是否为易变上下文快照。</param>
         /// <param name="Replay">是否参与历史重放。</param>
         /// <param name="Kind">条目结构标记；未知时由写入侧按角色与内容推断。</param>
+        /// <param name="PreserveOnFold">同一轮次后续折叠时是否保留该阶段最终输出。</param>
         /// <returns>条目合法并已构造时返回 <c>true</c>；被不变量拒绝时返回 <c>false</c>。</returns>
         private bool TryCreateEntry(out ContextEntry? Entry,
             string Role,
@@ -592,7 +595,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             int TurnIndex = -1,
             bool IsVolatileSnapshot = false,
             bool Replay = true,
-            ContextEntryKind Kind = ContextEntryKind.Unknown)
+            ContextEntryKind Kind = ContextEntryKind.Unknown,
+            bool PreserveOnFold = false)
         {
             Entry = null;
 
@@ -624,7 +628,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 TurnIndex: TurnIndex,
                 IsVolatileSnapshot: IsVolatileSnapshot,
                 Replay: Replay,
-                Kind: Kind);
+                Kind: Kind,
+                PreserveOnFold: PreserveOnFold);
 
             return true;
         }
@@ -651,6 +656,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             if (IsVolatileSnapshot)
                 return ContextEntryKind.VolatileSnapshot;
 
+            string? text = Content;
+            if (string.IsNullOrEmpty(text) && MultimodalContent is { Count: > 0 })
+                text = MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
+            if ((string.Equals(Role, "system", StringComparison.Ordinal)
+                    || string.Equals(Role, "user", StringComparison.Ordinal))
+                && !string.IsNullOrWhiteSpace(text)
+                && text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
+            {
+                return ContextEntryKind.FoldedTurnSummary;
+            }
+
             if (string.Equals(Role, "assistant", StringComparison.Ordinal))
                 return ContextEntryKind.Assistant;
 
@@ -668,17 +684,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             if (string.Equals(Role, "user", StringComparison.Ordinal))
             {
-                string? text = Content;
-                if (string.IsNullOrEmpty(text) && MultimodalContent is { Count: > 0 })
-                    text = MultimodalContent.FirstOrDefault(p => p.Type == "text")?.Text;
-
                 // 空壳条目由回放构建时统一跳过，不归类
                 if (string.IsNullOrWhiteSpace(text))
                     return ContextEntryKind.Unknown;
-
-                // 折叠总结条目本身不是注入：增量折叠时它已存在且参与回放，必须保留
-                if (text!.Contains(FoldedTurnSummaryPrefix, StringComparison.Ordinal))
-                    return ContextEntryKind.FoldedTurnSummary;
 
                 // 真实用户原文在落库时就带「本轮用户需求」前缀（AddUserMessage 写入），
                 // 无前缀者只能是 Agent 注入的步骤清单/步骤提示/总结指令等。
@@ -923,7 +931,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 && !hasMultimodal
                 && _entries.Count > 0
                 && string.Equals(_entries[_entries.Count - 1].Role, "user", StringComparison.Ordinal)
-                && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 })
+                && _entries[_entries.Count - 1].MultimodalContent is not { Count: > 0 }
+                && _entries[_entries.Count - 1].Kind != ContextEntryKind.TurnInjection
+                && _entries[_entries.Count - 1].Kind != ContextEntryKind.FoldedTurnSummary)
             {
                 var lastUserEntry = _entries[_entries.Count - 1];
                 lastUserEntry.Content = string.IsNullOrWhiteSpace(lastUserEntry.Content)
@@ -961,7 +971,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         /// <param name="content">回复内容</param>
         /// <param name="reasoningContent">思维链内容（思考模式下）</param>
         /// <param name="toolCalls">工具调用列表（可为 null）</param>
+        /// <param name="preserveOnFold">
+        /// 同一用户轮次后续再次折叠时是否保留该 assistant 输出。
+        /// 用于保留 Plan 调整/规划的最终输出，避免进入 Edit 执行后被当作中间过程隐藏。
+        /// </param>
         public void AddAssistantMessage(string? content, string? reasoningContent = null, List<ToolCall>? toolCalls = null)
+            => AddAssistantMessage(content, reasoningContent, toolCalls, preserveOnFold: false);
+
+        /// <inheritdoc cref="AddAssistantMessage(string?, string?, List{ToolCall}?)"/>
+        public void AddAssistantMessage(
+            string? content,
+            string? reasoningContent,
+            List<ToolCall>? toolCalls,
+            bool preserveOnFold)
         {
             // 不裁剪：官方要求思考模式下后续请求继续回传历史 reasoning_content。
             // 落库/落内存时截断会违反该要求，仅做超限告警，便于观察实际体量。
@@ -996,10 +1018,13 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         if (!string.IsNullOrWhiteSpace(content)
                             && string.Equals(last.Content, content, StringComparison.Ordinal))
                         {
+                            last.PreserveOnFold = last.PreserveOnFold || preserveOnFold;
                             if (!string.IsNullOrWhiteSpace(reasoningContent))
                                 last.ReasoningContent = reasoningContent;
                             return;
                         }
+
+                        last.PreserveOnFold = last.PreserveOnFold || preserveOnFold;
 
                         // 合并文本内容到前条 assistant
                         if (!string.IsNullOrWhiteSpace(content))
@@ -1034,7 +1059,8 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 ReasoningContent: reasoningContent,
                 ToolCalls: toolCalls,
                 HasToolCalls: toolCalls != null && toolCalls.Count > 0,
-                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount))
+                TurnIndex: _currentTurnIndex > 0 ? _currentTurnIndex : TurnCount,
+                PreserveOnFold: preserveOnFold))
             {
                 // 空壳 assistant 不落库：这正是发送前规则 2 原本要清理的消息
                 return;
@@ -1247,7 +1273,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         ///
         /// ── 对账算法 ──
         /// 以「角色 + 内容（assistant 另比 tool_calls id 集合、tool 另比 tool_call_id）」做
-        /// 贪心顺序匹配：为每条已发出消息找到匹配条目即前移；找不到匹配的即为脱节消息，补写为新条目。
+        /// 贪心顺序匹配：为每条已发出消息找到匹配条目即前移；找不到匹配的即为脱节消息。
+        /// 补写前先向后寻找仍能在 <c>_entries</c> 中命中的发送消息：存在后续锚点时就插到该条目之前，
+        /// 不存在时才追加到末尾。这样既维持发送顺序，也不会因游标跳到末尾而把后续历史整段重复补写。
         /// 结构性前缀（稳定 system / 动态块）不参与条目匹配，天然被跳过。
         ///
         /// 幂等：同一条消息重复对账不会重复写入（第二次会匹配到已补写的条目）。
@@ -1329,10 +1357,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // ── 空壳消息（无内容、无工具调用）不落库，与 BuildApiMessagesSnapshot 的跳过规则一致 ──
                 //    用 IsNullOrWhiteSpace：仅含空格/换行的占位 user 同样不落库，
                 //    否则会在历史中留下空白 user，干扰同角色合并与轮次统计。
-                bool hasBody = !string.IsNullOrWhiteSpace(msg.Content)
-                    || (msg.MultimodalContent is { Count: > 0 })
-                    || (msg.ToolCalls is { Count: > 0 })
-                    || (msg.Role == "tool" && !string.IsNullOrEmpty(msg.ToolCallId));
+                bool hasBody = HasMessageBody(msg);
                 if (!hasBody)
                     continue;
 
@@ -1356,16 +1381,6 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     }
 
                     cursor = matchedWholeEntry ? matched + 1 : matched;
-                    continue;
-                }
-
-                // tool 结果写入历史前必须确实属于当前紧邻的 assistant(tool_calls) 声明链。
-                // 对账失配时宁可拒绝补写，也不能把旧工具结果追加到 user/重复声明之后。
-                if (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
-                    && !HasActiveToolCallDeclaration(msg.ToolCallId))
-                {
-                    Logger.Warn(
-                        $"[ContextManager] 对账拒绝补写错序 tool 消息: tool_call_id={msg.ToolCallId ?? "<null>"}");
                     continue;
                 }
 
@@ -1436,7 +1451,54 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     {
                         // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，因此不传增量
                         _history.InsertEntry(foldedSummaryIndex, foldedTurnEntry!);
-                        cursor = _entries.Count;
+                        // 插入后总结及其后条目整体后移一位。游标停在插入条目之后，
+                        // 后续已存在的历史仍可继续顺序匹配，不能直接跳到末尾。
+                        entryLimit++;
+                        cursor = foldedSummaryIndex + 1;
+                        appended++;
+                    }
+                    continue;
+                }
+
+                // ── 后续仍有已落库消息时，按锚点插入而不是追加到末尾 ──
+                //     对账扫描游标只能前进，不能因某条脱节消息补写而越过后面尚未核对的现有条目。
+                //     否则本次请求余下消息都会被误判为缺失并重复写入，且下一轮会复制更长的尾巴。
+                int insertionAnchor = FindNextMatchingAnchor(
+                    sentMessages,
+                    i + 1,
+                    cursor,
+                    entryLimit);
+
+                // tool 结果写入历史前必须确实属于插入点之前紧邻的 assistant(tool_calls) 声明链。
+                // 对账失配时宁可拒绝补写，也不能把旧工具结果追加到 user/重复声明之后。
+                int toolDeclarationBoundary = insertionAnchor >= 0 ? insertionAnchor : _entries.Count;
+                if (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
+                    && !HasActiveToolCallDeclaration(msg.ToolCallId, toolDeclarationBoundary))
+                {
+                    Logger.Warn(
+                        $"[ContextManager] 对账拒绝补写错序 tool 消息: tool_call_id={msg.ToolCallId ?? "<null>"}");
+                    continue;
+                }
+
+                if (insertionAnchor >= 0)
+                {
+                    if (TryCreateEntry(out var anchoredEntry,
+                        Role: msg.Role,
+                        Content: msg.Content,
+                        MultimodalContent: CloneContentParts(msg.MultimodalContent),
+                        ReasoningContent: msg.ReasoningContent,
+                        ToolCalls: CloneToolCalls(msg.ToolCalls),
+                        HasToolCalls: msg.ToolCalls is { Count: > 0 },
+                        ToolCallId: msg.ToolCallId,
+                        Name: msg.Name,
+                        TurnIndex: currentTurn,
+                        IsVolatileSnapshot: isVolatile,
+                        Replay: !isTailSystem))
+                    {
+                        // 本路径结尾会用 RecalculateEstimatedTokens 整体重算，因此不传增量
+                        _history.InsertEntry(insertionAnchor, anchoredEntry!);
+                        entryLimit++;
+                        cursor = insertionAnchor + 1;
                         appended++;
                     }
                     continue;
@@ -1447,7 +1509,27 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 //    任一方含多模态时保持独立：视觉块需要字节级去重，此处不重复实现一套合并逻辑。
                 bool mergeableRole = string.Equals(msg.Role, "user", StringComparison.Ordinal)
                     || string.Equals(msg.Role, "assistant", StringComparison.Ordinal);
+                // TurnInjection user（步骤清单、步骤提示等）必须保持独立：它们在同一步骤首轮请求中
+                // 就是两条相邻 user，合并后会让下一步从历史重建时在合并位置改变前缀，导致缓存全断。
+                ContextEntryKind? incomingKind = null;
+                bool keepInjectedUsersSeparate = false;
                 if (mergeableRole
+                    && string.Equals(msg.Role, "user", StringComparison.Ordinal)
+                    && _entries.Count > 0)
+                {
+                    incomingKind = ResolveEntryKind(
+                        msg.Role,
+                        msg.Content,
+                        msg.MultimodalContent,
+                        isVolatile);
+                    keepInjectedUsersSeparate =
+                        _entries[_entries.Count - 1].Kind == ContextEntryKind.TurnInjection
+                        || incomingKind == ContextEntryKind.TurnInjection
+                        || _entries[_entries.Count - 1].Kind == ContextEntryKind.FoldedTurnSummary
+                        || incomingKind == ContextEntryKind.FoldedTurnSummary;
+                }
+                if (mergeableRole
+                    && !keepInjectedUsersSeparate
                     && _entries.Count > 0
                     && string.Equals(_entries[_entries.Count - 1].Role, msg.Role, StringComparison.Ordinal)
                     && msg.MultimodalContent is not { Count: > 0 }
@@ -1456,7 +1538,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                     var lastSameRoleEntry = _entries[_entries.Count - 1];
                     lastSameRoleEntry.Kind = MergeEntryKind(
                         lastSameRoleEntry.Kind,
-                        ResolveEntryKind(msg.Role, msg.Content, msg.MultimodalContent, isVolatile));
+                        incomingKind ?? ResolveEntryKind(msg.Role, msg.Content, msg.MultimodalContent, isVolatile));
 
                     if (!string.IsNullOrWhiteSpace(msg.Content))
                     {
@@ -1527,6 +1609,54 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             }
 
             return appended;
+        }
+
+        /// <summary>
+        /// 判断发送消息是否有可供对账落库的正文或工具结构。
+        /// </summary>
+        private static bool HasMessageBody(ChatApiMessage msg)
+        {
+            return !string.IsNullOrWhiteSpace(msg.Content)
+                || msg.MultimodalContent is { Count: > 0 }
+                || msg.ToolCalls is { Count: > 0 }
+                || (string.Equals(msg.Role, "tool", StringComparison.Ordinal)
+                    && !string.IsNullOrEmpty(msg.ToolCallId));
+        }
+
+        /// <summary>
+        /// 从发送列表当前位置向后查找第一个能在历史中命中的条目，作为脱节消息的插入锚点。
+        /// </summary>
+        /// <param name="sentMessages">本次实际发送的完整消息列表。</param>
+        /// <param name="startSentIndex">从该发送消息下标（含）开始向后查找。</param>
+        /// <param name="fromEntryIndex">历史扫描起始下标。</param>
+        /// <param name="entryLimit">参与匹配的历史上界（不含）。</param>
+        /// <returns>命中条目下标；后续已无已落库消息时返回 -1。</returns>
+        private int FindNextMatchingAnchor(
+            IReadOnlyList<ChatApiMessage> sentMessages,
+            int startSentIndex,
+            int fromEntryIndex,
+            int entryLimit)
+        {
+            for (int sentIndex = startSentIndex; sentIndex < sentMessages.Count; sentIndex++)
+            {
+                var candidate = sentMessages[sentIndex];
+                if (candidate == null
+                    || string.IsNullOrEmpty(candidate.Role)
+                    || !HasMessageBody(candidate))
+                {
+                    continue;
+                }
+
+                int matched = FindMatchingEntryIndex(
+                    candidate,
+                    fromEntryIndex,
+                    entryLimit,
+                    out _);
+                if (matched >= 0)
+                    return matched;
+            }
+
+            return -1;
         }
 
         #region Core API — 轮次工具循环折叠
@@ -1705,9 +1835,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
                 bool declaresToolCalls = entry.HasToolCalls || entry.ToolCalls is { Count: > 0 };
                 bool isToolResult = string.Equals(entry.Role, "tool", StringComparison.Ordinal);
-                // 中间 assistant 输出：同一轮内除「最终 assistant」之外的 assistant 都属工具循环过程
+                // 中间 assistant 输出：同一轮内除「最终 assistant」之外的 assistant 都属工具循环过程。
+                // PreserveOnFold 标记的是前序 Agent 阶段的最终输出（如 Plan 调整后的计划），
+                // 后续 Edit 在同一轮继续执行并再次折叠时不能把它当中间过程隐藏。
                 bool isIntermediateAssistant = i != lastAssistantIndex
-                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal);
+                    && string.Equals(entry.Role, "assistant", StringComparison.Ordinal)
+                    && !entry.PreserveOnFold;
 
                 // 同轮注入提示（步骤清单、步骤提示、身份边界提示、总结指令等）也必须退出回放：
                 // 它们是 Agent 内部临时指令，只在本轮运行期有效。不隐藏则折叠后的该轮仍残留
@@ -1908,12 +2041,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             string content = FoldedTurnSummaryPrefix + "\n" + summaryText.Trim();
 
-            // 选择 user 角色而非 system：
-            //   ① system 会被当作结构性前缀处理，不允许在历史中段出现；
-            //   ② 该条目紧邻上一条 user 原文，发送前规则 4 会合并为同一条 user 消息，
-            //      回放语义仍为「用户输入 + 总结」，且不违反角色交替约束。
+            // 折叠总结由助手侧生成，不是用户输入。使用独立 system 条目承载，
+            // 既不会在恢复时被连续 user 合并规则拼进原用户消息，也不会伪装成
+            // user 或与最终 assistant 输出合并；回放顺序保持
+            // 「user 原文 → 折叠总结 → 最终输出」。
             var summaryEntry = CreateEntry(
-                Role: "user",
+                Role: "system",
                 Content: content,
                 TurnIndex: turnIndex,
                 Kind: ContextEntryKind.FoldedTurnSummary);
@@ -2014,16 +2147,19 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
-        /// 判断 tool_call_id 是否属于当前紧邻的 assistant(tool_calls) 声明链。
+        /// 判断 tool_call_id 是否属于指定插入位置之前紧邻的 assistant(tool_calls) 声明链。
         /// 非重放条目不进入 API 历史，扫描时跳过；遇到 tool 继续向前，
         /// 遇到第一条可重放的 assistant 时只认其声明的 ID，遇到其他角色即判定为孤立。
         /// </summary>
-        private bool HasActiveToolCallDeclaration(string? toolCallId)
+        /// <param name="toolCallId">待校验的工具调用 ID。</param>
+        /// <param name="beforeIndexExclusive">向前扫描的边界（不含）；尾追加时传 <c>_entries.Count</c>。</param>
+        private bool HasActiveToolCallDeclaration(string? toolCallId, int beforeIndexExclusive)
         {
             if (string.IsNullOrEmpty(toolCallId))
                 return false;
 
-            for (int i = _entries.Count - 1; i >= 0; i--)
+            int startIndex = Math.Min(beforeIndexExclusive, _entries.Count) - 1;
+            for (int i = startIndex; i >= 0; i--)
             {
                 var entry = _entries[i];
                 if (entry == null || !entry.Replay)
@@ -3831,9 +3967,9 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             // ── 旧数据入口的一次性结构规范化 ──
             //    发送前的规范化管道已不再处理这四类问题（改由写入不变量与写时合并保证），
             //    但持久化数据可能是旧版本写下的，必须在这里补齐，否则打开旧会话后首个请求即 400。
-            NormalizeRestoredEntries(entries);
             // 旧快照不携带 Kind：按内容一次性补标，此后读取侧判定不再解释内容。
             ResolveRestoredEntryKinds(entries);
+            NormalizeRestoredEntries(entries);
 
             _history.ReplaceEntries(entries);
             _history.ReplaceSummaries(snapshot.CompressedSummaries);
@@ -3921,6 +4057,17 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 if (!sameMergeableRole)
                     continue;
 
+                // 步骤清单与当前任务目标是独立的轮内注入 user，恢复时不得再次合并，
+                // 否则旧会话步进后会在该位置改变请求前缀、打断 Prefix Cache。
+                if (string.Equals(current.Role, "user", StringComparison.Ordinal)
+                    && (current.Kind == ContextEntryKind.TurnInjection
+                        || previous.Kind == ContextEntryKind.TurnInjection
+                        || current.Kind == ContextEntryKind.FoldedTurnSummary
+                        || previous.Kind == ContextEntryKind.FoldedTurnSummary))
+                {
+                    continue;
+                }
+
                 // 视觉块需要字节级去重，复用发送侧的同一实现，避免两套合并语义
                 if (current.MultimodalContent is { Count: > 0 } || previous.MultimodalContent is { Count: > 0 })
                 {
@@ -3966,6 +4113,7 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                 // 保留更宽松的语义：任一方参与重放 / 是易变快照，则合并后仍保留该属性
                 previous.Replay = previous.Replay || current.Replay;
                 previous.IsVolatileSnapshot = previous.IsVolatileSnapshot || current.IsVolatileSnapshot;
+                previous.PreserveOnFold = previous.PreserveOnFold || current.PreserveOnFold;
                 // 结构标记同样合并：「原文 + 总结」合并后仍须被识别为折叠总结，
                 // 「原文 + 注入」合并后仍须被识别为真实用户输入。
                 previous.Kind = MergeEntryKind(previous.Kind, current.Kind);
@@ -4176,6 +4324,12 @@ namespace DeepSeek_v4_for_VisualStudio.Services
             /// 重放会与重新生成的那份重复，反而破坏前缀。
             /// </summary>
             public bool Replay { get; set; } = true;
+
+            /// <summary>
+            /// 同一用户轮次后续再次折叠时是否保留该 assistant 输出。
+            /// 例如 Ask 判断调整计划后，Plan 的最终计划必须保留到 Edit 执行阶段。
+            /// </summary>
+            public bool PreserveOnFold { get; set; }
 
             /// <summary>
             /// 是否为 Agent 内部阶段提示词（如 Plan 的发现/对齐/设计提示词）。
