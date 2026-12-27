@@ -683,6 +683,31 @@ namespace DeepSeek_v4_for_VisualStudio.Services
         }
 
         /// <summary>
+        /// 把指定会话登记为「已加载」状态，使其后续保存不被按需加载守卫跳过，
+        /// 切换回来时也不会被磁盘上的旧内容覆盖。
+        /// <para>
+        /// 本进程内新建的会话（不经过 <see cref="LoadSessionInto"/> 读盘）必须显式登记：
+        /// 否则首次写盘后会被未加载守卫永久判定为「壳会话」而跳过写盘，
+        /// 切回时又会被旧磁盘文件覆盖掉内存中的最新历史。
+        /// </para>
+        /// </summary>
+        /// <param name="solutionPath">解决方案路径；null 或空白表示未保存解决方案。</param>
+        /// <param name="sessionId">会话 Id；为空或空白时直接返回。</param>
+        public static void MarkSessionLoaded(string? solutionPath, string sessionId)
+        {
+            if (string.IsNullOrWhiteSpace(sessionId)) return;
+
+            // 键的构造必须与 LoadSessionInto 完全一致，否则登记与查询对不上
+            string projectDir = GetStoragePath(solutionPath);
+            string loadedKey = BuildLoadedSessionKey(projectDir, sessionId);
+
+            lock (_loadedSessionLock)
+            {
+                _loadedSessionIds.Add(loadedKey);
+            }
+        }
+
+        /// <summary>
         /// 按需加载指定会话的完整内容并原地填充到来自 <see cref="LoadSessions"/> 的壳会话对象。
         /// <para>
         /// 幂等：已加载且历史已在内存中时直接返回，不重复读盘；文件缺失或读取失败时保持壳状态。
@@ -703,8 +728,10 @@ namespace DeepSeek_v4_for_VisualStudio.Services
 
             lock (_loadedSessionLock)
             {
-                // 幂等：已加载过且历史已在内存中，直接返回，避免重复读盘
-                if (_loadedSessionIds.Contains(loadedKey) && session.History != null) return;
+                // 幂等与覆盖保护：历史已在内存中即为权威内容，直接返回、不再读盘。
+                // 不能只依赖「已登记」判定：本进程内新建的会话从未经过 LoadSessionInto，
+                // 若切回时重新读盘，会用磁盘上的旧快照覆盖内存里的最新历史（切回变空对话）。
+                if (session.History != null) return;
             }
 
             try
@@ -1038,15 +1065,18 @@ namespace DeepSeek_v4_for_VisualStudio.Services
                         string sessionPath = StoragePaths.SessionFilePath(projectDir, session.Id);
                         string loadedKey = BuildLoadedSessionKey(projectDir, session.Id);
 
-                        // 未加载守卫：未在本进程按需加载过的壳会话不得重写磁盘上的会话文件，
-                        // 否则会用空 History 覆盖既有历史；其元数据仍随 index.json 更新。
+                        // 未加载守卫：既未在本进程登记为已加载、内存中也没有历史（典型是从 index
+                        // 加载后从未打开过的壳会话）时，不得重写磁盘上的会话文件，否则会用空
+                        // History 覆盖既有历史；其元数据仍随 index.json 更新。
+                        // 反之，内存已有 History 的会话（如本进程新建）必须允许写盘，否则磁盘会
+                        // 停留在首次写出的旧内容，最新历史只存在于内存，切回时就被旧文件覆盖。
                         bool isLoaded;
                         lock (_loadedSessionLock)
                         {
                             isLoaded = _loadedSessionIds.Contains(loadedKey);
                         }
 
-                        if (!isLoaded && File.Exists(sessionPath))
+                        if (!isLoaded && session.History == null && File.Exists(sessionPath))
                             continue;
 
                         string sessionJson = JsonSerializer.Serialize(session, WriteJsonOptions);

@@ -839,6 +839,94 @@ public class ChatPersistenceServiceTests
         }
     }
 
+    /// <summary>
+    /// 回归：本进程内新建的会话（从未经过 LoadSessionInto 读盘）在内容增长后继续保存，
+    /// 不得被未加载守卫跳过写盘；重新加载后必须读到最新内容，而不是首次写出的旧内容。
+    /// <para>
+    /// 对应缺陷：新建会话内完成任务后切走再切回，内容消失变成新对话。
+    /// </para>
+    /// </summary>
+    [Fact]
+    public void SaveSessions_NewlyCreatedSession_KeepsLatestContentAcrossReload()
+    {
+        var testPath = string.Format(@"F:\TestData\FreshSession{0}\Test.sln", Guid.NewGuid().ToString("N").Substring(0, 8));
+
+        // 新建会话：模拟 CreateNewSessionInternal 创建的空会话（已登记为已加载，磁盘尚无文件）
+        var newSession = new ChatSession
+        {
+            Id = "new-session",
+            Title = string.Empty,
+            CreatedAt = DateTime.Now,
+            LastActiveAt = DateTime.Now,
+        };
+        ChatPersistenceService.MarkSessionLoaded(testPath, newSession.Id);
+
+        // 未登记但内存已有 History 的会话：验证守卫放宽后（isLoaded=false && History!=null）仍可写盘
+        var unregisteredSession = new ChatSession
+        {
+            Id = "unregistered-session",
+            Title = string.Empty,
+            CreatedAt = DateTime.Now,
+            LastActiveAt = DateTime.Now,
+            History = new SessionHistorySnapshot
+            {
+                Entries = new List<ContextEntryDto> { new() { Role = "user", Content = "unregistered-1" } },
+            },
+        };
+
+        var container = new SessionsContainer
+        {
+            SolutionPath = testPath,
+            ActiveSessionId = newSession.Id,
+            Sessions = new List<ChatSession> { newSession, unregisteredSession },
+        };
+
+        try
+        {
+            // 第一次保存：新会话刚落盘（此时 History 为 null，只写出空壳文件）
+            ChatPersistenceService.SaveSessions(testPath, container);
+            File.Exists(SessionFile(testPath, newSession.Id)).Should().BeTrue("新建会话首次保存应写出会话文件");
+
+            // 用户在会话内完成任务：内容只追加到内存对象（全程未调用 LoadSessionInto）
+            newSession.History = new SessionHistorySnapshot
+            {
+                Entries = new List<ContextEntryDto>
+                {
+                    new() { Role = "user", Content = "任务指令" },
+                    new() { Role = "assistant", Content = "任务完成结果" },
+                },
+                TreeDataJson = "{\"nodes\":[{\"id\":\"new-node\"}]}",
+            };
+            unregisteredSession.History!.Entries.Add(new ContextEntryDto { Role = "assistant", Content = "unregistered-2" });
+
+            // 第二次保存：文件已存在，两处修复点共同保证内容仍能落盘
+            ChatPersistenceService.SaveSessions(testPath, container);
+
+            File.ReadAllText(SessionFile(testPath, newSession.Id), Encoding.UTF8).Should().Contain("任务完成结果",
+                "已登记的新会话后续保存不得被未加载守卫跳过");
+            File.ReadAllText(SessionUiFile(testPath, newSession.Id), Encoding.UTF8).Should().Contain("new-node",
+                "界面树数据同样必须随会话一起更新");
+            File.ReadAllText(SessionFile(testPath, unregisteredSession.Id), Encoding.UTF8).Should().Contain("unregistered-2",
+                "内存已有 History 的会话即使未登记，也必须允许写盘");
+
+            // 模拟「切走 → 切回」：从 index 重新加载壳会话再按需加载，内容应为任务完成后的最新状态
+            var reloaded = ChatPersistenceService.LoadSessions(testPath);
+            var reloadedNew = reloaded.Sessions.First(s => s.Id == newSession.Id);
+            reloadedNew.History.Should().BeNull("LoadSessions 返回的应是未读盘的壳会话");
+
+            ChatPersistenceService.LoadSessionInto(testPath, reloadedNew);
+
+            reloadedNew.History.Should().NotBeNull();
+            reloadedNew.History!.Entries.Select(e => e.Content).Should().Contain("任务完成结果",
+                "切回后不得退回到首次写出的空内容");
+            reloadedNew.History.TreeDataJson.Should().Contain("new-node", "界面树数据应随会话一起恢复");
+        }
+        finally
+        {
+            CleanupAll(testPath);
+        }
+    }
+
     // ───────────────────────── 测试辅助 ─────────────────────────
 
     /// <summary>该测试解决方案的 index.json 路径。</summary>

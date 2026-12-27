@@ -175,7 +175,7 @@ namespace DeepSeek_v4_for_VisualStudio.View
             _pendingAiTitle = false;
             _firstUserMessageForTitle = null;
 
-            return new ChatSession
+            var newSession = new ChatSession
             {
                 Id = Guid.NewGuid().ToString("N"),
                 // 标题留空：展示层回退为本地化的「新对话」文案，
@@ -184,6 +184,12 @@ namespace DeepSeek_v4_for_VisualStudio.View
                 CreatedAt = DateTime.Now,
                 LastActiveAt = DateTime.Now,
             };
+
+            // 新建会话的内容只有内存持有，不存在「磁盘比内存新」的情况，
+            // 直接登记为已加载，避免切走再切回时走按需加载把内存内容覆盖成磁盘旧文件。
+            ChatPersistenceService.MarkSessionLoaded(_solutionPath, newSession.Id);
+
+            return newSession;
         }
 
         /// <summary>
@@ -323,6 +329,11 @@ namespace DeepSeek_v4_for_VisualStudio.View
 
                 // ── 历史、摘要、游标与用量：一次导出、一次赋值 ──
                 session.History = _contextManager.ExportSnapshot(treeDataJson: treeJson);
+
+                // 登记为「已加载」会话：本进程内新建的会话不经过按需加载读盘，
+                // 不登记会导致首次写盘后所有后续保存被未加载守卫跳过，
+                // 切回时又会被磁盘上的旧内容覆盖成空对话。
+                ChatPersistenceService.MarkSessionLoaded(_solutionPath, session.Id);
 
                 // ── 持久化累计 Cache 统计（重启后恢复显示）──
                 if (_apiService != null)
