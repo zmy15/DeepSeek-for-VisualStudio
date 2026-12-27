@@ -7,7 +7,7 @@
 <!--
   说明：本文件是 DeepSeek Chat for Visual Studio 的交互式架构图，单文件、零外部依赖，可离线双击打开。
   数据来源：docs/Architecture.md 与实际目录结构（Services / View / CodeCompletion / Settings / Commands）。
-  生成时间：2026-11，由架构分析任务生成。
+  生成时间：2026-12，由架构分析任务生成。
 
   操作方式：
     · 拖动空白处 —— 平移画布
@@ -388,6 +388,8 @@
     { id: 'localizedMsgBox', label: 'LocalizedMessageBox', layer: 2, file: 'View/LocalizedMessageBox.cs', desc: '本地化消息框，供各 WinForms 对话框统一取本地化标题与按钮文本。' },
     { id: 'inlineEditBar', label: 'InlineEditBarWindow', layer: 2, file: 'View/InlineEdit/InlineEditBarWindow.cs', desc: '内联编辑浮条窗口，在编辑器上方承载指令输入与操作按钮。' },
     { id: 'inlineEditCmdFilter', label: 'InlineEditCommandFilter', layer: 2, file: 'View/InlineEdit/InlineEditCommandFilter.cs', desc: '内联编辑命令拦截，捕获快捷键下发与取消操作。' },
+    { id: 'agentRun', label: 'AgentRun', layer: 2, file: 'View/AgentRun.cs', desc: '承载单次 Agent 执行的完整运行态，把执行状态从控件级单例中分离。' },
+    { id: 'webAssetLoader', label: 'WebAssetLoader', layer: 2, file: 'Services/WebAssets/WebAssetLoader.cs', desc: '前端静态资源（JS / CSS）加载器：从程序集嵌入资源读取并缓存，支持 {{key}} 占位符一次性替换。' },
 
     // ── L3 DI 容器 ────────────────────────────────────────
     { id: 'compositionRoot', label: 'CompositionRoot', layer: 3, file: 'Services/CompositionRoot.cs', desc: '静态服务定位器，在包初始化阶段构建一次。' },
@@ -419,10 +421,15 @@
     { id: 'verifyDecider', label: 'VerificationLoopDecider', layer: 4, file: 'Services/Agents/VerificationLoopDecider.cs', desc: '判定本轮改动是否需要进入验证循环。' },
     { id: 'agentJson', label: 'AgentJsonHelper', layer: 4, file: 'Services/Agents/AgentJsonHelper.cs', desc: 'Agent 侧 JSON 序列化辅助，统一空值与枚举处理。' },
     { id: 'agentPath', label: 'AgentPathResolver', layer: 4, file: 'Services/Agents/AgentPathResolver.cs', desc: 'Agent 工作路径解析，把相对路径归一化到解决方案根。' },
+    { id: 'toolLoopState', label: 'ToolLoopState', layer: 4, file: 'Services/Agents/ToolLoop/ToolLoopState.cs', desc: '工具循环状态与终止原因 / 决策 / 轮次结果模型，供各终止策略只读判定。' },
+    { id: 'toolLoopPolicy', label: 'IToolLoopTerminationPolicy', layer: 4, file: 'Services/Agents/ToolLoop/IToolLoopTerminationPolicy.cs', desc: '工具循环终止策略接口（纯判定、无副作用）与评估器 ToolLoopTerminationEvaluator。' },
+    { id: 'toolLoopPolicies', label: 'ToolLoopPolicies', layer: 4, file: 'Services/Agents/ToolLoop/Policies/ToolLoopPolicies.cs', desc: '内置终止策略集：执行护栏、资源预算、轮数上限、重试耗尽、流式异常、重复调用、无进展等 12 种实现。' },
+    { id: 'toolResultShaper', label: 'ToolResultShaper', layer: 4, file: 'Services/Agents/ToolDispatch/ToolResultShaper.cs', desc: '工具结果整形统一入口，委托 ToolResultCompactor 的分级裁剪策略，只做分流与委托。' },
+    { id: 'agentDiagnosticsSink', label: 'AgentDiagnosticsSink', layer: 4, file: 'Services/Agents/Diagnostics/AgentDiagnosticsSink.cs', desc: 'Agent 诊断事件接收端：记录轮次进度、终止原因与缓存命中统计，从 Agent 主体解耦。' },
 
     // ── L5 工具层 ─────────────────────────────────────────
     { id: 'bits', label: 'BuiltInToolService', layer: 5, file: 'Services/BuiltInToolService.cs', desc: '内置工具注册、白名单校验与统一调度入口。' },
-    { id: 'bitBase', label: 'BuiltInToolBase', layer: 5, file: 'Services/BuiltInTools/BuiltInToolBase.cs', desc: '工具基类：公共参数解析、结果压缩与审计能力。30 个内置工具由此派生。' },
+    { id: 'bitBase', label: 'BuiltInToolBase', layer: 5, file: 'Services/BuiltInTools/BuiltInToolBase.cs', desc: '工具基类：公共参数解析、结果压缩与审计能力。33 个内置工具类由此派生。' },
     { id: 'tReadFile', label: 'ReadFileTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/ReadFileTool.cs', desc: '读取文件内容，支持文本、Word/Excel、PDF 与图片。' },
     { id: 'tReplace', label: 'ReplaceStringInFileTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/ReplaceStringInFileTool.cs', desc: '精确替换单处字符串。' },
     { id: 'tMultiReplace', label: 'MultiReplaceStringInFileTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/MultiReplaceStringInFileTool.cs', desc: '同文件多处精确替换。' },
@@ -453,6 +460,7 @@
     { id: 'tCreateDir', label: 'CreateDirectoryTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/CreateDirectoryTool.cs', desc: '递归创建目录结构。' },
     { id: 'tFileSymbols', label: 'FileSymbolsTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/FileSymbolsTool.cs', desc: '获取文件内容符号定义列表（get_file_symbols）。' },
     { id: 'tTaskProgress', label: 'UpdateTaskProgressTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/UpdateTaskProgressTool.cs', desc: '同步任务面板步骤状态（update_task_progress，Edit 专属）。' },
+    { id: 'tAbandonPlan', label: 'AbandonPlanTool', layer: 5, parent: 'bitBase', file: 'Services/BuiltInTools/AbandonPlanTool.cs', desc: '放弃待执行计划（Ask 判定用户明确取消时调用，清理交由 View 统一处理）。' },
     { id: 'toolTimeout', label: 'ToolTimeoutPolicy', layer: 5, file: 'Services/Tools/ToolTimeoutPolicy.cs', desc: '工具分档超时策略：按工具类型给出不同等待上限，避免长任务被统一阈值误杀。' },
     { id: 'mcpManager', label: 'McpManagerService', layer: 5, file: 'Services/McpManagerService.cs', desc: 'MCP 服务器生命周期管理与工具导入。' },
     { id: 'mcpStdio', label: 'McpStdioClient', layer: 5, parent: 'mcpManager', file: 'Services/McpStdioClient.cs', desc: 'MCP stdio 传输实现。' },
@@ -460,14 +468,20 @@
     { id: 'mcpStore', label: 'McpConfigStore', layer: 5, parent: 'mcpManager', file: 'Services/McpConfigStore.cs', desc: 'MCP 配置持久化。' },
 
     // ── L6 模型提供方 ─────────────────────────────────────
-    { id: 'apiService', label: 'DeepSeekApiService', layer: 6, file: 'Services/DeepSeekApiService.cs', desc: '薄兼容门面，真实传输委托给 Provider。' },
-    { id: 'oaip', label: 'OpenAiCompatibleProvider', layer: 6, file: 'Services/Providers/OpenAiCompatibleProvider.cs', desc: 'SSE 流式传输、深克隆消息清洗、4 次指数退避重试，伪协议承载 [THINKING]/[TOOL_CALL]/[CACHE]。' },
+    { id: 'oaip', label: 'OpenAiCompatibleProvider', layer: 6, file: 'Services/Providers/OpenAiCompatibleProvider.cs', desc: 'SSE 流式传输、深克隆消息清洗、可配置指数退避重试（默认 3 次重试），伪协议承载 [THINKING]/[TOOL_CALL]；协议子类覆写端点路径与流解析。' },
     { id: 'dsProvider', label: 'DeepSeekProvider', layer: 6, file: 'Services/Providers/DeepSeekProvider.cs', desc: '覆写 DeepSeek 原生能力：FIM 补全、账户余额、峰谷定价与推理参数塑形。' },
     { id: 'apiRetry', label: 'ApiRetryPolicy', layer: 6, file: 'Services/ApiRetryPolicy.cs', desc: '按设置执行指数退避，4xx（429 除外）不重试。' },
     { id: 'reasoningCfg', label: 'ReasoningCapabilityConfig', layer: 6, file: 'Services/ReasoningCapabilityConfig.cs', desc: '按厂商方言推断推理参数并钳制到合法枚举。' },
     { id: 'reasoningGuard', label: 'ReasoningGuard', layer: 6, file: 'Services/ReasoningGuard.cs', desc: '检测退化的推理重复并限制长度。' },
     { id: 'modelFetch', label: 'ModelFetchService', layer: 6, file: 'Services/ModelFetchService.cs', desc: '拉取可用模型列表。' },
     { id: 'modelCatalog', label: 'OfficialModelCatalogService', layer: 6, file: 'Services/OfficialModelCatalogService.cs', desc: '官方模型目录与上下文长度信息。' },
+    { id: 'anthropicProvider', label: 'AnthropicProvider', layer: 6, file: 'Services/Providers/AnthropicProvider.cs', desc: 'Anthropic Messages API 协议实现：覆写端点路径、认证头、请求体映射与 SSE 事件解析，复用基类重试与统计骨架。' },
+    { id: 'responsesProvider', label: 'ResponsesProvider', layer: 6, file: 'Services/Providers/ResponsesProvider.cs', desc: 'OpenAI Responses API 协议实现：覆写端点路径、请求体映射与 SSE 事件解析，复用基类重试与统计骨架。' },
+    { id: 'chatProviderFactory', label: 'ChatProviderFactory', layer: 6, file: 'Services/Providers/ChatProviderFactory.cs', desc: '按端点配置声明的协议创建对应 IChatCompletionProvider，DI 注册与 UI 初始化统一入口。' },
+    { id: 'messageNormalizer', label: 'MessageNormalizer', layer: 6, file: 'Services/Providers/Normalization/MessageNormalizer.cs', desc: '消息规范化管道：将装配层产出的消息列表整理为满足协议要求的形态，内置规则集无状态复用。' },
+    { id: 'normalizationRule', label: 'IMessageNormalizationRule', layer: 6, file: 'Services/Providers/Normalization/IMessageNormalizationRule.cs', desc: '消息规范化规则接口与 NormalizationContext；6 条内置规则实现此接口。' },
+    { id: 'chatStreamEvent', label: 'ChatStreamEvent', layer: 6, file: 'Services/Providers/Streaming/ChatStreamEvent.cs', desc: '结构化流事件基类：替代字符串伪前缀传输推理 / 工具调用增量（ContentDelta / ReasoningDelta / ToolCallDelta / StreamCompleted）。' },
+    { id: 'chatStreamSink', label: 'IChatStreamSink', layer: 6, file: 'Services/Providers/Streaming/IChatStreamSink.cs', desc: '流事件接收端接口：编排层通过 OnEvent 接收正文 / 思维链 / 工具增量。' },
 
     // ── L7 上下文与缓存 ───────────────────────────────────
     { id: 'ctxMgr', label: 'ConversationContextManager', layer: 7, file: 'Services/ConversationContextManager.cs', desc: '对话上下文管理：估算 Token 并对账预算（默认 900K，留 100K 给输出），仅在超出预算时触发压缩而非截断，并在多个边界计算前缀哈希。' },
@@ -483,6 +497,10 @@
     { id: 'gitContextProvider', label: 'GitContextProvider', layer: 7, file: 'Services/IdeContext/GitContextProvider.cs', desc: '提供当前分支与 HEAD 等 Git 上下文，供提示词注入。' },
     { id: 'activeFileTracker', label: 'ActiveFileTracker', layer: 7, file: 'Services/ActiveFileTracker.cs', desc: '跟踪解决方案中的活动文件切換，作为上下文注入与补全的依据。' },
     { id: 'modelTokenLimit', label: 'ModelTokenLimitService', layer: 7, file: 'Services/ModelTokenLimitService.cs', desc: '查询并缓存各模型的上下文 Token 上限，供压缩阈值推算。' },
+    { id: 'contextFlags', label: 'ContextPipelineFlags', layer: 7, file: 'Services/Context/ContextPipelineFlags.cs', desc: '上下文管道 V2 分层开关（协议层 / 装配层等）：默认 true，供测试与排障时运行时翻转。' },
+    { id: 'historyReconciler', label: 'HistoryReconciler', layer: 7, file: 'Services/Context/HistoryReconciler.cs', desc: '主流程对账的唯一键匹配器：在条目区间内为已发送消息匹配历史条目。' },
+    { id: 'requestScope', label: 'RequestScope', layer: 7, file: 'Services/Context/RequestScope.cs', desc: '上下文装配范围（Full / RecentTurns / PrefixOnly / SubTask），决定历史起点与尾部注入。' },
+    { id: 'sessionHistory', label: 'SessionHistory', layer: 7, file: 'Services/Context/SessionHistory.cs', desc: '会话历史的唯一可变存储：持有条目、压缩摘要与派生计数，其他视图均只读派生。' },
 
     // ── L8 编辑管线 ───────────────────────────────────────
     { id: 'editPatch', label: 'EditPatchService', layer: 8, file: 'Services/EditPatchService.cs', desc: '编辑补丁生成、字符串匹配与自动修复原语。' },
@@ -493,15 +511,21 @@
     { id: 'fileTarget', label: 'FileCommitTarget', layer: 8, file: 'Services/Editing/FileCommitTarget.cs', desc: '磁盘文件：SHA-256 预检 → 备份 → 保持编码写入 → 回读校验。' },
     { id: 'newFileTarget', label: 'NewFileCommitTarget', layer: 8, file: 'Services/Editing/NewFileCommitTarget.cs', desc: '新建文件：拒绝已存在文件，建目录写入后通过 DTE 加入项目。' },
     { id: 'deleteFileTarget', label: 'DeleteFileCommitTarget', layer: 8, file: 'Services/Editing/DeleteFileCommitTarget.cs', desc: '删除文件：校验哈希、备份后删除，回滚恢复原路径。' },
-    { id: 'stagedWs', label: 'StagedEditWorkspace', layer: 8, file: 'Services/Editing/StagedEditWorkspace.cs', desc: '长任务暂存工作区：记录基线内容与哈希，先预览后统一提交。' },
+    { id: 'stagedWs', label: 'StagedEditWorkspace', layer: 8, file: 'Services/Editing/StagedEditWorkspace.cs', desc: 'Agent 多步编辑的写穿 + 撤销追踪工作区：编辑直接落盘并登记基线（原始内容 / 哈希），撤销时按基线回写磁盘。' },
     { id: 'diffViewer', label: 'DiffViewerService', layer: 8, file: 'Services/DiffViewerService.cs', desc: '通过 MEF 构建只读差异缓冲区。' },
     { id: 'editorDiffHost', label: 'EditorDiffHost', layer: 8, file: 'View/Hosts/EditorDiffHost.cs', desc: '装饰层差异展示，250 毫秒刷新防抖与缩放同步。' },
     { id: 'editorDiffMarker', label: 'EditorDiffMarkerService', layer: 8, file: 'Services/EditorDiffMarkerService.cs', desc: '编辑器内差异标记与定位。' },
+    { id: 'diffHostIface', label: 'IDiffHost / IEditorDiffHostFactory', layer: 8, file: 'View/Hosts/IDiffHost.cs', desc: '内联 Diff 宿主抽象（IDiffHost）与宿主工厂接口（IEditorDiffHostFactory），使服务层无需引用 View 命名空间。' },
+    { id: 'editorDiffHostFactory', label: 'EditorDiffHostFactory', layer: 8, file: 'View/Hosts/EditorDiffHostFactory.cs', desc: '内联 Diff 宿主工厂的 View 层实现：为指定编辑器视图创建基于 WPF Adorner 的 EditorDiffHost。' },
     { id: 'backup', label: 'BackupService', layer: 8, file: 'Services/BackupService.cs', desc: '破坏性操作前快照，超过 14 天的备份在启动时清扫。' },
     { id: 'commitTargetIface', label: 'IProposalCommitTarget', layer: 8, file: 'Services/Editing/IProposalCommitTarget.cs', desc: '提交目标接口，四个具体 Target 均实现它，协调器只面向接口写入。' },
     { id: 'commitResultTypes', label: 'CommitResultTypes', layer: 8, file: 'Services/Editing/CommitResultTypes.cs', desc: '提交结果与失败原因类型，供协调器汇总回滚信息。' },
     { id: 'inlineEditService', label: 'InlineEditService', layer: 8, file: 'Services/InlineEdit/InlineEditService.cs', desc: '内联 AI 编辑服务：把选中代码与指令组装为一次补丁请求。' },
     { id: 'editToolBase', label: 'AbstractEditTool', layer: 8, file: 'Services/EditTools/AbstractEditTool.cs', desc: '编辑工具基类，统一参数校验与结果形状；Insert / Replace / MultiReplace / ApplyPatch 由此派生。' },
+    { id: 'etReplace', label: 'EditTools.ReplaceStringTool', layer: 8, parent: 'editToolBase', file: 'Services/EditTools/ReplaceStringTool.cs', desc: '编辑工具实现：精确替换已有字符串，基于结构化匹配容错。' },
+    { id: 'etInsert', label: 'EditTools.InsertEditTool', layer: 8, parent: 'editToolBase', file: 'Services/EditTools/InsertEditTool.cs', desc: '编辑工具实现：按锚点插入代码片段。' },
+    { id: 'etMultiReplace', label: 'EditTools.MultiReplaceStringTool', layer: 8, parent: 'editToolBase', file: 'Services/EditTools/MultiReplaceStringTool.cs', desc: '编辑工具实现：同文件多处替换。' },
+    { id: 'etApplyPatch', label: 'EditTools.ApplyPatchTool', layer: 8, parent: 'editToolBase', file: 'Services/EditTools/ApplyPatchTool.cs', desc: '编辑工具实现：跨文件 diff 补丁应用（与 BuiltInTools 的同名工具入口区分）。' },
     { id: 'editStringMatcher', label: 'EditStringMatcher', layer: 8, file: 'Services/EditTools/EditStringMatcher.cs', desc: '目标字符串定位与容错匹配（含 LevenshteinDistanceExtensions 相似度度量）。' },
     { id: 'editFileHealing', label: 'EditFileHealing', layer: 8, file: 'Services/EditTools/EditFileHealing.cs', desc: '匹配失败时对源文件做最小自修复，提高补丁落地率。' },
     { id: 'editBufferApplier', label: 'EditBufferApplier', layer: 8, file: 'Services/EditTools/EditBufferApplier.cs', desc: '将已验证的编辑落到内存缓冲区，保持撤销事务完整。' },
@@ -536,6 +560,7 @@
     { id: 'apiKeyProt', label: 'ApiKeyProtection', layer: 10, file: 'Settings/ApiKeyProtection.cs', desc: 'API Key 加密与解密保护。' },
     { id: 'migration', label: 'SettingsMigration', layer: 10, file: 'Settings/SettingsMigration.cs', desc: '历史设置格式迁移。' },
     { id: 'chatPersistence', label: 'ChatPersistenceService', layer: 10, file: 'Services/ChatPersistenceService.cs', desc: '会话文件读写，包含中断恢复所需的运行标记。' },
+    { id: 'inputDraftStore', label: 'InputDraftStore', layer: 10, file: 'Services/InputDraftStore.cs', desc: '输入区草稿（文本 + 待发送附件路径）按解决方案 + 会话 Id 落盘，避免隐藏面板或异常退出时丢失。' },
     { id: 'inflight', label: 'InflightTurnSnapshotService', layer: 10, file: 'Services/InflightTurnSnapshotService.cs', desc: '执行中每 5 秒写快照，强杀后可恢复为不完整消息。' },
     { id: 'storagePaths', label: 'StoragePaths', layer: 10, file: 'Services/StoragePaths.cs', desc: '集中解析各类存储路径（会话、快照、备份、导出）。' },
     { id: 'themeService', label: 'ThemeService', layer: 10, file: 'Services/ThemeService.cs', desc: 'VS 主题服务，向渲染层提供颜色与样式。' },
@@ -554,6 +579,7 @@
     { id: 'endpointResolver', label: 'DeepSeekEndpointResolver', layer: 10, file: 'Services/DeepSeekEndpointResolver.cs', desc: '根据设置解析生效的 API 端点与厂商方言。' },
     { id: 'ocrClient', label: 'DeepSeekOcrClient', layer: 10, file: 'Services/DeepSeekOcrClient.cs', desc: '官方 OCR 接口客户端，与本地 OCR 引擎互为回退。' },
     { id: 'captureServices', label: 'GraphicsCaptureService', layer: 10, file: 'Services/GraphicsCaptureService.cs', desc: '窗口 / 屏幕帧捕获底座（WebPageCaptureService 复用于网页截图）。' },
+    { id: 'webPageCapture', label: 'WebPageCaptureService', layer: 10, file: 'Services/WebPageCaptureService.cs', desc: '离屏渲染网页并截图的单例服务，CaptureWebpageTool 的后端。' },
     { id: 'renderServices', label: 'PresentationRenderService', layer: 10, file: 'Services/PresentationRenderService.cs', desc: 'PPT / PDF 等版式渲染抽取（PdfRenderService 处理 PDF 页渲染）。' },
     { id: 'processTreeKiller', label: 'ProcessTreeKiller', layer: 10, file: 'Services/ProcessTreeKiller.cs', desc: '终端命令超时后按进程树整组终止，避免残留子进程。' },
     { id: 'streamFlush', label: 'StreamFlushPolicy', layer: 10, file: 'Services/StreamFlushPolicy.cs', desc: '流式输出的刷新节流策略（StreamBatchContentRules 定义批量内容规则）。' },
@@ -592,7 +618,9 @@
     { from: 'ctrl', to: 'ctrlInit', type: 'dep' },
     { from: 'html', to: 'htmlCss', type: 'dep' },
     { from: 'html', to: 'htmlJs', type: 'dep' },
+    { from: 'htmlJs', to: 'webAssetLoader', type: 'dep' },
     { from: 'ctrlAgent', to: 'html', type: 'call' },
+    { from: 'ctrlAgent', to: 'agentRun', type: 'dep' },
     { from: 'html', to: 'webview', type: 'data' },
     { from: 'ctrlMessaging', to: 'webview', type: 'data' },
     { from: 'ctrl', to: 'inlineDiffHost', type: 'dep' },
@@ -602,6 +630,7 @@
     { from: 'cmdInline', to: 'inlineEditBar', type: 'dep' },
     { from: 'inlineEditCmdFilter', to: 'inlineEditBar', type: 'dep' },
     { from: 'ctrlSessions', to: 'chatPersistence', type: 'call' },
+    { from: 'ctrlSessions', to: 'inputDraftStore', type: 'call' },
 
     // DI
     { from: 'compositionRoot', to: 'serviceCollectionExt', type: 'dep' },
@@ -638,6 +667,13 @@
     { from: 'baseAgent', to: 'toolDedup', type: 'dep' },
     { from: 'baseAgent', to: 'toolClassifier', type: 'dep' },
     { from: 'baseAgent', to: 'verifyDecider', type: 'dep' },
+    { from: 'baseAgent', to: 'toolLoopState', type: 'dep' },
+    { from: 'baseAgent', to: 'toolLoopPolicy', type: 'dep' },
+    { from: 'baseAgent', to: 'toolLoopPolicies', type: 'dep' },
+    { from: 'toolLoopPolicies', to: 'toolLoopPolicy', type: 'impl' },
+    { from: 'baseAgent', to: 'toolResultShaper', type: 'dep' },
+    { from: 'toolResultShaper', to: 'compactor', type: 'dep' },
+    { from: 'baseAgent', to: 'agentDiagnosticsSink', type: 'dep' },
     { from: 'toolClassifier', to: 'approvalQueue', type: 'dep' },
 
     // 工具层
@@ -658,18 +694,29 @@
     { from: 'tWebSearch', to: 'webSearch', type: 'call' },
     { from: 'tFetchWeb', to: 'webSearch', type: 'call' },
     { from: 'tCaptureWeb', to: 'visionFetch', type: 'call' },
+    { from: 'tCaptureWeb', to: 'webPageCapture', type: 'call' },
     { from: 'tCaptureWin', to: 'visionFetch', type: 'call' },
     { from: 'tReadFile', to: 'fileParser', type: 'call' },
     { from: 'tReadFile', to: 'ocrService', type: 'call' },
 
     // 提供方
-    { from: 'baseAgent', to: 'apiService', type: 'call' },
-    { from: 'apiService', to: 'oaip', type: 'impl' },
+    { from: 'baseAgent', to: 'oaip', type: 'call' },
     { from: 'dsProvider', to: 'oaip', type: 'impl' },
+    { from: 'anthropicProvider', to: 'oaip', type: 'impl' },
+    { from: 'responsesProvider', to: 'oaip', type: 'impl' },
+    { from: 'chatProviderFactory', to: 'oaip', type: 'dep' },
+    { from: 'chatProviderFactory', to: 'dsProvider', type: 'dep' },
+    { from: 'chatProviderFactory', to: 'anthropicProvider', type: 'dep' },
+    { from: 'chatProviderFactory', to: 'responsesProvider', type: 'dep' },
+    { from: 'serviceCollectionExt', to: 'chatProviderFactory', type: 'dep' },
+    { from: 'oaip', to: 'messageNormalizer', type: 'dep' },
+    { from: 'messageNormalizer', to: 'normalizationRule', type: 'dep' },
+    { from: 'oaip', to: 'chatStreamEvent', type: 'dep' },
+    { from: 'oaip', to: 'chatStreamSink', type: 'data' },
+    { from: 'oaip', to: 'contextFlags', type: 'dep' },
     { from: 'oaip', to: 'apiRetry', type: 'dep' },
     { from: 'oaip', to: 'reasoningCfg', type: 'dep' },
     { from: 'oaip', to: 'reasoningGuard', type: 'dep' },
-    { from: 'apiService', to: 'modelFetch', type: 'dep' },
     { from: 'modelFetch', to: 'modelCatalog', type: 'dep' },
 
     // 上下文与缓存
@@ -683,6 +730,10 @@
     { from: 'ideContextTracker', to: 'activeFileTracker', type: 'dep' },
     { from: 'ideContextTracker', to: 'gitContextProvider', type: 'dep' },
     { from: 'ctxMgr', to: 'modelTokenLimit', type: 'dep' },
+    { from: 'ctxMgr', to: 'sessionHistory', type: 'dep' },
+    { from: 'ctxMgr', to: 'historyReconciler', type: 'dep' },
+    { from: 'ctxMgr', to: 'requestScope', type: 'dep' },
+    { from: 'ctxMgr', to: 'contextFlags', type: 'dep' },
 
     // 编辑管线
     { from: 'edit', to: 'editPatch', type: 'call' },
@@ -690,6 +741,10 @@
     { from: 'editToolBase', to: 'editStringMatcher', type: 'dep' },
     { from: 'editToolBase', to: 'editFileHealing', type: 'dep' },
     { from: 'editToolBase', to: 'editBufferApplier', type: 'dep' },
+    { from: 'editToolBase', to: 'etReplace', type: 'dep' },
+    { from: 'editToolBase', to: 'etInsert', type: 'dep' },
+    { from: 'editToolBase', to: 'etMultiReplace', type: 'dep' },
+    { from: 'editToolBase', to: 'etApplyPatch', type: 'dep' },
     { from: 'cmdInline', to: 'inlineEditService', type: 'call' },
     { from: 'inlineEditService', to: 'editPatch', type: 'call' },
     { from: 'editPatch', to: 'diffSession', type: 'call' },
@@ -699,7 +754,9 @@
     { from: 'commitCoord', to: 'fileTarget', type: 'call' },
     { from: 'commitCoord', to: 'newFileTarget', type: 'call' },
     { from: 'commitCoord', to: 'deleteFileTarget', type: 'call' },
-    { from: 'commitCoord', to: 'stagedWs', type: 'dep' },
+    { from: 'edit', to: 'stagedWs', type: 'dep' },
+    { from: 'bits', to: 'stagedWs', type: 'dep' },
+    { from: 'editorDiffMarker', to: 'stagedWs', type: 'dep' },
     { from: 'commitCoord', to: 'commitResultTypes', type: 'dep' },
     { from: 'openBufferTarget', to: 'commitTargetIface', type: 'impl' },
     { from: 'fileTarget', to: 'commitTargetIface', type: 'impl' },
@@ -709,6 +766,10 @@
     { from: 'diffSession', to: 'diffViewer', type: 'call' },
     { from: 'diffViewer', to: 'editorDiffHost', type: 'dep' },
     { from: 'editorDiffMarker', to: 'editorDiffHost', type: 'dep' },
+    { from: 'editorDiffHost', to: 'diffHostIface', type: 'impl' },
+    { from: 'editorDiffHostFactory', to: 'diffHostIface', type: 'impl' },
+    { from: 'editorDiffHostFactory', to: 'editorDiffHost', type: 'dep' },
+    { from: 'editorDiffMarker', to: 'editorDiffHostFactory', type: 'dep' },
     { from: 'fileTarget', to: 'backup', type: 'dep' },
     { from: 'newFileTarget', to: 'backup', type: 'dep' },
     { from: 'deleteFileTarget', to: 'backup', type: 'dep' },
@@ -732,6 +793,7 @@
     { from: 'optionsPage', to: 'apiKeyStore', type: 'dep' },
     { from: 'apiKeyStore', to: 'apiKeyProt', type: 'dep' },
     { from: 'chatPersistence', to: 'inflight', type: 'dep' },
+    { from: 'chatPersistence', to: 'inputDraftStore', type: 'dep' },
     { from: 'chatPersistence', to: 'storagePaths', type: 'dep' },
     { from: 'inflight', to: 'storagePaths', type: 'dep' },
     { from: 'ctrl', to: 'chatPersistence', type: 'dep' },
@@ -762,13 +824,14 @@
     { from: 'ocrService', to: 'ocrClient', type: 'dep' },
     { from: 'tCaptureWin', to: 'captureServices', type: 'call' },
     { from: 'tCaptureWeb', to: 'captureServices', type: 'call' },
+    { from: 'webPageCapture', to: 'captureServices', type: 'dep' },
     { from: 'fileParser', to: 'renderServices', type: 'dep' },
     { from: 'tRunTerminal', to: 'processTreeKiller', type: 'call' },
     { from: 'chatPersistence', to: 'persistenceAdapters', type: 'dep' },
     { from: 'chatPersistence', to: 'solutionIdentity', type: 'dep' },
     { from: 'storagePaths', to: 'solutionIdentity', type: 'dep' },
 
-    // 工具基类与 30 个内置工具的归属关系。包含关系（parent 字段）只影响折叠展开、不画连线，
+    // 工具基类与内置工具子节点的归属关系。包含关系（parent 字段）只影响折叠展开、不画连线，
     // 因此这里显式补上基类边；否则展开 BuiltInToolBase 后，那些没有业务调用的工具会变成
     // 没有任何连线的孤立节点，只受向心力作用漂在整张图的最外圈。
     { from: 'bitBase', to: 'tReadFile', type: 'dep' },
@@ -801,6 +864,7 @@
     { from: 'bitBase', to: 'tCreateDir', type: 'dep' },
     { from: 'bitBase', to: 'tFileSymbols', type: 'dep' },
     { from: 'bitBase', to: 'tTaskProgress', type: 'dep' },
+    { from: 'bitBase', to: 'tAbandonPlan', type: 'dep' },
 
     // 两条此前遗漏的业务边
     { from: 'ctrl', to: 'toast', type: 'dep' },
@@ -837,8 +901,8 @@
     }
   });
 
-  // 初始只展开主干：折叠工具基类、聊天控件分部类与 HTML 分部类，避免一上来 130+ 节点挤在一起
-  var COLLAPSED = new Set(['bitBase', 'ctrl', 'html']);
+  // 初始只展开主干：折叠工具基类 / 编辑工具基类、聊天控件分部类与 HTML 分部类，避免一上来 130+ 节点挤在一起
+  var COLLAPSED = new Set(['bitBase', 'editToolBase', 'ctrl', 'html']);
 
   var view = { x: 0, y: 0, k: 1 };
   var selectedId = null;
